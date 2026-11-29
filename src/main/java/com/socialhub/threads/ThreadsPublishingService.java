@@ -62,6 +62,67 @@ public class ThreadsPublishingService {
         return ex instanceof ThreadsApiException api && api.httpStatus == 400 && "100".equals(api.code) && "4279004".equals(api.subcode);
     }
 
+    @Value("${app.threads.sheet-pilot.enabled:false}")
+    private boolean sheetDependencyEnabled;
+
+    record SheetSnapshot(UUID importId, UUID connectionId, int row,
+                         String rowHash, UUID accountId, String content, String mediaHash) {
+    }
+
+    private static final String SHEET_SNAPSHOT_SQL = """
+            AND EXISTS (SELECT 1 FROM excel_import_rows er JOIN excel_imports ei ON ei.id=er.import_id
+                          JOIN google_sheet_import_links il ON il.import_id=ei.id AND il.workspace_id=ei.workspace_id
+                          JOIN google_sheet_connections gc ON gc.id=il.connection_id AND gc.workspace_id=ei.workspace_id
+                          WHERE er.post_id=p.id AND ei.id=CAST(? AS uuid) AND ei.workspace_id=p.workspace_id
+                            AND il.connection_id=CAST(? AS uuid) AND il.enabled=TRUE AND gc.writeback_enabled=TRUE
+                            AND (er.processing_status IS NULL OR er.processing_status NOT LIKE 'SKIPPED_%'))
+            AND j.social_account_id=CAST(? AS uuid) AND p.content=?
+            AND COALESCE((SELECT string_agg(m.id::text || ':' || m.media_type || ':' || m.public_url, chr(10) ORDER BY m.display_order,m.id) FROM post_media m WHERE m.post_id=p.id),'')=?
+            AND a.token_expires_at>now()
+            AND EXISTS (SELECT 1 FROM google_sheet_staged_rows s WHERE s.connection_id=CAST(? AS uuid)
+                        AND s.source_row_number=? AND s.present_in_sheet=TRUE AND s.row_hash=?
+                        AND COALESCE(btrim(s.source_published_url),'')='' AND s.publish_eligible=TRUE AND s.content=p.content
+                        AND ARRAY(SELECT btrim(u) FROM unnest(ARRAY[s.image_1,s.image_2]) u WHERE NULLIF(btrim(u),'') IS NOT NULL)
+                            = ARRAY(SELECT btrim(m.public_url) FROM post_media m WHERE m.post_id=p.id ORDER BY m.display_order,m.id))
+            AND NOT EXISTS (SELECT 1 FROM publishing_jobs other JOIN social_accounts oa ON oa.id=other.social_account_id
+                  JOIN posts op ON op.id=other.post_id WHERE other.id<>j.id AND oa.platform='THREADS'
+                  AND op.workspace_id=p.workspace_id AND op.content=p.content)
+            AND NOT EXISTS (SELECT 1 FROM publishing_jobs active WHERE active.id<>j.id AND active.social_account_id=a.id
+                  AND active.status IN ('PROCESSING','NEEDS_REVIEW'))
+            AND NOT EXISTS (SELECT 1 FROM campaign_jobs cj WHERE cj.publishing_job_id=j.id)
+            """;
+
+    private static Object[] dependencyArgs(SheetSnapshot d) {
+        return new Object[]{d.importId(), d.connectionId(), d.accountId(), d.content(), d.mediaHash(),
+                d.connectionId(), d.row(), d.rowHash()};
+    }
+
+    private static Object[] append(Object[] first, Object[] second) {
+        Object[] all = Arrays.copyOf(first, first.length + second.length);
+        System.arraycopy(second, 0, all, first.length, second.length);
+        return all;
+    }
+
+    // Package-private: only the registered-sheet controller can invoke this path.
+    ThreadsPublishingController.Result publishFromIndependentSheet(UUID jobId, SheetSnapshot dependency) {
+        if (!manualPublishingEnabled || !sheetDependencyEnabled || dependency == null)
+            throw new ApiException(HttpStatus.CONFLICT, "Independent Threads sheet pilot is disabled");
+        return publishInternal(jobId, true, dependency);
+    }
+
+    private void requireSheetSnapshot(UUID jobId, int attempt, SheetSnapshot dependency) {
+        if (dependency == null) return;
+        Boolean valid = db.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM publishing_jobs j JOIN posts p ON p.id=j.post_id
+                  JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=p.workspace_id
+                  WHERE j.id=? AND j.attempt_count=? AND j.status='PROCESSING'
+                    AND a.platform='THREADS' AND a.status='CONNECTED' AND p.approval_status='APPROVED'
+                    AND p.status IN ('READY','SCHEDULED')
+                """ + SHEET_SNAPSHOT_SQL + ")", Boolean.class, append(new Object[]{jobId, attempt}, dependencyArgs(dependency)));
+        if (!Boolean.TRUE.equals(valid))
+            throw new IllegalStateException("Sheet mapping or approved snapshot changed; no Threads publish");
+    }
+
     private record Claim(UUID jobId, int attempt, UUID accountId, String text) {
     }
 
@@ -172,6 +233,10 @@ public class ThreadsPublishingService {
     }
 
     private ThreadsPublishingController.Result publishInternal(UUID jobId, boolean requireAdmin) {
+        return publishInternal(jobId, requireAdmin, null);
+    }
+
+    private ThreadsPublishingController.Result publishInternal(UUID jobId, boolean requireAdmin, SheetSnapshot dependency) {
         var info = db.query("""
                 SELECT p.workspace_id, a.platform, a.status AS account_status
                 FROM publishing_jobs j
@@ -187,7 +252,7 @@ public class ThreadsPublishingService {
             throw new ApiException(HttpStatus.CONFLICT, "Threads account is not connected");
 
         Claim claim = tx.execute(status -> {
-            var rows = db.query("""
+            String sql = """
                     UPDATE publishing_jobs j
                     SET status='PROCESSING', attempt_count=attempt_count+1,
                         processing_started_at=NOW(), locked_until=NOW()+INTERVAL '5 minutes',
@@ -234,14 +299,21 @@ public class ThreadsPublishingService {
                            OR EXISTS (SELECT 1 FROM campaign_jobs cj JOIN campaigns c ON c.id=cj.campaign_id
                                       WHERE cj.publishing_job_id=j.id AND c.status='RUNNING'))
                     RETURNING j.id, j.attempt_count, j.social_account_id, p.content
-                    """, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4)), jobId);
+                    """;
+            Object[] args = new Object[]{jobId};
+            if (dependency != null) {
+                sql = sql.replace("AND COALESCE(j.scheduled_at,j.created_at)<=NOW()",
+                        "AND j.attempt_count=0 " + SHEET_SNAPSHOT_SQL);
+                args = append(args, dependencyArgs(dependency));
+            }
+            var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4)), args);
             if (rows.isEmpty()) return null;
             Claim c = rows.getFirst();
             db.update("INSERT INTO publishing_attempts (publishing_job_id,attempt_number,status) VALUES (?,?,'PROCESSING')", c.jobId(), c.attempt());
             return c;
         });
         if (claim == null)
-            throw new ApiException(HttpStatus.CONFLICT, "Job must be PENDING, eligible, due now, approved, and contain images or one video");
+            throw new ApiException(HttpStatus.CONFLICT, dependency == null ? "Job must be PENDING, eligible, due now, approved, and contain images or one video" : "Job or approved sheet snapshot is no longer eligible");
 
         boolean requestStarted = false;
         try {
@@ -256,6 +328,7 @@ public class ThreadsPublishingService {
             String base = GRAPH_BASE + userId;
 
             requireApprovedForPublish(claim.jobId(), claim.attempt());
+            requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
             String creationId = createThreadsContainer(base, token, claim.text(), claim.jobId(), claim.attempt());
@@ -266,6 +339,7 @@ public class ThreadsPublishingService {
             // Parent FINISHED can precede visibility at Meta's publish endpoint.
             // One publish attempt only: NEVER blindly retry /threads_publish.
             settleContainerForPublish(creationId, token, claim.jobId());
+            requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             log.info("[THREADS] Publishing container | jobId={}, creationId={}", claim.jobId(), creationId);
             JsonNode published = post(base + "/threads_publish", "creation_id=" + enc(creationId), token, claim.jobId(), claim.attempt());
             String postId = published.path("id").asText("");
