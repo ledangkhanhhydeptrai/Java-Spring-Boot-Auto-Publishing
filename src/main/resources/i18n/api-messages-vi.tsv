@@ -110,7 +110,7 @@ X	Exact confirmation phrase is required	Vui lòng nhập đúng nội dung xác 
 X	Excel Bulk bridge disabled; set APP_EXCEL_BULK_BRIDGE_ENABLED=true	Chức năng đăng hàng loạt từ Excel chưa được bật. Vui lòng liên hệ quản trị viên hệ thống.
 P	Excel MOCK blocked: enable dedicated Excel simulation, disable generic synthetic MOCK, 	Chế độ mô phỏng Excel chưa được cấu hình đúng. Vui lòng liên hệ quản trị viên.
 X	Excel Post content differs from Google Sheets row; reconcile manually	Nội dung bài Excel khác dòng Google Sheets. Vui lòng đối soát thủ công.
-X	Excel automatic publishing is disabled (APP_EXCEL_AUTO_PUBLISH_ENABLED=false)	Chức năng đăng tự động từ Excel đang tắt.
+X	Excel automatic publishing is disabled (APP_EXCEL_AUTO_PUBLISH_ENABLED=true)	Chức năng đăng tự động từ Excel đang tắt.
 X	Excel contains no data rows	Tệp Excel không có dòng dữ liệu.
 X	Excel date is still in the future	Ngày đăng Excel vẫn ở tương lai.
 X	Excel exceeds 10000 data rows	Tệp Excel vượt quá 10.000 dòng dữ liệu.

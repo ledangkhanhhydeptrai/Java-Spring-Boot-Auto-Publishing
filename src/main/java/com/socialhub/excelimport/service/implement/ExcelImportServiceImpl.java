@@ -45,8 +45,6 @@ public class ExcelImportServiceImpl implements ExcelImportService {
     private static final int MAX_ROWS = 10_000;
     private static final long MAX_FILE_SIZE = 10L * 1024 * 1024;
 
-    private static final DateTimeFormatter DATE_FORMAT =
-            DateTimeFormatter.ofPattern("d/M/uuuu");
 
     private final PostMediaRepository postMediaRepository;
     private final ExcelImportRowRepository importRowRepository;
@@ -620,14 +618,14 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                 return null;
             }
 
-            try {
-                return LocalDate.parse(
-                        value,
-                        DATE_FORMAT
-                );
-            } catch (DateTimeParseException ignored) {
-                return LocalDate.parse(value);
+            for (String pattern : List.of("d/M/uuuu", "d-M-uuuu", "uuuu-MM-dd")) {
+                try {
+                    return LocalDate.parse(value, DateTimeFormatter.ofPattern(pattern)
+                            .withResolverStyle(java.time.format.ResolverStyle.STRICT));
+                } catch (DateTimeParseException ignored) {
+                }
             }
+            throw new IllegalArgumentException("Invalid Excel date");
 
         } catch (RuntimeException e) {
             throw new IllegalArgumentException(

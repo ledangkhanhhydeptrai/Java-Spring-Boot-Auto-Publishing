@@ -27,11 +27,11 @@ public class GoogleSheetsPreviewService {
             "https://www.googleapis.com/auth/spreadsheets.readonly";
     private static final Pattern SHEET_URL = Pattern.compile(
             "^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})" +
-            "(?:[/\\?#].*)?$");
+                    "(?:[/\\?#].*)?$");
     // Bounded A1 notation, optional tab name. Supports e.g. A1:H30 or 'Bảng 1'!A1:H30.
     private static final Pattern RANGE = Pattern.compile(
             "^(?:(?:'[^'\\r\\n]{1,80}'|[A-Za-z0-9 _-]{1,80})!)?" +
-            "([A-Za-z]{1,2})([1-9][0-9]{0,5}):([A-Za-z]{1,2})([1-9][0-9]{0,5})$");
+                    "([A-Za-z]{1,2})([1-9][0-9]{0,5}):([A-Za-z]{1,2})([1-9][0-9]{0,5})$");
     private static final int MAX_ROWS = 200;
     private static final int MAX_COLUMNS = 26;
 
@@ -64,20 +64,7 @@ public class GoogleSheetsPreviewService {
                     "Preview supports at most 200 rows and columns A..Z per request");
         }
 
-        final String token;
-        try {
-            GoogleCredentials credentials = GoogleCredentials.getApplicationDefault()
-                    .createScoped(List.of(READONLY_SCOPE));
-            // Do not log or expose this token. Refresh managed by the Google Auth library.
-            credentials.refreshIfExpired();
-            if (credentials.getAccessToken() == null) {
-                credentials.refresh();
-            }
-            token = credentials.getAccessToken().getTokenValue();
-        } catch (IOException ex) {
-            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
-                    "Google credentials unavailable; verify GOOGLE_APPLICATION_CREDENTIALS on the Spring Boot process");
-        }
+        String token = readToken();
 
         String endpoint = "https://sheets.googleapis.com/v4/spreadsheets/"
                 + spreadsheetId + "/values/" + encode(range)
@@ -126,6 +113,78 @@ public class GoogleSheetsPreviewService {
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "Google Sheets request interrupted");
         } catch (IOException ex) {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "Unable to reach or parse Google Sheets API response");
+        }
+    }
+
+    /**
+     * Resolve the exact URL gid, never the first tab by default. Read-only metadata request.
+     */
+    public String tabNameForGid(String url, String gid) {
+        String id = spreadsheetId(url);
+        if (gid == null || !gid.matches("[0-9]{1,10}")) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
+        }
+        long numeric = Long.parseLong(gid);
+        if (numeric > Integer.MAX_VALUE || !Long.toString(numeric).equals(gid)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
+        }
+        String endpoint = "https://sheets.googleapis.com/v4/spreadsheets/" + id
+                + "?fields=" + encode("sheets(properties(sheetId,title,sheetType))");
+        try {
+            var req = HttpRequest.newBuilder(URI.create(endpoint))
+                    .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + readToken())
+                    .header("Accept", "application/json").GET().build();
+            var response = http.send(req, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 403) throw new ApiException(HttpStatus.FORBIDDEN,
+                    "Google từ chối quyền đọc Sheet; kiểm tra quyền Service Account.");
+            if (response.statusCode() == 404)
+                throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy Google Sheets.");
+            if (response.statusCode() == 429 || response.statusCode() >= 500)
+                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
+                        "Google Sheets tạm thời không khả dụng hoặc giới hạn API.");
+            if (response.statusCode() != 200)
+                throw new ApiException(HttpStatus.BAD_GATEWAY, "Không đọc được metadata Google Sheets.");
+            return exactTab(mapper.readTree(response.body()), numeric);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "Đọc metadata Google Sheets bị gián đoạn.");
+        } catch (IOException ex) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY, "Không đọc được metadata Google Sheets.");
+        }
+    }
+
+    static String exactTab(JsonNode response, long gid) {
+        String found = null;
+        for (JsonNode sheet : response.path("sheets")) {
+            JsonNode props = sheet.path("properties");
+            JsonNode key = props.path("sheetId");
+            if (!key.isIntegralNumber() || key.asLong() != gid) continue;
+            String title = props.path("title").asText("");
+            if (found != null || !"GRID".equals(props.path("sheetType").asText(""))
+                    || title.isBlank() || title.length() > 80 || title.contains("'")
+                    || title.contains("\n") || title.contains("\r") || !title.equals(title.trim())) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Tên hoặc loại tab không được hỗ trợ bởi bộ đọc Sheet hiện tại.");
+            }
+            found = title;
+        }
+        if (found == null)
+            throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy đúng tab gid trong Google Sheets.");
+        return found;
+    }
+
+    private static String readToken() {
+        try {
+            GoogleCredentials credentials = GoogleCredentials.getApplicationDefault()
+                    .createScoped(List.of(READONLY_SCOPE));
+            // Do not log or expose this token. Refresh managed by the Google Auth library.
+            credentials.refreshIfExpired();
+            if (credentials.getAccessToken() == null) {
+                credentials.refresh();
+            }
+            return credentials.getAccessToken().getTokenValue();
+        } catch (IOException ex) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Google credentials unavailable; verify GOOGLE_APPLICATION_CREDENTIALS on the Spring Boot process");
         }
     }
 

@@ -38,7 +38,7 @@ public class ExcelAutoPublishService {
     private static final ZoneId ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final int MEDIA_BATCH_SIZE = 5;
 
-    @Value("${app.excel.auto-publish-enabled:false}")
+    @Value("${app.excel.auto-publish-enabled:-}")
     private boolean enabled;
 
     private final AccessService access;
@@ -300,9 +300,21 @@ public class ExcelAutoPublishService {
      * any Facebook Bulk Run or make requests to Meta.
      */
     public BatchPlanResult planBatch(UUID workspaceId, UUID importId, BatchPlanRequest request) {
+        return planBatchInternal(workspaceId, importId, request, false);
+    }
+
+    /**
+     * Sheet LIVE scope permits only text and images; leave other media untouched.
+     */
+    public BatchPlanResult planFanpageSheetBatch(UUID workspaceId, UUID importId, BatchPlanRequest request) {
+        return planBatchInternal(workspaceId, importId, request, true);
+    }
+
+    private BatchPlanResult planBatchInternal(UUID workspaceId, UUID importId, BatchPlanRequest request,
+                                              boolean fanpageSheetOnly) {
         BatchConfig config = validateBatchConfig(request);
         BatchSnapshot snapshot = Objects.requireNonNull(transactions.execute(tx ->
-                createBatchSnapshot(workspaceId, importId, config)));
+                createBatchSnapshot(workspaceId, importId, config, fanpageSheetOnly)));
         BatchPlanResult preview = snapshot.result();
 
         if (request.dryRun() == null || request.dryRun()) {
@@ -326,6 +338,10 @@ public class ExcelAutoPublishService {
         for (BatchPlanRow row : preview.rows()) {
             if (!"KEEP_ORIGINAL".equals(row.action())
                     && !"RESCHEDULED".equals(row.action())) {
+                if (fanpageSheetOnly && "SKIPPED".equals(row.action())
+                        && row.message() != null && row.message().startsWith("Fanpage Sheet:")) {
+                    log.info("[FANPAGE SHEET] skipped non-image media import={} row={}", importId, row.sourceRowNumber());
+                }
                 actual.add(row);
                 continue;
             }
@@ -346,11 +362,15 @@ public class ExcelAutoPublishService {
                         throw new IllegalStateException("Post is no longer in this workspace");
                     }
                     validatePostAndMedia(post, batch);
+                    if (fanpageSheetOnly && hasNonImageMedia(post)) {
+                        throw new IllegalStateException("Fanpage Sheet only permits TEXT/IMAGE; media changed after preview");
+                    }
                 });
                 String outcome = scheduleRow(workspaceId,
                         row.excelRowId(),
                         row.postId(), snapshot.accountId(),
-                        row.scheduledAt().atZoneSameInstant(ZONE), config.intervalMinutes());
+                        row.scheduledAt().atZoneSameInstant(ZONE), config.intervalMinutes(),
+                        "RESCHEDULED".equals(row.action()));
                 if ("PLANNED".equals(outcome)) {
                     created++;
                     actual.add(new BatchPlanRow(row.excelRowId(), row.sourceRowNumber(), row.postId(),
@@ -427,13 +447,17 @@ public class ExcelAutoPublishService {
         return new BatchConfig(request.startDate(), request.startTime(), interval, perDay, maxRows);
     }
 
-    private BatchSnapshot createBatchSnapshot(UUID workspaceId, UUID importId, BatchConfig cfg) {
+    private BatchSnapshot createBatchSnapshot(UUID workspaceId, UUID importId, BatchConfig cfg,
+                                              boolean fanpageSheetOnly) {
         ExcelImport batch = requireBatch(workspaceId, importId);
         if (!"CONNECTED".equals(batch.getSocialAccount().getStatus())) {
             throw new ApiException(HttpStatus.CONFLICT, "Import social account is not CONNECTED");
         }
         UUID accountId = batch.getSocialAccount().getId();
         String platform = batch.getSocialAccount().getPlatform();
+        if (fanpageSheetOnly && !"FACEBOOK_PAGE".equals(platform)) {
+            throw new ApiException(HttpStatus.CONFLICT, "Fanpage Sheet requires FACEBOOK_PAGE");
+        }
         if (!Set.of("FACEBOOK_PAGE", "THREADS").contains(platform)) {
             throw new ApiException(HttpStatus.CONFLICT, "Unsupported import social account platform");
         }
@@ -459,6 +483,7 @@ public class ExcelAutoPublishService {
         StringBuilder signature = new StringBuilder();
         signature.append(workspaceId).append('|').append(importId).append('|')
                 .append(accountId).append('|').append(cfg).append('|');
+        if (fanpageSheetOnly) signature.append("FANPAGE_SHEET_TEXT_IMAGE_V1|");
         for (Instant taken : reserved) signature.append("busy:").append(taken).append(';');
 
         for (ExcelImportRow source : sources) {
@@ -471,9 +496,11 @@ public class ExcelAutoPublishService {
                 signature.append(post.getId()).append('|').append(post.getStatus())
                         .append('|').append(post.getApprovalStatus()).append('|')
                         .append(post.getContent()).append('|');
-                media.findByPostId(post.getId()).forEach(m -> signature
-                        .append(m.getId()).append(':').append(m.getPublicUrl()).append(':')
-                        .append(m.getSourceUrl()).append(';'));
+                media.findByPostId(post.getId()).forEach(m -> {
+                    signature.append(m.getId()).append(':').append(m.getPublicUrl()).append(':')
+                            .append(m.getSourceUrl()).append(';');
+                    if (fanpageSheetOnly) signature.append("type:").append(m.getMediaType()).append(';');
+                });
             }
             if (post == null || "PUBLISHED".equals(source.getProcessingStatus())
                     || (source.getProcessingStatus() != null
@@ -491,6 +518,13 @@ public class ExcelAutoPublishService {
                 planned.put(source.getId(), new BatchPlanRow(source.getId(), source.getSourceRowNumber(),
                         post.getId(), "ALREADY_PLANNED", null, false, false,
                         "Publishing Job already exists for this Post and account"));
+                continue;
+            }
+            if (fanpageSheetOnly && hasNonImageMedia(post)) {
+                skipped++;
+                planned.put(source.getId(), new BatchPlanRow(source.getId(), source.getSourceRowNumber(),
+                        post.getId(), "SKIPPED", null, false, false,
+                        "Fanpage Sheet: bỏ qua media không phải IMAGE; giữ nguyên dữ liệu gốc"));
                 continue;
             }
             if (selected >= cfg.maxRows()) {
@@ -603,6 +637,11 @@ public class ExcelAutoPublishService {
                 0, List.copyOf(resultRows), List.of()), accountId);
     }
 
+    private boolean hasNonImageMedia(Post post) {
+        return media.findByPostId(post.getId()).stream()
+                .anyMatch(m -> !"IMAGE".equals(m.getMediaType()));
+    }
+
     private boolean isMediaReady(Post post) {
         // No PostMedia records => text-only post; no upload is required.
         // When media records exist, *all* of them must be supported and uploaded.
@@ -658,14 +697,14 @@ public class ExcelAutoPublishService {
 
     private String scheduleRow(UUID workspaceId, UUID rowId, UUID postId,
                                UUID accountId, ZonedDateTime at) {
-        return scheduleRow(workspaceId, rowId, postId, accountId, at, 0);
+        return scheduleRow(workspaceId, rowId, postId, accountId, at, 0, false);
     }
 
     /**
      * Account-serialized conflict recheck for batch requests, inside the Job transaction.
      */
     private String scheduleRow(UUID workspaceId, UUID rowId, UUID postId,
-                               UUID accountId, ZonedDateTime at, int minGapMinutes) {
+                               UUID accountId, ZonedDateTime at, int minGapMinutes, boolean expiredBatchAllocation) {
         return Objects.requireNonNull(transactions.execute(tx -> {
             ExcelImportRow locked = entityManager.find(
                     ExcelImportRow.class, rowId, LockModeType.PESSIMISTIC_WRITE);
@@ -677,7 +716,9 @@ public class ExcelAutoPublishService {
             }
             if (jobs.existsByPostIdAndSocialAccountId(postId, accountId)) {
                 locked.setProcessingStatus("AUTO_SCHEDULED");
-                locked.setReason(null);
+                // Preserve existing allocation provenance; never manufacture it for an existing Job.
+                if (locked.getReason() == null || !locked.getReason().startsWith("EXPIRED_BATCH_V1|"))
+                    locked.setReason(null);
                 return "ALREADY";
             }
             if (minGapMinutes > 0) {
@@ -759,7 +800,11 @@ public class ExcelAutoPublishService {
                     at.toOffsetDateTime()
             );
             locked.setProcessingStatus("AUTO_SCHEDULED");
-            locked.setReason(null);
+            // Only the existing batch allocator can record an expired source date.
+            // The allocation algorithm, approval checks and original Excel date are unchanged.
+            locked.setReason(expiredBatchAllocation && "FACEBOOK_PAGE".equals(locked.getExcelImport().getSocialAccount().getPlatform())
+                    ? ExpiredExcelAllocation.marker(locked.getSourcePublishDate(), locked.getExcelImport().getPublishTime(), at.toInstant(), Instant.now())
+                    : null);
             return "PLANNED";
         }));
     }

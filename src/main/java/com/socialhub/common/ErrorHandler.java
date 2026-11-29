@@ -4,6 +4,11 @@ package com.socialhub.common;
 import com.socialhub.response.ApiResponse;
 import com.socialhub.response.ViApiMessages;
 import jakarta.validation.ConstraintViolationException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.web.server.ResponseStatusException;
+import java.sql.SQLException;
+import java.util.UUID;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -18,11 +23,44 @@ import java.util.stream.Collectors;
 
 @RestControllerAdvice
 public class ErrorHandler {
+    private static final Logger log = LoggerFactory.getLogger(ErrorHandler.class);
+
+    private static String origin(Throwable ex) {
+        for (StackTraceElement frame : ex.getStackTrace()) {
+            if (frame.getClassName().startsWith("com.socialhub.")) {
+                return frame.toString();
+            }
+        }
+        return ex.getClass().getSimpleName();
+    }
+
+    private static String sqlDetails(Throwable ex) {
+        String state = "unknown";
+        String constraint = "unknown";
+        Throwable current = ex;
+        for (int i = 0; current != null && i < 20; i++, current = current.getCause()) {
+            if (current instanceof SQLException sql && sql.getSQLState() != null) {
+                state = sql.getSQLState();
+            }
+            if (current instanceof org.hibernate.exception.ConstraintViolationException h) {
+                String name = h.getConstraintName();
+                if (name != null && name.matches("[A-Za-z0-9_.-]{1,128}")) constraint = name;
+            }
+        }
+        return "SQLState=" + state + " constraint=" + constraint;
+    }
+
 
     @ExceptionHandler(ApiException.class)
     public ResponseEntity<ApiResponse<Void>> handleApiException(
             ApiException ex
     ) {
+        if (ex.status == HttpStatus.CONFLICT) {
+            String ref = UUID.randomUUID().toString();
+            // The original business reason is logged locally, not added to the API response.
+            log.warn("[SOCIALHUB-409] ref={} origin={} reason={}", ref, origin(ex),
+                    ex.getMessage() == null ? "unknown" : ex.getMessage().replaceAll("[\\r\\n]", " "));
+        }
         return build(ex.status, ex.getMessage());
     }
 
@@ -66,6 +104,8 @@ public class ErrorHandler {
     public ResponseEntity<ApiResponse<Void>> handleDataIntegrity(
             DataIntegrityViolationException ex
     ) {
+        log.warn("[SOCIALHUB-409] ref={} origin={} type={} {}", UUID.randomUUID(),
+                origin(ex), ex.getClass().getSimpleName(), sqlDetails(ex));
         return build(
                 HttpStatus.CONFLICT,
                 "Duplicate or referenced resource"
@@ -76,6 +116,10 @@ public class ErrorHandler {
     public ResponseEntity<ApiResponse<Void>> handleUnexpected(
             Exception ex
     ) {
+        if (ex instanceof ResponseStatusException statusEx && statusEx.getStatusCode().value() == 409) {
+            log.warn("[SOCIALHUB-409] ref={} origin={} reason={}", UUID.randomUUID(),
+                    origin(ex), statusEx.getReason() == null ? "unknown" : statusEx.getReason().replaceAll("[\\r\\n]", " "));
+        }
         return build(
                 HttpStatus.INTERNAL_SERVER_ERROR,
                 "Internal server error"

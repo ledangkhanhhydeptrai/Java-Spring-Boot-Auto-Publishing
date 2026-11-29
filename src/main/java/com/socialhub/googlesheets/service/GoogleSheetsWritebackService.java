@@ -725,6 +725,8 @@ public class GoogleSheetsWritebackService {
         List<DateTimeFormatter> formats = List.of(
                 DateTimeFormatter.ofPattern("dd/MM/uuuu"),
                 DateTimeFormatter.ofPattern("dd/MM/uuuu H:mm"),
+                DateTimeFormatter.ofPattern("d-M-uuuu").withResolverStyle(java.time.format.ResolverStyle.STRICT),
+                DateTimeFormatter.ofPattern("d-M-uuuu H:mm").withResolverStyle(java.time.format.ResolverStyle.STRICT),
                 DateTimeFormatter.ISO_LOCAL_DATE
         );
 

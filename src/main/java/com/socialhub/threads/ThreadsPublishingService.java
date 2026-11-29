@@ -131,7 +131,7 @@ public class ThreadsPublishingService {
     private record Claim(UUID jobId, int attempt, UUID accountId, String text) {
     }
 
-    record MediaItem(UUID id, String publicUrl, String sourceType) {
+    public record MediaItem(UUID id, String publicUrl, String sourceType) {
         String mediaType() {
             return normalizeMediaType(sourceType);
         }
@@ -493,12 +493,12 @@ public class ThreadsPublishingService {
                 """, (rs, i) -> new MediaItem(rs.getObject("id", UUID.class), rs.getString("public_url"), rs.getString("media_type")), jobId);
     }
 
-    static String mediaSnapshot(List<MediaItem> media) {
+    public static String mediaSnapshot(List<MediaItem> media) {
         return media.stream().map(m -> m.id() + ":" + m.sourceType() + ":" + m.publicUrl())
                 .collect(java.util.stream.Collectors.joining("\n"));
     }
 
-    static void validateMedia(List<MediaItem> media, boolean allowMixedCarousel) {
+    public static void validateMedia(List<MediaItem> media, boolean allowMixedCarousel) {
         if (media.size() > 20)
             throw new IllegalArgumentException("Threads supports at most 20 media items per carousel");
         if (media.size() > 1 && media.stream().anyMatch(m -> "REEL".equals(m.sourceType())))
@@ -511,7 +511,7 @@ public class ThreadsPublishingService {
         }
     }
 
-    static String mediaForm(MediaItem item, boolean child) {
+    public static String mediaForm(MediaItem item, boolean child) {
         if (!validThreadsMediaUrl(item.mediaType(), item.publicUrl()))
             throw new IllegalArgumentException("Invalid Threads media");
         String form = "VIDEO".equals(item.mediaType())
