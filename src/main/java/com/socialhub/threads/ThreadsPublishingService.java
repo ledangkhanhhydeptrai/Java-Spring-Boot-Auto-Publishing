@@ -1,5 +1,6 @@
 package com.socialhub.threads;
 
+import com.socialhub.automation.ratelimit.PublishingClaimGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.socialhub.common.ApiException;
@@ -321,6 +322,11 @@ public class ThreadsPublishingService {
             var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4)), args);
             if (rows.isEmpty()) return null;
             Claim c = rows.getFirst();
+            var admission = PublishingClaimGuard.check(db, c.jobId());
+            if (admission != PublishingClaimGuard.Decision.ALLOWED) {
+                // Runtime exception rolls back the existing claim transaction, including attempt_count.
+                throw new ApiException(HttpStatus.CONFLICT, "Threads admission blocked: " + admission.name());
+            }
             db.update("INSERT INTO publishing_attempts (publishing_job_id,attempt_number,status) VALUES (?,?,'PROCESSING')", c.jobId(), c.attempt());
             return c;
         });

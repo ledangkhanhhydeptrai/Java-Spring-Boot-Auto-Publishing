@@ -12560,3 +12560,1331 @@ This generated password is for development use only. Your security configuration
 2026-11-29 12:38:13.813 INFO  [SpringApplicationShutdownHook] o.s.o.j.LocalContainerEntityManagerFactoryBean - Closing JPA EntityManagerFactory for persistence unit 'default'
 2026-11-29 12:38:13.823 INFO  [SpringApplicationShutdownHook] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Shutdown initiated...
 2026-11-29 12:38:13.832 INFO  [SpringApplicationShutdownHook] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Shutdown completed.
+2026-11-29 12:38:19.993 INFO  [main] com.socialhub.SocialHubApplication - Starting SocialHubApplication using Java 25.0.2 with PID 15196 (D:\vox-social-media\SocialHub_Automation_2K_Phase1_SafePatch\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend\target\classes started by Khanhhy in D:\vox-social-media\SocialHub_Automation_2K_Phase1_SafePatch\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend)
+2026-11-29 12:38:20.004 INFO  [main] com.socialhub.SocialHubApplication - No active profile set, falling back to 1 default profile: "default"
+2026-11-29 12:38:25.760 INFO  [main] o.s.d.r.c.RepositoryConfigurationDelegate - Bootstrapping Spring Data JPA repositories in DEFAULT mode.
+2026-11-29 12:38:26.122 INFO  [main] o.s.d.r.c.RepositoryConfigurationDelegate - Finished Spring Data repository scanning in 336 ms. Found 16 JPA repository interfaces.
+2026-11-29 12:38:28.117 INFO  [main] o.s.boot.tomcat.TomcatWebServer - Tomcat initialized with port 8081 (http)
+2026-11-29 12:38:28.153 INFO  [main] o.a.catalina.core.StandardService - Starting service [Tomcat]
+2026-11-29 12:38:28.153 INFO  [main] o.a.catalina.core.StandardEngine - Starting Servlet engine: [Apache Tomcat/11.0.27]
+2026-11-29 12:38:28.325 INFO  [main] o.s.b.w.c.s.WebApplicationContextInitializer - Root WebApplicationContext: initialization completed in 8233 ms
+2026-11-29 12:38:29.346 INFO  [main] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Starting...
+2026-11-29 12:38:29.760 INFO  [main] com.zaxxer.hikari.pool.HikariPool - HikariPool-1 - Added connection org.postgresql.jdbc.PgConnection@12d44a2a
+2026-11-29 12:38:29.763 INFO  [main] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Start completed.
+2026-11-29 12:38:29.836 INFO  [main] org.flywaydb.core.FlywayExecutor - Database: jdbc:postgresql://localhost:5433/socialhub_test (PostgreSQL 13.23)
+2026-11-29 12:38:30.222 INFO  [main] o.f.core.internal.command.DbValidate - Successfully validated 45 migrations (execution time 00:00.251s)
+2026-11-29 12:38:30.242 INFO  [main] o.f.core.internal.command.DbMigrate - Current version of schema "public": 45
+2026-11-29 12:38:30.247 INFO  [main] o.f.core.internal.command.DbMigrate - Schema "public" is up to date. No migration necessary.
+2026-11-29 12:38:30.667 INFO  [main] org.hibernate.orm.jpa - HHH008540: Processing PersistenceUnitInfo [name: default]
+2026-11-29 12:38:30.773 INFO  [main] org.hibernate.orm.core - HHH000001: Hibernate ORM core version 7.4.13.Final
+2026-11-29 12:38:31.558 INFO  [main] o.s.o.j.p.SpringPersistenceUnitInfo - No LoadTimeWeaver setup: ignoring JPA class transformer
+2026-11-29 12:38:31.681 WARN  [main] org.hibernate.orm.core - HHH000511: The 13.23.0 version for [org.hibernate.dialect.PostgreSQLDialect] is no longer supported, hence certain features may not work properly.The minimum supported version is 14.0.0. Check the community dialects project for available legacy versions.
+2026-11-29 12:38:31.714 INFO  [main] o.hibernate.orm.connections.pooling - HHH10001005: Database info:
+	Database JDBC URL [jdbc:postgresql://localhost:5433/socialhub_test]
+	Database driver: PostgreSQL JDBC Driver
+	Database dialect: PostgreSQLDialect
+	Database version: 13.23
+	Default catalog/schema: socialhub_test/public
+	Autocommit mode: undefined/unknown
+	Isolation level: READ_COMMITTED [default READ_COMMITTED]
+	JDBC fetch size: none
+	Pool: DataSourceConnectionProvider
+	Minimum pool size: undefined/unknown
+	Maximum pool size: undefined/unknown
+2026-11-29 12:38:33.737 INFO  [main] org.hibernate.orm.core - HHH000489: No JTA platform available (set 'hibernate.transaction.jta.platform' to enable JTA platform integration)
+2026-11-29 12:38:33.803 INFO  [main] o.s.o.j.LocalContainerEntityManagerFactoryBean - Initialized JPA EntityManagerFactory for persistence unit 'default'
+2026-11-29 12:38:33.962 INFO  [main] o.s.d.j.r.q.QueryEnhancerFactories - Hibernate is in classpath; If applicable, HQL parser will be used.
+2026-11-29 12:38:38.039 WARN  [main] o.s.b.s.a.UserDetailsServiceAutoConfiguration - 
+
+Using generated security password: bee4751d-6da6-44de-9e25-a05993de105b
+
+This generated password is for development use only. Your security configuration must be updated before running your application in production.
+
+2026-11-29 12:38:38.050 INFO  [main] o.s.s.c.a.a.c.InitializeUserDetailsBeanManagerConfigurer$InitializeUserDetailsManagerConfigurer - Global AuthenticationManager configured with UserDetailsService bean with name inMemoryUserDetailsManager
+2026-11-29 12:38:38.301 DEBUG [main] o.s.s.web.DefaultSecurityFilterChain - Will secure any request with filters: DisableEncodeUrlFilter, WebAsyncManagerIntegrationFilter, SecurityContextHolderFilter, HeaderWriterFilter, CorsFilter, CsrfFilter, LogoutFilter, , RequestCacheAwareFilter, SecurityContextHolderAwareRequestFilter, AnonymousAuthenticationFilter, SessionManagementFilter, ExceptionTranslationFilter, AuthorizationFilter
+2026-11-29 12:38:38.449 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.b.AccountVaultBulkPublishingController:
+	{POST [/api/workspaces/{workspaceId}/account-vault/bulk-publishing/schedule]}: schedule(UUID,Authentication,BulkRequest)
+	{POST [/api/workspaces/{workspaceId}/account-vault/bulk-publishing/facebook-runs/{runId}/start]}: startFacebook(UUID,UUID,Authentication)
+	{GET [/api/workspaces/{workspaceId}/account-vault/bulk-publishing/facebook-runs/{runId}/progress]}: progress(UUID,UUID,Authentication)
+	{POST [/api/workspaces/{workspaceId}/account-vault/bulk-publishing/preview]}: preview(UUID,BulkRequest)
+2026-11-29 12:38:38.463 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.c.AccountVaultController:
+	{GET [/api/workspaces/{workspaceId}/account-vault/groups]}: groups(UUID)
+	{POST [/api/workspaces/{workspaceId}/account-vault/groups]}: createGroup(UUID,GroupInput)
+	{GET [/api/workspaces/{workspaceId}/account-vault/accounts/{accountId}]}: account(UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}/accounts]}: groupAccounts(UUID,UUID)
+	{DELETE [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}/accounts/{accountId}]}: removeAccount(UUID,UUID,UUID)
+	{PUT [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}]}: updateGroup(UUID,UUID,GroupInput)
+	{DELETE [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}]}: deleteGroup(UUID,UUID)
+	{PUT [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}/accounts/{accountId}]}: addAccount(UUID,UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/account-vault/accounts]}: accounts(UUID,int,int,String,String,String)
+2026-11-29 12:38:38.470 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.f.FacebookVaultController:
+	{GET [/api/workspaces/{workspaceId}/account-vault/facebook/accounts]}: directory(UUID,int,int)
+	{GET [/api/workspaces/{workspaceId}/account-vault/facebook/pages]}: pages(UUID,String,int,int)
+2026-11-29 12:38:38.477 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.c.AuthController:
+	{POST [/api/auth/register]}: register(Register,HttpServletResponse)
+	{GET [/api/auth/me]}: me(Authentication)
+	{POST [/api/auth/logout]}: logout(HttpServletRequest,HttpServletResponse)
+	{POST [/api/auth/login]}: login(Login,String,HttpServletResponse)
+	{GET [/api/auth/csrf]}: csrf(CsrfToken)
+2026-11-29 12:38:38.481 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.c.AutomationReadinessController:
+	{GET [/api/workspaces/{workspaceId}/automation/readiness]}: readiness(UUID)
+2026-11-29 12:38:38.483 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.h.AccountHealthController:
+	{GET [/api/workspaces/{workspaceId}/automation/accounts/health]}: accounts(UUID)
+2026-11-29 12:38:38.485 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.q.AutomationOutboxStatusController:
+	{GET [/api/workspaces/{workspaceId}/automation/queue/status]}: status(UUID)
+2026-11-29 12:38:38.488 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.c.c.CampaignController:
+	{GET [/api/campaigns]}: list(UUID)
+	{POST [/api/campaigns]}: create(Create)
+	{POST [/api/campaigns/{id}/resume]}: resume(UUID)
+	{POST [/api/campaigns/{id}/jobs]}: addJob(UUID,AddJob)
+	{GET [/api/campaigns/{id}/progress]}: progress(UUID)
+	{GET [/api/campaigns/{id}]}: detail(UUID)
+	{POST [/api/campaigns/{id}/pause]}: pause(UUID)
+2026-11-29 12:38:38.491 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.d.DryRunController:
+	{GET [/api/workspaces/{workspaceId}/dry-run/preview]}: preview(UUID)
+2026-11-29 12:38:38.496 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.d.DryRunExcelController:
+	{POST [/api/workspaces/{workspaceId}/dry-run/excel/preview], consumes [multipart/form-data]}: preview(UUID,MultipartFile)
+2026-11-29 12:38:38.515 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.d.DryRunQueueController:
+	{POST [/api/workspaces/{workspaceId}/dry-run/excel/simulate-queue], consumes [multipart/form-data]}: simulate(UUID,MultipartFile)
+2026-11-29 12:38:38.559 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.EncodingRepairController:
+	{POST [/api/workspaces/{workspaceId}/encoding-repair/apply], consumes [multipart/form-data]}: apply(UUID,MultipartFile,String,String)
+	{POST [/api/workspaces/{workspaceId}/encoding-repair/preview], consumes [multipart/form-data]}: preview(UUID,MultipartFile)
+2026-11-29 12:38:38.563 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ExcelBulkImportController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/bulk], consumes [multipart/form-data]}: bulkImport(UUID,MultipartFile,List,LocalTime,boolean,boolean)
+2026-11-29 12:38:38.569 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ExcelBulkRunBridgeController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/bulk-runs/prepare]}: prepare(Authentication,UUID,UUID,PrepareRequest)
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}/bulk-runs/preview]}: preview(UUID,UUID,int)
+2026-11-29 12:38:38.573 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ExcelImportController:
+	{GET [/api/workspaces/{workspaceId}/excel-imports]}: list(UUID)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/threads-plan]}: threadsPlan(UUID,UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}/publish-progress]}: publishProgress(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/auto-plan/one]}: autoPlanOne(UUID,UUID,int,OffsetDateTime,boolean)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/auto-plan/batch]}: autoPlanBatch(UUID,UUID,BatchPlanRequest)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/export-published], consumes [multipart/form-data]}: exportPublished(UUID,UUID,MultipartFile)
+	{POST [/api/workspaces/{workspaceId}/excel-imports], consumes [multipart/form-data]}: importExcel(UUID,MultipartFile,UUID,LocalTime,boolean)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/threads-plan/all]}: threadsPlanAll(UUID,MultiRequest)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/auto-plan]}: autoPlan(UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}]}: detail(UUID,UUID)
+2026-11-29 12:38:38.580 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ThreadsBulkApprovalController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/threads-prepare]}: prepare(UUID,UUID,Request)
+2026-11-29 12:38:38.581 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ThreadsSourceDateController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/threads-source-dates]}: process(UUID,UUID,Request)
+2026-11-29 12:38:38.584 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.o.c.ExcelOrchestratorQueueController:
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}/orchestrator/queue/{queueId}]}: get(UUID,UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/orchestrator/queue]}: confirm(Authentication,UUID,UUID,Request)
+2026-11-29 12:38:38.586 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.o.c.ExcelPublishingOrchestratorController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/orchestrator/run]}: run(Authentication,UUID,UUID,Request)
+2026-11-29 12:38:38.588 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookGroupController:
+	{GET [/api/workspaces/{workspaceId}/groups]}: list(UUID)
+	{POST [/api/workspaces/{workspaceId}/groups]}: create(UUID,Create)
+	{DELETE [/api/workspaces/{workspaceId}/groups/{id}]}: delete(UUID,UUID)
+2026-11-29 12:38:38.592 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookIdentityController:
+	{GET [/api/workspaces/{workspaceId}/facebook-identities]}: list(UUID,int,int,StatusFilter)
+	{POST [/api/workspaces/{workspaceId}/facebook-identities/{facebookUserId}/sync]}: sync(UUID,String)
+	{POST [/api/workspaces/{workspaceId}/facebook-identities/{facebookUserId}/disconnect]}: disconnect(UUID,String)
+2026-11-29 12:38:38.596 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookIdentityHealthAlertController:
+	{GET [/api/facebook/identity-health/alerts]}: alerts()
+2026-11-29 12:38:38.597 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookIdentitySyncQueueController:
+	{POST [/api/workspaces/{workspaceId}/facebook-identities/sync-runs]}: start(UUID,StartRequest)
+	{GET [/api/workspaces/{workspaceId}/facebook-identities/sync-runs/latest]}: latest(UUID)
+2026-11-29 12:38:38.598 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookLivePreflightController:
+	{GET [/api/workspaces/{workspaceId}/facebook/preflight/jobs/{jobId}]}: checkJob(UUID,UUID)
+2026-11-29 12:38:38.600 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookOAuthController:
+	{GET [/api/facebook/oauth/start]}: start(UUID)
+	{GET [/api/facebook/oauth/bridge]}: bridge(String,HttpServletResponse)
+	{GET [/api/facebook/oauth/callback]}: callback(String,String,String,HttpServletRequest,HttpServletResponse)
+2026-11-29 12:38:38.603 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookPageConnectionController:
+	{GET [/api/workspaces/{workspaceId}/facebook-page-connections]}: list(UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/facebook-page-connections/jobs/{jobId}/binding]}: binding(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/facebook-page-connections/jobs/{jobId}/bind]}: bind(UUID,UUID,BindRequest)
+	{POST [/api/workspaces/{workspaceId}/facebook-page-connections/{connectionId}/disconnect]}: disconnect(UUID,UUID)
+2026-11-29 12:38:38.612 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.FanpageSheetAuditController:
+	{POST [/api/workspaces/{workspaceId}/fanpage/sheet-audit/reconcile-one]}: reconcileOne(UUID,ApplyRequest)
+	{POST [/api/workspaces/{workspaceId}/fanpage/sheet-audit/preview]}: preview(UUID,Request)
+2026-11-29 12:38:38.613 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/preview]}: preview(UUID,PreviewRequest)
+2026-11-29 12:38:38.616 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsImportLinkController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/import-links]}: link(UUID,UUID,LinkRequest)
+2026-11-29 12:38:38.617 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsPublishingBridgeController:
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/publishing-bridge/preview]}: preview(UUID,UUID,UUID,int,int)
+2026-11-29 12:38:38.620 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsQueueBridgeController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/publishing-bridge/queue/confirm]}: confirm(Authentication,UUID,UUID,ConfirmRequest)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/publishing-bridge/queue/preview]}: preview(Authentication,UUID,UUID,UUID,Request)
+2026-11-29 12:38:38.623 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsSyncController:
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections]}: list(UUID)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/rows]}: rows(UUID,UUID,int,int)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections]}: connect(UUID,ConnectRequest)
+	{PATCH [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/auto-sync]}: autoSync(UUID,UUID,boolean)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/sync]}: syncNow(UUID,UUID)
+2026-11-29 12:38:38.631 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsWritebackController:
+	{PATCH [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/writeback]}: enabled(UUID,UUID,boolean)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/writeback/sync]}: sync(UUID,UUID,UUID,int,int,int,String)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/writeback/preview-all]}: previewAll(UUID,UUID,String)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/writeback/preview]}: preview(UUID,UUID,UUID,int,int,int,String)
+2026-11-29 12:38:38.641 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GroupSheetAuditController:
+	{POST [/api/workspaces/{workspaceId}/group/sheet-audit/publish-one]}: publishOne(UUID,PublishRequest)
+	{POST [/api/workspaces/{workspaceId}/group/sheet-audit/preview]}: preview(UUID,Request)
+2026-11-29 12:38:38.645 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.Sh26BulkController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/sh26/import-confirm]}: confirm(UUID,Confirm)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/sh26/existing-posts]}: existingPosts(UUID)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/sh26/imports]}: imports(UUID)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/sh26/import-preview]}: preview(UUID,Request)
+2026-11-29 12:38:38.649 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.Sh26ScheduleController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/sh26/schedule/confirm]}: confirm(UUID,Confirm)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/sh26/schedule/capabilities]}: capabilities(UUID)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/sh26/schedule/jobs]}: jobs(UUID)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/sh26/schedule/preview]}: preview(UUID,Settings)
+2026-11-29 12:38:38.654 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.a.GroupAutomationController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/status]}: status(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/group-automation/confirm]}: confirm(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/group-automation/preview]}: preview(UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/group-automation/due]}: due(UUID,UUID,int)
+2026-11-29 12:38:38.657 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GroupPublishingTaskController:
+	{GET [/api/posts/{postId}/group-tasks]}: list(UUID)
+	{POST [/api/posts/{postId}/group-tasks/{id}/cancel]}: cancel(UUID,UUID)
+	{POST [/api/posts/{postId}/group-tasks]}: create(UUID,Create)
+	{POST [/api/posts/{postId}/group-tasks/{id}/confirm]}: confirm(UUID,UUID,Confirm)
+	{POST [/api/posts/{postId}/group-tasks/{id}/ready]}: ready(UUID,UUID)
+2026-11-29 12:38:38.660 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.d.GroupDispatchReadinessController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/dispatch/status]}: status(UUID,UUID)
+2026-11-29 12:38:38.662 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.d.UnipileAccountController:
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/group-access]}: group(UUID,UUID,String)
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-accounts]}: list(UUID)
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/sync]}: sync(UUID)
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/bind]}: bind(UUID,BindRequest)
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/tasks]}: tasks(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/{accountId}/pause]}: pause(UUID,String,PauseRequest)
+2026-11-29 12:38:38.666 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.d.UnipileManualPublishController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/manual-publish]}: config(UUID)
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/manual-publish]}: publish(UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/manual-publish/recent]}: recent(UUID,UUID)
+2026-11-29 12:38:38.669 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.d.UnipilePilotController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-pilot/preview]}: preview(UUID,UUID,UUID)
+2026-11-29 12:38:38.670 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.e.GroupExcelPlanController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-plan/confirm]}: confirm(UUID,UUID,PlanRequest)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-plan/preview]}: preview(UUID,UUID,PlanRequest)
+2026-11-29 12:38:38.676 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.e.GroupSheetQuickPlanController:
+	{POST [/api/workspaces/{workspaceId}/group-sheet-quick/confirm]}: confirm(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/group-sheet-quick/links/write]}: linksWrite(UUID,LinkRequest)
+	{GET [/api/workspaces/{workspaceId}/group-sheet-quick/tasks/summary]}: taskSummary(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/group-sheet-quick/links/preview]}: linksPreview(UUID,LinkRequest)
+	{POST [/api/workspaces/{workspaceId}/group-sheet-quick/preview]}: preview(UUID,Request)
+2026-11-29 12:38:38.679 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.e.GroupSheetWritebackController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-writeback/write]}: write(UUID,UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-writeback/export.csv], produces [text/csv;charset=UTF-8]}: csv(UUID,UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-writeback/preview]}: preview(UUID,UUID,Request)
+2026-11-29 12:38:38.682 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.e.GroupWritebackTargetController:
+	{GET [/api/workspaces/{workspaceId}/group-writeback-target]}: get(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/group-writeback-target]}: save(UUID,Selection)
+2026-11-29 12:38:38.685 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.q.GroupBackgroundDispatchController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/queue/background-status]}: status(UUID,UUID)
+2026-11-29 12:38:38.686 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.q.GroupQueueTransportController:
+	{POST [/api/workspaces/{workspaceId}/group-automation/queue/probe]}: probe(UUID,UUID)
+2026-11-29 12:38:38.687 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.q.GroupTaskConsumer:
+	{POST [/api/workspaces/{workspaceId}/group-automation/queue/dispatch-test]}: dispatchTest(UUID,UUID)
+2026-11-29 12:38:38.689 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.m.c.CloudinaryTestController:
+	{POST [/api/media-test/upload], consumes [multipart/form-data]}: upload(MultipartFile)
+2026-11-29 12:38:38.690 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.m.c.ExcelImportMediaBatchController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/media/process]}: process(UUID,UUID,int,Integer)
+2026-11-29 12:38:38.692 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.m.c.MediaProcessingController:
+	{POST [/api/posts/{postId}/media/process]}: process(UUID)
+2026-11-29 12:38:38.693 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PostApprovalController:
+	{GET [/api/posts/{postId}/approval/history]}: history(UUID)
+	{POST [/api/posts/{postId}/approval/submit]}: submit(UUID)
+	{POST [/api/posts/{postId}/approval/reject]}: reject(UUID,Reject)
+	{POST [/api/posts/{postId}/approval/approve]}: approve(UUID)
+	{GET [/api/posts/{postId}/approval/status]}: getStatus(UUID)
+2026-11-29 12:38:38.696 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PostMediaController:
+	{GET [/api/posts/{postId}/media]}: list(UUID)
+	{POST [/api/posts/{postId}/media]}: create(UUID,Create)
+	{DELETE [/api/posts/{postId}/media/{id}]}: delete(UUID,UUID)
+2026-11-29 12:38:38.698 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PostController:
+	{PUT [/api/workspaces/{workspaceId}/posts/{id}]}: update(UUID,UUID,Update)
+	{GET [/api/workspaces/{workspaceId}/posts]}: list(UUID,int,int,String,String)
+	{POST [/api/workspaces/{workspaceId}/posts]}: create(UUID,Create)
+	{DELETE [/api/workspaces/{workspaceId}/posts/{id}]}: delete(UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/posts/{id}]}: detail(UUID,UUID)
+2026-11-29 12:38:38.701 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PublishingAttemptController:
+	{GET [/api/jobs/{jobId}/attempts]}: list(UUID)
+2026-11-29 12:38:38.702 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.b.c.FacebookBulkRunController:
+	{GET [/api/facebook/bulk-runs/{runId}]}: get(Authentication,UUID)
+	{POST [/api/facebook/bulk-runs/{runId}/start]}: start(Authentication,UUID)
+	{POST [/api/facebook/bulk-runs/{runId}/cancel]}: cancel(Authentication,UUID)
+	{POST [/api/facebook/bulk-runs]}: create(Authentication,CreateFacebookBulkRunRequest)
+	{PATCH [/api/facebook/bulk-runs/{runId}/reschedule]}: reschedule(Authentication,UUID,RescheduleRequest)
+	{GET [/api/facebook/bulk-runs/{runId}/live-readiness]}: liveReadiness(Authentication,UUID)
+	{GET [/api/facebook/bulk-runs/{runId}/jobs]}: jobs(Authentication,UUID)
+2026-11-29 12:38:38.706 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PublishingJobController:
+	{GET [/api/posts/{postId}/jobs]}: list(UUID)
+	{POST [/api/jobs/{jobId}/cancel]}: cancel(UUID)
+	{POST [/api/posts/{postId}/jobs]}: create(UUID,Create)
+	{PATCH [/api/jobs/{jobId}/reschedule-pending]}: reschedulePending(UUID,ReschedulePendingRequest)
+	{GET [/api/jobs/{jobId}/reviews]}: getReviews(UUID)
+	{GET [/api/workspaces/{workspaceId}/publishing-jobs]}: listWorkspaceJobs(UUID,int,int,String,UUID,String)
+	{PATCH [/api/publishing-jobs/reschedule-batch]}: rescheduleBatch(RescheduleBatchRequest)
+	{POST [/api/jobs/{jobId}/confirm-not-published]}: confirmNotPublished(UUID,ConfirmNotPublished)
+	{POST [/api/jobs/{jobId}/confirm-published]}: confirmPublished(UUID,ConfirmPublished)
+	{POST [/api/jobs/{jobId}/retry]}: retry(UUID)
+2026-11-29 12:38:38.710 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.s.c.SocialAccountController:
+	{GET [/api/workspaces/{workspaceId}/social-accounts]}: list(UUID)
+	{POST [/api/workspaces/{workspaceId}/social-accounts]}: create(UUID,Create)
+	{DELETE [/api/workspaces/{workspaceId}/social-accounts/{id}]}: delete(UUID,UUID)
+2026-11-29 12:38:38.711 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsBulkController:
+	{POST [/api/workspaces/{workspaceId}/threads/bulk-run]}: queue(UUID,BulkRequest)
+2026-11-29 12:38:38.712 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsFacebookSheetController:
+	{POST [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/start]}: start(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/repair-preview]}: repairPreview(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/repair-write]}: repairWrite(UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/recovery]}: recovery(UUID)
+	{POST [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/preview]}: preview(UUID,Request)
+2026-11-29 12:38:38.714 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsOAuthController:
+	{GET [/api/threads/oauth/start]}: start(UUID,HttpServletResponse)
+	{GET [/api/threads/oauth/bridge]}: bridge(String,HttpServletResponse)
+	{GET [/api/threads/oauth/callback]}: callback(String,String,String,HttpServletRequest,HttpServletResponse)
+2026-11-29 12:38:38.716 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsPublishingController:
+	{POST [/api/threads/publishing/jobs/{jobId}/publish-now]}: publishNow(UUID)
+2026-11-29 12:38:38.717 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsSheetJobAuditController:
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-job-audit]}: audit(UUID,Request)
+2026-11-29 12:38:38.717 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsSheetPilotController:
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-pilot/start]}: start(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-pilot/preview]}: preview(UUID,Request)
+2026-11-29 12:38:38.720 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsSheetPlanController:
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-plan/prepare]}: prepare(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-plan/preview]}: preview(UUID,Request)
+2026-11-29 12:38:38.722 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.w.c.WorkspaceMemberController:
+	{DELETE [/api/workspaces/{workspaceId}/members/{userId}]}: remove(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/members]}: add(UUID,Add)
+	{GET [/api/workspaces/{workspaceId}/members]}: list(UUID)
+2026-11-29 12:38:38.726 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.w.c.WorkspaceController:
+	{GET [/api/workspaces]}: list()
+	{POST [/api/workspaces]}: create(Create)
+	{DELETE [/api/workspaces/{id}]}: delete(UUID)
+	{PUT [/api/workspaces/{id}]}: rename(UUID,Create)
+	{GET [/api/workspaces/{id}]}: detail(UUID)
+2026-11-29 12:38:38.729 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	o.s.b.w.a.e.BasicErrorController:
+	{ [/error]}: error(HttpServletRequest)
+	{ [/error], produces [text/html]}: errorHtml(HttpServletRequest,HttpServletResponse)
+2026-11-29 12:38:38.743 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	o.s.w.a.OpenApiWebMvcResource:
+	{GET [/v3/api-docs.yaml], produces [application/vnd.oai.openapi]}: openapiYaml(HttpServletRequest,String,Locale)
+	{GET [/v3/api-docs], produces [application/json]}: openapiJson(HttpServletRequest,String,Locale)
+2026-11-29 12:38:38.744 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	o.s.w.u.SwaggerWelcomeWebMvc:
+	{GET [/swagger-ui.html]}: redirectToUi(HttpServletRequest)
+2026-11-29 12:38:38.745 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	o.s.w.u.SwaggerConfigResource:
+	{GET [/v3/api-docs/swagger-config], produces [application/json]}: openapiJson(HttpServletRequest)
+2026-11-29 12:38:38.752 DEBUG [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 197 mappings in 'requestMappingHandlerMapping'
+2026-11-29 12:38:39.606 INFO  [main] o.s.b.a.e.web.EndpointLinksResolver - Exposing 2 endpoints beneath base path '/actuator'
+2026-11-29 12:38:39.898 INFO  [main] o.s.boot.tomcat.TomcatWebServer - Tomcat started on port 8081 (http) with context path '/'
+2026-11-29 12:38:39.923 INFO  [main] com.socialhub.SocialHubApplication - Started SocialHubApplication in 21.501 seconds (process running for 22.988)
+2026-11-29 12:38:39.960 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:38:39.961 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:38:39.961 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:38:39.961 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:38:43.603 INFO  [http-nio-8081-exec-1] o.a.c.c.C.[Tomcat].[localhost].[/] - Initializing Spring DispatcherServlet 'dispatcherServlet'
+2026-11-29 12:38:43.603 INFO  [http-nio-8081-exec-1] o.s.web.servlet.DispatcherServlet - Initializing Servlet 'dispatcherServlet'
+2026-11-29 12:38:43.605 INFO  [http-nio-8081-exec-1] o.s.web.servlet.DispatcherServlet - Completed initialization in 2 ms
+2026-11-29 12:38:43.618 DEBUG [http-nio-8081-exec-1] o.s.security.web.FilterChainProxy - Securing GET /api/auth/me
+2026-11-29 12:38:43.813 DEBUG [http-nio-8081-exec-1] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:38:43.821 DEBUG [http-nio-8081-exec-1] o.s.security.web.FilterChainProxy - Secured GET /api/auth/me
+2026-11-29 12:38:43.830 TRACE [http-nio-8081-exec-1] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.auth.controller.AuthController#me(Authentication)
+2026-11-29 12:38:44.508 DEBUG [http-nio-8081-exec-2] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces
+2026-11-29 12:38:44.515 DEBUG [http-nio-8081-exec-2] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:38:44.516 DEBUG [http-nio-8081-exec-2] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces
+2026-11-29 12:38:44.517 TRACE [http-nio-8081-exec-2] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.workspace.controller.WorkspaceController#list()
+2026-11-29 12:38:44.681 DEBUG [http-nio-8081-exec-4] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/facebook-identities?page=0&size=20&statusFilter=ALL
+2026-11-29 12:38:44.681 DEBUG [http-nio-8081-exec-8] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/facebook-identities/sync-runs/latest
+2026-11-29 12:38:44.682 DEBUG [http-nio-8081-exec-5] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/social-accounts
+2026-11-29 12:38:44.694 DEBUG [http-nio-8081-exec-5] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:38:44.707 DEBUG [http-nio-8081-exec-5] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/social-accounts
+2026-11-29 12:38:44.709 DEBUG [http-nio-8081-exec-8] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:38:44.710 DEBUG [http-nio-8081-exec-8] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/facebook-identities/sync-runs/latest
+2026-11-29 12:38:44.711 DEBUG [http-nio-8081-exec-4] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:38:44.719 DEBUG [http-nio-8081-exec-4] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/facebook-identities?page=0&size=20&statusFilter=ALL
+2026-11-29 12:38:44.724 TRACE [http-nio-8081-exec-5] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.socialaccount.controller.SocialAccountController#list(UUID)
+2026-11-29 12:38:44.725 TRACE [http-nio-8081-exec-4] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.facebookoauth.controller.FacebookIdentityController#list(UUID, int, int, StatusFilter)
+2026-11-29 12:38:44.725 TRACE [http-nio-8081-exec-8] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.facebookoauth.controller.FacebookIdentitySyncQueueController#latest(UUID)
+2026-11-29 12:38:46.010 DEBUG [http-nio-8081-exec-9] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts/manual-publish
+2026-11-29 12:38:46.010 DEBUG [http-nio-8081-exec-7] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/groups
+2026-11-29 12:38:46.009 DEBUG [http-nio-8081-exec-6] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts
+2026-11-29 12:38:46.036 DEBUG [http-nio-8081-exec-9] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:38:46.039 DEBUG [http-nio-8081-exec-9] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts/manual-publish
+2026-11-29 12:38:46.041 TRACE [http-nio-8081-exec-9] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.grouppublishingtask.dispatch.UnipileManualPublishController#config(UUID)
+2026-11-29 12:38:46.053 DEBUG [http-nio-8081-exec-6] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:38:46.055 DEBUG [http-nio-8081-exec-6] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts
+2026-11-29 12:38:46.056 TRACE [http-nio-8081-exec-6] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.grouppublishingtask.dispatch.UnipileAccountController#list(UUID)
+2026-11-29 12:38:46.056 DEBUG [http-nio-8081-exec-7] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:38:46.057 DEBUG [http-nio-8081-exec-7] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/groups
+2026-11-29 12:38:46.058 TRACE [http-nio-8081-exec-7] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.facebookgroup.controller.FacebookGroupController#list(UUID)
+2026-11-29 12:38:54.972 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:38:54.972 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:38:54.972 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:39:09.984 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:39:09.985 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:39:09.986 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:39:25.032 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:39:25.032 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:39:25.032 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:39:34.368 DEBUG [http-nio-8081-exec-3] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/facebook-identities?page=0&size=20&statusFilter=ALL
+2026-11-29 12:39:34.368 DEBUG [http-nio-8081-exec-10] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/social-accounts
+2026-11-29 12:39:34.397 DEBUG [http-nio-8081-exec-3] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:39:34.397 DEBUG [http-nio-8081-exec-3] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/facebook-identities?page=0&size=20&statusFilter=ALL
+2026-11-29 12:39:34.417 TRACE [http-nio-8081-exec-3] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.facebookoauth.controller.FacebookIdentityController#list(UUID, int, int, StatusFilter)
+2026-11-29 12:39:34.456 DEBUG [http-nio-8081-exec-10] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:39:34.459 DEBUG [http-nio-8081-exec-10] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/social-accounts
+2026-11-29 12:39:34.471 TRACE [http-nio-8081-exec-10] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.socialaccount.controller.SocialAccountController#list(UUID)
+2026-11-29 12:39:34.480 DEBUG [http-nio-8081-exec-1] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/facebook-identities?page=0&size=20&statusFilter=ALL
+2026-11-29 12:39:34.492 DEBUG [http-nio-8081-exec-1] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:39:34.493 DEBUG [http-nio-8081-exec-1] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/facebook-identities?page=0&size=20&statusFilter=ALL
+2026-11-29 12:39:34.496 TRACE [http-nio-8081-exec-1] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.facebookoauth.controller.FacebookIdentityController#list(UUID, int, int, StatusFilter)
+2026-11-29 12:39:39.970 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:39:40.048 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:39:40.048 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:39:40.048 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:39:40.241 DEBUG [http-nio-8081-exec-2] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts/tasks?groupId=a57362d0-a104-4093-9022-c17791f39618
+2026-11-29 12:39:40.242 DEBUG [http-nio-8081-exec-8] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts/manual-publish/recent?groupId=a57362d0-a104-4093-9022-c17791f39618
+2026-11-29 12:39:40.251 DEBUG [http-nio-8081-exec-8] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:39:40.253 DEBUG [http-nio-8081-exec-8] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts/manual-publish/recent?groupId=a57362d0-a104-4093-9022-c17791f39618
+2026-11-29 12:39:40.253 DEBUG [http-nio-8081-exec-2] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:39:40.257 DEBUG [http-nio-8081-exec-2] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts/tasks?groupId=a57362d0-a104-4093-9022-c17791f39618
+2026-11-29 12:39:40.257 TRACE [http-nio-8081-exec-8] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.grouppublishingtask.dispatch.UnipileManualPublishController#recent(UUID, UUID)
+2026-11-29 12:39:40.258 TRACE [http-nio-8081-exec-2] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.grouppublishingtask.dispatch.UnipileAccountController#tasks(UUID, UUID)
+2026-11-29 12:39:45.245 DEBUG [http-nio-8081-exec-4] o.s.security.web.FilterChainProxy - Securing OPTIONS /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts/group-access?groupId=a57362d0-a104-4093-9022-c17791f39618&accountId=acc_01m8gtnd4ae8qrsgczqr90b359
+2026-11-29 12:39:45.261 DEBUG [http-nio-8081-exec-5] o.s.security.web.FilterChainProxy - Securing POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts/group-access?groupId=a57362d0-a104-4093-9022-c17791f39618&accountId=acc_01m8gtnd4ae8qrsgczqr90b359
+2026-11-29 12:39:45.270 DEBUG [http-nio-8081-exec-5] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:39:45.271 DEBUG [http-nio-8081-exec-5] o.s.security.web.FilterChainProxy - Secured POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group-automation/unipile-accounts/group-access?groupId=a57362d0-a104-4093-9022-c17791f39618&accountId=acc_01m8gtnd4ae8qrsgczqr90b359
+2026-11-29 12:39:45.272 TRACE [http-nio-8081-exec-5] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.grouppublishingtask.dispatch.UnipileAccountController#group(UUID, UUID, String)
+2026-11-29 12:39:55.052 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:39:55.052 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:39:55.052 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:40:10.063 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:40:10.064 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:40:10.064 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:40:12.712 DEBUG [http-nio-8081-exec-9] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces
+2026-11-29 12:40:12.828 DEBUG [http-nio-8081-exec-9] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:40:12.831 DEBUG [http-nio-8081-exec-9] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces
+2026-11-29 12:40:12.833 TRACE [http-nio-8081-exec-9] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.workspace.controller.WorkspaceController#list()
+2026-11-29 12:40:21.565 DEBUG [http-nio-8081-exec-6] o.s.security.web.FilterChainProxy - Securing OPTIONS /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group/sheet-audit/preview
+2026-11-29 12:40:21.570 DEBUG [http-nio-8081-exec-7] o.s.security.web.FilterChainProxy - Securing POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group/sheet-audit/preview
+2026-11-29 12:40:21.579 DEBUG [http-nio-8081-exec-7] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:40:21.581 DEBUG [http-nio-8081-exec-7] o.s.security.web.FilterChainProxy - Secured POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group/sheet-audit/preview
+2026-11-29 12:40:21.581 TRACE [http-nio-8081-exec-7] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.googlesheets.controller.GroupSheetAuditController#preview(UUID, Request)
+2026-11-29 12:40:25.070 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:40:25.071 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:40:25.071 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:40:39.983 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:40:40.075 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:40:40.076 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:40:40.076 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:40:55.084 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:40:55.085 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:40:55.085 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:41:00.325 DEBUG [http-nio-8081-exec-1] o.s.security.web.FilterChainProxy - Securing OPTIONS /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group/sheet-audit/publish-one
+2026-11-29 12:41:00.331 DEBUG [http-nio-8081-exec-8] o.s.security.web.FilterChainProxy - Securing POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group/sheet-audit/publish-one
+2026-11-29 12:41:00.338 DEBUG [http-nio-8081-exec-8] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:41:00.339 DEBUG [http-nio-8081-exec-8] o.s.security.web.FilterChainProxy - Secured POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group/sheet-audit/publish-one
+2026-11-29 12:41:00.340 TRACE [http-nio-8081-exec-8] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.googlesheets.controller.GroupSheetAuditController#publishOne(UUID, PublishRequest)
+2026-11-29 12:41:10.092 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:41:10.092 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:41:10.092 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:41:25.095 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:41:25.095 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:41:25.095 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:41:39.986 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:41:40.111 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:41:40.111 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:41:40.111 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:41:55.125 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:41:55.125 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:41:55.125 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:42:10.129 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:42:10.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:42:10.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:42:25.139 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:42:25.139 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:42:25.140 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:42:40.000 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:42:40.156 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:42:40.156 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:42:40.156 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:42:55.167 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:42:55.167 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:42:55.168 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:43:10.170 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:43:10.170 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:43:10.171 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:43:25.173 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:43:25.174 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:43:25.178 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:43:40.012 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:43:40.182 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:43:40.182 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:43:40.182 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:43:55.198 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:43:55.201 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:43:55.201 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:44:10.211 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:44:10.217 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:44:10.218 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:44:25.234 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:44:25.238 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:44:25.239 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:44:40.022 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:44:40.257 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:44:40.257 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:44:40.257 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:44:55.264 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:44:55.264 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:44:55.264 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:45:10.275 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:45:10.275 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:45:10.275 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:45:25.277 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:45:25.277 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:45:25.277 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:45:40.028 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:45:40.294 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:45:40.294 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:45:40.295 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:45:55.317 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:45:55.318 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:45:55.318 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:46:10.329 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:46:10.329 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:46:10.329 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:46:25.334 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:46:25.335 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:46:25.335 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:46:40.043 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:46:40.349 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:46:40.349 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:46:40.349 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:46:55.354 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:46:55.356 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:46:55.356 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:47:10.365 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:47:10.366 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:47:10.366 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:47:25.380 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:47:25.380 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:47:25.380 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:47:40.054 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:47:40.393 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:47:40.395 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:47:40.395 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:47:55.406 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:47:55.407 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:47:55.407 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:48:10.421 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:48:10.421 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:48:10.421 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:48:25.592 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:48:25.595 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:48:25.649 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:48:40.056 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:48:40.687 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:48:40.688 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:48:40.688 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:48:55.695 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:48:55.697 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:48:55.698 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:49:10.717 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:49:10.717 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:49:10.718 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:49:25.733 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:49:25.733 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:49:25.734 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:49:40.099 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:49:40.920 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:49:40.921 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:49:40.922 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:49:55.937 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:49:55.941 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:49:55.941 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:50:10.952 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:50:10.953 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:50:10.953 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:50:25.958 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:50:25.959 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:50:25.959 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:50:40.139 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:50:40.978 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:50:40.979 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:50:40.979 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:50:55.981 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:50:55.981 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:50:55.981 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:51:11.028 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:51:11.028 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:51:11.028 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:51:26.033 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:51:26.034 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:51:26.034 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:51:40.170 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:51:41.038 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:51:41.038 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:51:41.038 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:51:56.044 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:51:56.045 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:51:56.045 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:52:11.054 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:52:11.059 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:52:11.059 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:52:26.087 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:52:26.088 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:52:26.088 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:52:40.204 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:52:41.092 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:52:41.093 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:52:41.094 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:52:56.096 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:52:56.097 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:52:56.097 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:53:11.098 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:53:11.099 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:53:11.099 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:53:26.110 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:53:26.110 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:53:26.110 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:53:40.213 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:53:41.115 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:53:41.115 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:53:41.115 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:53:56.119 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:53:56.119 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:53:56.119 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:54:11.124 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:54:11.124 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:54:11.125 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:54:26.126 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:54:26.126 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:54:26.126 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:54:40.215 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:54:41.128 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:54:41.128 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:54:41.128 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:54:56.129 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:54:56.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:54:56.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:55:11.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:55:11.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:55:11.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:55:26.134 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:55:26.134 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:55:26.134 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:55:40.298 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:55:41.136 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:55:41.136 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:55:41.136 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:55:56.151 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:55:56.162 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:55:56.162 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:56:11.186 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:56:11.188 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:56:11.190 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:56:18.497 DEBUG [http-nio-8081-exec-5] o.s.security.web.FilterChainProxy - Securing GET /api/workspaces
+2026-11-29 12:56:18.822 DEBUG [http-nio-8081-exec-5] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:56:18.831 DEBUG [http-nio-8081-exec-5] o.s.security.web.FilterChainProxy - Secured GET /api/workspaces
+2026-11-29 12:56:18.855 TRACE [http-nio-8081-exec-5] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.workspace.controller.WorkspaceController#list()
+2026-11-29 12:56:20.878 INFO  [SpringApplicationShutdownHook] o.s.boot.tomcat.GracefulShutdown - Commencing graceful shutdown. Waiting for active requests to complete
+2026-11-29 12:56:20.926 INFO  [tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown - Graceful shutdown complete
+2026-11-29 12:56:21.021 INFO  [SpringApplicationShutdownHook] o.s.o.j.LocalContainerEntityManagerFactoryBean - Closing JPA EntityManagerFactory for persistence unit 'default'
+2026-11-29 12:56:21.052 INFO  [SpringApplicationShutdownHook] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Shutdown initiated...
+2026-11-29 12:56:21.065 INFO  [SpringApplicationShutdownHook] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Shutdown completed.
+2026-11-29 12:56:41.584 INFO  [main] com.socialhub.SocialHubApplication - Starting SocialHubApplication using Java 25.0.2 with PID 2196 (D:\vox-social-media\SocialHub_Automation_2K_Phase1_SafePatch\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend\target\classes started by Khanhhy in D:\vox-social-media\SocialHub_Automation_2K_Phase1_SafePatch\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend)
+2026-11-29 12:56:41.589 INFO  [main] com.socialhub.SocialHubApplication - No active profile set, falling back to 1 default profile: "default"
+2026-11-29 12:56:49.312 INFO  [main] o.s.d.r.c.RepositoryConfigurationDelegate - Bootstrapping Spring Data JPA repositories in DEFAULT mode.
+2026-11-29 12:56:49.696 INFO  [main] o.s.d.r.c.RepositoryConfigurationDelegate - Finished Spring Data repository scanning in 362 ms. Found 16 JPA repository interfaces.
+2026-11-29 12:56:51.883 INFO  [main] o.s.boot.tomcat.TomcatWebServer - Tomcat initialized with port 8081 (http)
+2026-11-29 12:56:51.942 INFO  [main] o.a.catalina.core.StandardService - Starting service [Tomcat]
+2026-11-29 12:56:51.943 INFO  [main] o.a.catalina.core.StandardEngine - Starting Servlet engine: [Apache Tomcat/11.0.27]
+2026-11-29 12:56:52.198 INFO  [main] o.s.b.w.c.s.WebApplicationContextInitializer - Root WebApplicationContext: initialization completed in 10491 ms
+2026-11-29 12:56:53.983 INFO  [main] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Starting...
+2026-11-29 12:56:54.412 INFO  [main] com.zaxxer.hikari.pool.HikariPool - HikariPool-1 - Added connection org.postgresql.jdbc.PgConnection@1b485c8b
+2026-11-29 12:56:54.414 INFO  [main] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Start completed.
+2026-11-29 12:56:54.454 INFO  [main] org.flywaydb.core.FlywayExecutor - Database: jdbc:postgresql://localhost:5433/socialhub_test (PostgreSQL 13.23)
+2026-11-29 12:56:55.341 INFO  [main] o.f.core.internal.command.DbValidate - Successfully validated 46 migrations (execution time 00:00.488s)
+2026-11-29 12:56:55.365 INFO  [main] o.f.core.internal.command.DbMigrate - Current version of schema "public": 45
+2026-11-29 12:56:55.397 INFO  [main] o.f.core.internal.command.DbMigrate - Migrating schema "public" to version "46 - confirmed link sync"
+2026-11-29 12:56:55.567 INFO  [main] o.f.core.internal.command.DbMigrate - Successfully applied 1 migration to schema "public", now at version v46 (execution time 00:00.151s)
+2026-11-29 12:56:55.958 INFO  [main] org.hibernate.orm.jpa - HHH008540: Processing PersistenceUnitInfo [name: default]
+2026-11-29 12:56:56.108 INFO  [main] org.hibernate.orm.core - HHH000001: Hibernate ORM core version 7.4.13.Final
+2026-11-29 12:56:56.776 INFO  [main] o.s.o.j.p.SpringPersistenceUnitInfo - No LoadTimeWeaver setup: ignoring JPA class transformer
+2026-11-29 12:56:56.925 WARN  [main] org.hibernate.orm.core - HHH000511: The 13.23.0 version for [org.hibernate.dialect.PostgreSQLDialect] is no longer supported, hence certain features may not work properly.The minimum supported version is 14.0.0. Check the community dialects project for available legacy versions.
+2026-11-29 12:56:56.967 INFO  [main] o.hibernate.orm.connections.pooling - HHH10001005: Database info:
+	Database JDBC URL [jdbc:postgresql://localhost:5433/socialhub_test]
+	Database driver: PostgreSQL JDBC Driver
+	Database dialect: PostgreSQLDialect
+	Database version: 13.23
+	Default catalog/schema: socialhub_test/public
+	Autocommit mode: undefined/unknown
+	Isolation level: READ_COMMITTED [default READ_COMMITTED]
+	JDBC fetch size: none
+	Pool: DataSourceConnectionProvider
+	Minimum pool size: undefined/unknown
+	Maximum pool size: undefined/unknown
+2026-11-29 12:56:59.496 INFO  [main] org.hibernate.orm.core - HHH000489: No JTA platform available (set 'hibernate.transaction.jta.platform' to enable JTA platform integration)
+2026-11-29 12:56:59.588 INFO  [main] o.s.o.j.LocalContainerEntityManagerFactoryBean - Initialized JPA EntityManagerFactory for persistence unit 'default'
+2026-11-29 12:56:59.770 INFO  [main] o.s.d.j.r.q.QueryEnhancerFactories - Hibernate is in classpath; If applicable, HQL parser will be used.
+2026-11-29 12:57:04.880 WARN  [main] o.s.b.s.a.UserDetailsServiceAutoConfiguration - 
+
+Using generated security password: ddbcc1dc-b2ef-4239-87ef-a48e579f02bd
+
+This generated password is for development use only. Your security configuration must be updated before running your application in production.
+
+2026-11-29 12:57:04.894 INFO  [main] o.s.s.c.a.a.c.InitializeUserDetailsBeanManagerConfigurer$InitializeUserDetailsManagerConfigurer - Global AuthenticationManager configured with UserDetailsService bean with name inMemoryUserDetailsManager
+2026-11-29 12:57:05.139 DEBUG [main] o.s.s.web.DefaultSecurityFilterChain - Will secure any request with filters: DisableEncodeUrlFilter, WebAsyncManagerIntegrationFilter, SecurityContextHolderFilter, HeaderWriterFilter, CorsFilter, CsrfFilter, LogoutFilter, , RequestCacheAwareFilter, SecurityContextHolderAwareRequestFilter, AnonymousAuthenticationFilter, SessionManagementFilter, ExceptionTranslationFilter, AuthorizationFilter
+2026-11-29 12:57:05.251 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.b.AccountVaultBulkPublishingController:
+	{POST [/api/workspaces/{workspaceId}/account-vault/bulk-publishing/schedule]}: schedule(UUID,Authentication,BulkRequest)
+	{GET [/api/workspaces/{workspaceId}/account-vault/bulk-publishing/facebook-runs/{runId}/progress]}: progress(UUID,UUID,Authentication)
+	{POST [/api/workspaces/{workspaceId}/account-vault/bulk-publishing/preview]}: preview(UUID,BulkRequest)
+	{POST [/api/workspaces/{workspaceId}/account-vault/bulk-publishing/facebook-runs/{runId}/start]}: startFacebook(UUID,UUID,Authentication)
+2026-11-29 12:57:05.272 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.c.AccountVaultController:
+	{GET [/api/workspaces/{workspaceId}/account-vault/groups]}: groups(UUID)
+	{POST [/api/workspaces/{workspaceId}/account-vault/groups]}: createGroup(UUID,GroupInput)
+	{GET [/api/workspaces/{workspaceId}/account-vault/accounts/{accountId}]}: account(UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/account-vault/accounts]}: accounts(UUID,int,int,String,String,String)
+	{PUT [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}/accounts/{accountId}]}: addAccount(UUID,UUID,UUID)
+	{PUT [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}]}: updateGroup(UUID,UUID,GroupInput)
+	{DELETE [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}/accounts/{accountId}]}: removeAccount(UUID,UUID,UUID)
+	{DELETE [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}]}: deleteGroup(UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/account-vault/groups/{groupId}/accounts]}: groupAccounts(UUID,UUID)
+2026-11-29 12:57:05.278 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.f.FacebookVaultController:
+	{GET [/api/workspaces/{workspaceId}/account-vault/facebook/accounts]}: directory(UUID,int,int)
+	{GET [/api/workspaces/{workspaceId}/account-vault/facebook/pages]}: pages(UUID,String,int,int)
+2026-11-29 12:57:05.284 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.c.AuthController:
+	{POST [/api/auth/register]}: register(Register,HttpServletResponse)
+	{GET [/api/auth/me]}: me(Authentication)
+	{POST [/api/auth/logout]}: logout(HttpServletRequest,HttpServletResponse)
+	{POST [/api/auth/login]}: login(Login,String,HttpServletResponse)
+	{GET [/api/auth/csrf]}: csrf(CsrfToken)
+2026-11-29 12:57:05.290 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.c.AutomationReadinessController:
+	{GET [/api/workspaces/{workspaceId}/automation/readiness]}: readiness(UUID)
+2026-11-29 12:57:05.290 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.h.AccountHealthController:
+	{GET [/api/workspaces/{workspaceId}/automation/accounts/health]}: accounts(UUID)
+2026-11-29 12:57:05.291 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.a.q.AutomationOutboxStatusController:
+	{GET [/api/workspaces/{workspaceId}/automation/queue/status]}: status(UUID)
+2026-11-29 12:57:05.294 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.c.c.CampaignController:
+	{GET [/api/campaigns]}: list(UUID)
+	{POST [/api/campaigns]}: create(Create)
+	{GET [/api/campaigns/{id}/progress]}: progress(UUID)
+	{GET [/api/campaigns/{id}]}: detail(UUID)
+	{POST [/api/campaigns/{id}/jobs]}: addJob(UUID,AddJob)
+	{POST [/api/campaigns/{id}/resume]}: resume(UUID)
+	{POST [/api/campaigns/{id}/pause]}: pause(UUID)
+2026-11-29 12:57:05.296 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.d.DryRunController:
+	{GET [/api/workspaces/{workspaceId}/dry-run/preview]}: preview(UUID)
+2026-11-29 12:57:05.298 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.d.DryRunExcelController:
+	{POST [/api/workspaces/{workspaceId}/dry-run/excel/preview], consumes [multipart/form-data]}: preview(UUID,MultipartFile)
+2026-11-29 12:57:05.301 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.d.DryRunQueueController:
+	{POST [/api/workspaces/{workspaceId}/dry-run/excel/simulate-queue], consumes [multipart/form-data]}: simulate(UUID,MultipartFile)
+2026-11-29 12:57:05.303 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.EncodingRepairController:
+	{POST [/api/workspaces/{workspaceId}/encoding-repair/apply], consumes [multipart/form-data]}: apply(UUID,MultipartFile,String,String)
+	{POST [/api/workspaces/{workspaceId}/encoding-repair/preview], consumes [multipart/form-data]}: preview(UUID,MultipartFile)
+2026-11-29 12:57:05.305 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ExcelBulkImportController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/bulk], consumes [multipart/form-data]}: bulkImport(UUID,MultipartFile,List,LocalTime,boolean,boolean)
+2026-11-29 12:57:05.310 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ExcelBulkRunBridgeController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/bulk-runs/prepare]}: prepare(Authentication,UUID,UUID,PrepareRequest)
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}/bulk-runs/preview]}: preview(UUID,UUID,int)
+2026-11-29 12:57:05.313 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ExcelImportController:
+	{GET [/api/workspaces/{workspaceId}/excel-imports]}: list(UUID)
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}]}: detail(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/auto-plan/batch]}: autoPlanBatch(UUID,UUID,BatchPlanRequest)
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}/publish-progress]}: publishProgress(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/export-published], consumes [multipart/form-data]}: exportPublished(UUID,UUID,MultipartFile)
+	{POST [/api/workspaces/{workspaceId}/excel-imports], consumes [multipart/form-data]}: importExcel(UUID,MultipartFile,UUID,LocalTime,boolean)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/auto-plan/one]}: autoPlanOne(UUID,UUID,int,OffsetDateTime,boolean)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/threads-plan]}: threadsPlan(UUID,UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/threads-plan/all]}: threadsPlanAll(UUID,MultiRequest)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/auto-plan]}: autoPlan(UUID,UUID)
+2026-11-29 12:57:05.321 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ThreadsBulkApprovalController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/threads-prepare]}: prepare(UUID,UUID,Request)
+2026-11-29 12:57:05.322 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.c.ThreadsSourceDateController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/threads-source-dates]}: process(UUID,UUID,Request)
+2026-11-29 12:57:05.324 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.o.c.ExcelOrchestratorQueueController:
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}/orchestrator/queue/{queueId}]}: get(UUID,UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/orchestrator/queue]}: confirm(Authentication,UUID,UUID,Request)
+2026-11-29 12:57:05.326 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.e.o.c.ExcelPublishingOrchestratorController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/orchestrator/run]}: run(Authentication,UUID,UUID,Request)
+2026-11-29 12:57:05.328 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookGroupController:
+	{GET [/api/workspaces/{workspaceId}/groups]}: list(UUID)
+	{POST [/api/workspaces/{workspaceId}/groups]}: create(UUID,Create)
+	{DELETE [/api/workspaces/{workspaceId}/groups/{id}]}: delete(UUID,UUID)
+2026-11-29 12:57:05.330 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookIdentityController:
+	{GET [/api/workspaces/{workspaceId}/facebook-identities]}: list(UUID,int,int,StatusFilter)
+	{POST [/api/workspaces/{workspaceId}/facebook-identities/{facebookUserId}/sync]}: sync(UUID,String)
+	{POST [/api/workspaces/{workspaceId}/facebook-identities/{facebookUserId}/disconnect]}: disconnect(UUID,String)
+2026-11-29 12:57:05.332 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookIdentityHealthAlertController:
+	{GET [/api/facebook/identity-health/alerts]}: alerts()
+2026-11-29 12:57:05.333 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookIdentitySyncQueueController:
+	{POST [/api/workspaces/{workspaceId}/facebook-identities/sync-runs]}: start(UUID,StartRequest)
+	{GET [/api/workspaces/{workspaceId}/facebook-identities/sync-runs/latest]}: latest(UUID)
+2026-11-29 12:57:05.334 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookLivePreflightController:
+	{GET [/api/workspaces/{workspaceId}/facebook/preflight/jobs/{jobId}]}: checkJob(UUID,UUID)
+2026-11-29 12:57:05.337 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookOAuthController:
+	{GET [/api/facebook/oauth/start]}: start(UUID)
+	{GET [/api/facebook/oauth/callback]}: callback(String,String,String,HttpServletRequest,HttpServletResponse)
+	{GET [/api/facebook/oauth/bridge]}: bridge(String,HttpServletResponse)
+2026-11-29 12:57:05.339 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.f.c.FacebookPageConnectionController:
+	{GET [/api/workspaces/{workspaceId}/facebook-page-connections]}: list(UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/facebook-page-connections/jobs/{jobId}/binding]}: binding(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/facebook-page-connections/jobs/{jobId}/bind]}: bind(UUID,UUID,BindRequest)
+	{POST [/api/workspaces/{workspaceId}/facebook-page-connections/{connectionId}/disconnect]}: disconnect(UUID,UUID)
+2026-11-29 12:57:05.342 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.ConfirmedLinkSyncController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/confirmed-link-sync/status]}: status(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/confirmed-link-sync/start]}: start(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/confirmed-link-sync/pause]}: pause(UUID,Request)
+2026-11-29 12:57:05.344 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.FanpageSheetAuditController:
+	{POST [/api/workspaces/{workspaceId}/fanpage/sheet-audit/preview]}: preview(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/fanpage/sheet-audit/reconcile-one]}: reconcileOne(UUID,ApplyRequest)
+2026-11-29 12:57:05.345 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/preview]}: preview(UUID,PreviewRequest)
+2026-11-29 12:57:05.346 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsImportLinkController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/import-links]}: link(UUID,UUID,LinkRequest)
+2026-11-29 12:57:05.348 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsPublishingBridgeController:
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/publishing-bridge/preview]}: preview(UUID,UUID,UUID,int,int)
+2026-11-29 12:57:05.350 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsQueueBridgeController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/publishing-bridge/queue/preview]}: preview(Authentication,UUID,UUID,UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/publishing-bridge/queue/confirm]}: confirm(Authentication,UUID,UUID,ConfirmRequest)
+2026-11-29 12:57:05.353 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsSyncController:
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections]}: list(UUID)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/rows]}: rows(UUID,UUID,int,int)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections]}: connect(UUID,ConnectRequest)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/sync]}: syncNow(UUID,UUID)
+	{PATCH [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/auto-sync]}: autoSync(UUID,UUID,boolean)
+2026-11-29 12:57:05.356 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GoogleSheetsWritebackController:
+	{PATCH [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/writeback]}: enabled(UUID,UUID,boolean)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/writeback/sync]}: sync(UUID,UUID,UUID,int,int,int,String)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/writeback/preview]}: preview(UUID,UUID,UUID,int,int,int,String)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/connections/{connectionId}/writeback/preview-all]}: previewAll(UUID,UUID,String)
+2026-11-29 12:57:05.358 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GroupSheetAuditController:
+	{POST [/api/workspaces/{workspaceId}/group/sheet-audit/preview]}: preview(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/group/sheet-audit/publish-one]}: publishOne(UUID,PublishRequest)
+2026-11-29 12:57:05.360 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.Sh26BulkController:
+	{POST [/api/workspaces/{workspaceId}/google-sheets/sh26/import-preview]}: preview(UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/sh26/imports]}: imports(UUID)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/sh26/import-confirm]}: confirm(UUID,Confirm)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/sh26/existing-posts]}: existingPosts(UUID)
+2026-11-29 12:57:05.364 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.Sh26ScheduleController:
+	{GET [/api/workspaces/{workspaceId}/google-sheets/sh26/schedule/jobs]}: jobs(UUID)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/sh26/schedule/preview]}: preview(UUID,Settings)
+	{POST [/api/workspaces/{workspaceId}/google-sheets/sh26/schedule/confirm]}: confirm(UUID,Confirm)
+	{GET [/api/workspaces/{workspaceId}/google-sheets/sh26/schedule/capabilities]}: capabilities(UUID)
+2026-11-29 12:57:05.367 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.a.GroupAutomationController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/status]}: status(UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/group-automation/due]}: due(UUID,UUID,int)
+	{POST [/api/workspaces/{workspaceId}/group-automation/preview]}: preview(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/group-automation/confirm]}: confirm(UUID,Request)
+2026-11-29 12:57:05.371 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.c.GroupPublishingTaskController:
+	{GET [/api/posts/{postId}/group-tasks]}: list(UUID)
+	{POST [/api/posts/{postId}/group-tasks/{id}/cancel]}: cancel(UUID,UUID)
+	{POST [/api/posts/{postId}/group-tasks]}: create(UUID,Create)
+	{POST [/api/posts/{postId}/group-tasks/{id}/ready]}: ready(UUID,UUID)
+	{POST [/api/posts/{postId}/group-tasks/{id}/confirm]}: confirm(UUID,UUID,Confirm)
+2026-11-29 12:57:05.373 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.d.GroupDispatchReadinessController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/dispatch/status]}: status(UUID,UUID)
+2026-11-29 12:57:05.376 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.d.UnipileAccountController:
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/group-access]}: group(UUID,UUID,String)
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-accounts]}: list(UUID)
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/sync]}: sync(UUID)
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/bind]}: bind(UUID,BindRequest)
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/tasks]}: tasks(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/{accountId}/pause]}: pause(UUID,String,PauseRequest)
+2026-11-29 12:57:05.384 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.d.UnipileManualPublishController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/manual-publish]}: config(UUID)
+	{POST [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/manual-publish]}: publish(UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-accounts/manual-publish/recent]}: recent(UUID,UUID)
+2026-11-29 12:57:05.387 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.d.UnipilePilotController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/unipile-pilot/preview]}: preview(UUID,UUID,UUID)
+2026-11-29 12:57:05.388 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.e.GroupExcelPlanController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-plan/preview]}: preview(UUID,UUID,PlanRequest)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-plan/confirm]}: confirm(UUID,UUID,PlanRequest)
+2026-11-29 12:57:05.389 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.e.GroupSheetQuickPlanController:
+	{POST [/api/workspaces/{workspaceId}/group-sheet-quick/preview]}: preview(UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/group-sheet-quick/tasks/summary]}: taskSummary(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/group-sheet-quick/links/preview]}: linksPreview(UUID,LinkRequest)
+	{POST [/api/workspaces/{workspaceId}/group-sheet-quick/confirm]}: confirm(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/group-sheet-quick/links/write]}: linksWrite(UUID,LinkRequest)
+2026-11-29 12:57:05.392 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.e.GroupSheetWritebackController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-writeback/write]}: write(UUID,UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-writeback/preview]}: preview(UUID,UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/excel-imports/{importId}/group-writeback/export.csv], produces [text/csv;charset=UTF-8]}: csv(UUID,UUID,UUID)
+2026-11-29 12:57:05.393 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.e.GroupWritebackTargetController:
+	{GET [/api/workspaces/{workspaceId}/group-writeback-target]}: get(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/group-writeback-target]}: save(UUID,Selection)
+2026-11-29 12:57:05.396 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.q.GroupBackgroundDispatchController:
+	{GET [/api/workspaces/{workspaceId}/group-automation/queue/background-status]}: status(UUID,UUID)
+2026-11-29 12:57:05.397 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.q.GroupQueueTransportController:
+	{POST [/api/workspaces/{workspaceId}/group-automation/queue/probe]}: probe(UUID,UUID)
+2026-11-29 12:57:05.397 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.g.q.GroupTaskConsumer:
+	{POST [/api/workspaces/{workspaceId}/group-automation/queue/dispatch-test]}: dispatchTest(UUID,UUID)
+2026-11-29 12:57:05.398 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.m.c.CloudinaryTestController:
+	{POST [/api/media-test/upload], consumes [multipart/form-data]}: upload(MultipartFile)
+2026-11-29 12:57:05.399 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.m.c.ExcelImportMediaBatchController:
+	{POST [/api/workspaces/{workspaceId}/excel-imports/{importId}/media/process]}: process(UUID,UUID,int,Integer)
+2026-11-29 12:57:05.400 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.m.c.MediaProcessingController:
+	{POST [/api/posts/{postId}/media/process]}: process(UUID)
+2026-11-29 12:57:05.403 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PostApprovalController:
+	{GET [/api/posts/{postId}/approval/history]}: history(UUID)
+	{POST [/api/posts/{postId}/approval/submit]}: submit(UUID)
+	{POST [/api/posts/{postId}/approval/reject]}: reject(UUID,Reject)
+	{GET [/api/posts/{postId}/approval/status]}: getStatus(UUID)
+	{POST [/api/posts/{postId}/approval/approve]}: approve(UUID)
+2026-11-29 12:57:05.406 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PostMediaController:
+	{GET [/api/posts/{postId}/media]}: list(UUID)
+	{POST [/api/posts/{postId}/media]}: create(UUID,Create)
+	{DELETE [/api/posts/{postId}/media/{id}]}: delete(UUID,UUID)
+2026-11-29 12:57:05.408 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PostController:
+	{PUT [/api/workspaces/{workspaceId}/posts/{id}]}: update(UUID,UUID,Update)
+	{GET [/api/workspaces/{workspaceId}/posts]}: list(UUID,int,int,String,String)
+	{POST [/api/workspaces/{workspaceId}/posts]}: create(UUID,Create)
+	{DELETE [/api/workspaces/{workspaceId}/posts/{id}]}: delete(UUID,UUID)
+	{GET [/api/workspaces/{workspaceId}/posts/{id}]}: detail(UUID,UUID)
+2026-11-29 12:57:05.411 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PublishingAttemptController:
+	{GET [/api/jobs/{jobId}/attempts]}: list(UUID)
+2026-11-29 12:57:05.413 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.b.c.FacebookBulkRunController:
+	{GET [/api/facebook/bulk-runs/{runId}]}: get(Authentication,UUID)
+	{POST [/api/facebook/bulk-runs/{runId}/start]}: start(Authentication,UUID)
+	{POST [/api/facebook/bulk-runs/{runId}/cancel]}: cancel(Authentication,UUID)
+	{POST [/api/facebook/bulk-runs]}: create(Authentication,CreateFacebookBulkRunRequest)
+	{GET [/api/facebook/bulk-runs/{runId}/jobs]}: jobs(Authentication,UUID)
+	{GET [/api/facebook/bulk-runs/{runId}/live-readiness]}: liveReadiness(Authentication,UUID)
+	{PATCH [/api/facebook/bulk-runs/{runId}/reschedule]}: reschedule(Authentication,UUID,RescheduleRequest)
+2026-11-29 12:57:05.416 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.p.c.PublishingJobController:
+	{GET [/api/posts/{postId}/jobs]}: list(UUID)
+	{POST [/api/jobs/{jobId}/cancel]}: cancel(UUID)
+	{POST [/api/posts/{postId}/jobs]}: create(UUID,Create)
+	{POST [/api/jobs/{jobId}/retry]}: retry(UUID)
+	{GET [/api/workspaces/{workspaceId}/publishing-jobs]}: listWorkspaceJobs(UUID,int,int,String,UUID,String)
+	{PATCH [/api/publishing-jobs/reschedule-batch]}: rescheduleBatch(RescheduleBatchRequest)
+	{POST [/api/jobs/{jobId}/confirm-published]}: confirmPublished(UUID,ConfirmPublished)
+	{POST [/api/jobs/{jobId}/confirm-not-published]}: confirmNotPublished(UUID,ConfirmNotPublished)
+	{PATCH [/api/jobs/{jobId}/reschedule-pending]}: reschedulePending(UUID,ReschedulePendingRequest)
+	{GET [/api/jobs/{jobId}/reviews]}: getReviews(UUID)
+2026-11-29 12:57:05.421 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.s.c.SocialAccountController:
+	{GET [/api/workspaces/{workspaceId}/social-accounts]}: list(UUID)
+	{POST [/api/workspaces/{workspaceId}/social-accounts]}: create(UUID,Create)
+	{DELETE [/api/workspaces/{workspaceId}/social-accounts/{id}]}: delete(UUID,UUID)
+2026-11-29 12:57:05.422 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsBulkController:
+	{POST [/api/workspaces/{workspaceId}/threads/bulk-run]}: queue(UUID,BulkRequest)
+2026-11-29 12:57:05.425 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsFacebookSheetController:
+	{POST [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/start]}: start(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/preview]}: preview(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/repair-write]}: repairWrite(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/repair-preview]}: repairPreview(UUID,Request)
+	{GET [/api/workspaces/{workspaceId}/threads/independent-sheet-pilot/recovery]}: recovery(UUID)
+2026-11-29 12:57:05.428 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsOAuthController:
+	{GET [/api/threads/oauth/start]}: start(UUID,HttpServletResponse)
+	{GET [/api/threads/oauth/callback]}: callback(String,String,String,HttpServletRequest,HttpServletResponse)
+	{GET [/api/threads/oauth/bridge]}: bridge(String,HttpServletResponse)
+2026-11-29 12:57:05.429 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsPublishingController:
+	{POST [/api/threads/publishing/jobs/{jobId}/publish-now]}: publishNow(UUID)
+2026-11-29 12:57:05.430 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsSheetJobAuditController:
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-job-audit]}: audit(UUID,Request)
+2026-11-29 12:57:05.430 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsSheetPilotController:
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-pilot/start]}: start(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-pilot/preview]}: preview(UUID,Request)
+2026-11-29 12:57:05.431 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.t.ThreadsSheetPlanController:
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-plan/prepare]}: prepare(UUID,Request)
+	{POST [/api/workspaces/{workspaceId}/threads/sheet-plan/preview]}: preview(UUID,Request)
+2026-11-29 12:57:05.432 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.w.c.WorkspaceMemberController:
+	{DELETE [/api/workspaces/{workspaceId}/members/{userId}]}: remove(UUID,UUID)
+	{POST [/api/workspaces/{workspaceId}/members]}: add(UUID,Add)
+	{GET [/api/workspaces/{workspaceId}/members]}: list(UUID)
+2026-11-29 12:57:05.435 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	c.s.w.c.WorkspaceController:
+	{GET [/api/workspaces]}: list()
+	{POST [/api/workspaces]}: create(Create)
+	{DELETE [/api/workspaces/{id}]}: delete(UUID)
+	{PUT [/api/workspaces/{id}]}: rename(UUID,Create)
+	{GET [/api/workspaces/{id}]}: detail(UUID)
+2026-11-29 12:57:05.438 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	o.s.b.w.a.e.BasicErrorController:
+	{ [/error]}: error(HttpServletRequest)
+	{ [/error], produces [text/html]}: errorHtml(HttpServletRequest,HttpServletResponse)
+2026-11-29 12:57:05.450 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	o.s.w.a.OpenApiWebMvcResource:
+	{GET [/v3/api-docs.yaml], produces [application/vnd.oai.openapi]}: openapiYaml(HttpServletRequest,String,Locale)
+	{GET [/v3/api-docs], produces [application/json]}: openapiJson(HttpServletRequest,String,Locale)
+2026-11-29 12:57:05.452 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	o.s.w.u.SwaggerWelcomeWebMvc:
+	{GET [/swagger-ui.html]}: redirectToUi(HttpServletRequest)
+2026-11-29 12:57:05.453 TRACE [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 
+	o.s.w.u.SwaggerConfigResource:
+	{GET [/v3/api-docs/swagger-config], produces [application/json]}: openapiJson(HttpServletRequest)
+2026-11-29 12:57:05.456 DEBUG [main] o.s.w.s.m.m.a.RequestMappingHandlerMapping - 200 mappings in 'requestMappingHandlerMapping'
+2026-11-29 12:57:06.231 INFO  [main] o.s.b.a.e.web.EndpointLinksResolver - Exposing 2 endpoints beneath base path '/actuator'
+2026-11-29 12:57:06.373 INFO  [main] o.s.boot.tomcat.TomcatWebServer - Tomcat started on port 8081 (http) with context path '/'
+2026-11-29 12:57:06.390 INFO  [main] com.socialhub.SocialHubApplication - Started SocialHubApplication in 26.342 seconds (process running for 27.703)
+2026-11-29 12:57:06.429 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:57:06.430 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:57:06.430 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:57:06.430 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:57:21.433 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:57:21.434 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:57:21.434 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:57:36.438 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:57:36.438 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:57:36.438 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:57:51.439 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:57:51.440 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:57:51.441 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:58:06.466 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:58:06.469 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:58:06.472 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:58:06.493 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:58:12.352 INFO  [http-nio-8081-exec-1] o.a.c.c.C.[Tomcat].[localhost].[/] - Initializing Spring DispatcherServlet 'dispatcherServlet'
+2026-11-29 12:58:12.353 INFO  [http-nio-8081-exec-1] o.s.web.servlet.DispatcherServlet - Initializing Servlet 'dispatcherServlet'
+2026-11-29 12:58:12.369 INFO  [http-nio-8081-exec-1] o.s.web.servlet.DispatcherServlet - Completed initialization in 15 ms
+2026-11-29 12:58:12.421 DEBUG [http-nio-8081-exec-1] o.s.security.web.FilterChainProxy - Securing OPTIONS /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group/sheet-audit/preview
+2026-11-29 12:58:12.544 DEBUG [http-nio-8081-exec-2] o.s.security.web.FilterChainProxy - Securing POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group/sheet-audit/preview
+2026-11-29 12:58:12.943 DEBUG [http-nio-8081-exec-2] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 12:58:12.983 DEBUG [http-nio-8081-exec-2] o.s.security.web.FilterChainProxy - Secured POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/group/sheet-audit/preview
+2026-11-29 12:58:12.996 TRACE [http-nio-8081-exec-2] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.googlesheets.controller.GroupSheetAuditController#preview(UUID, Request)
+2026-11-29 12:58:21.497 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:58:21.497 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:58:21.497 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:58:36.500 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:58:36.500 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:58:36.500 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:58:51.507 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:58:51.507 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:58:51.507 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:59:06.472 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 12:59:06.516 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:59:06.516 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:59:06.516 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:59:21.520 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:59:21.521 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:59:21.521 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:59:36.532 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:59:36.532 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:59:36.532 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 12:59:51.542 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 12:59:51.543 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 12:59:51.543 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:00:06.497 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:00:06.546 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:00:06.546 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:00:06.546 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:00:21.550 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:00:21.551 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:00:21.551 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:00:21.669 DEBUG [http-nio-8081-exec-5] o.s.security.web.FilterChainProxy - Securing OPTIONS /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/google-sheets/confirmed-link-sync/status
+2026-11-29 13:00:21.700 DEBUG [http-nio-8081-exec-6] o.s.security.web.FilterChainProxy - Securing POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/google-sheets/confirmed-link-sync/status
+2026-11-29 13:00:21.708 DEBUG [http-nio-8081-exec-6] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 13:00:21.709 DEBUG [http-nio-8081-exec-6] o.s.security.web.FilterChainProxy - Secured POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/google-sheets/confirmed-link-sync/status
+2026-11-29 13:00:21.711 TRACE [http-nio-8081-exec-6] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.googlesheets.controller.ConfirmedLinkSyncController#status(UUID, Request)
+2026-11-29 13:00:28.768 DEBUG [http-nio-8081-exec-7] o.s.security.web.FilterChainProxy - Securing OPTIONS /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/google-sheets/confirmed-link-sync/start
+2026-11-29 13:00:28.777 DEBUG [http-nio-8081-exec-8] o.s.security.web.FilterChainProxy - Securing POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/google-sheets/confirmed-link-sync/start
+2026-11-29 13:00:28.784 DEBUG [http-nio-8081-exec-8] o.s.s.w.c.CsrfAuthenticationStrategy - Replaced CSRF Token
+2026-11-29 13:00:28.784 DEBUG [http-nio-8081-exec-8] o.s.security.web.FilterChainProxy - Secured POST /api/workspaces/69fcacde-08f0-4e35-b6fb-e802f5b2f993/google-sheets/confirmed-link-sync/start
+2026-11-29 13:00:28.786 TRACE [http-nio-8081-exec-8] o.s.w.s.m.m.a.RequestMappingHandlerMapping - Mapped to com.socialhub.googlesheets.controller.ConfirmedLinkSyncController#start(UUID, Request)
+2026-11-29 13:00:36.559 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:00:36.559 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:00:36.559 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:00:51.563 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:00:51.563 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:00:51.563 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:01:06.513 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:01:06.574 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:01:06.575 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:01:06.575 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:01:21.576 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:01:21.577 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:01:21.577 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:01:36.589 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:01:36.590 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:01:36.590 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:01:51.597 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:01:51.597 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:01:51.597 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:02:07.921 INFO  [scheduling-1] c.s.g.s.GoogleSheetsWritebackService - [SHEETS WRITEBACK BATCH] connection=755f30a6-5a24-4d37-b8e6-3bafdf1401b5 preview=false selected=1 written=1 unchanged=0 conflicts=0
+2026-11-29 13:02:08.902 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:02:08.902 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:02:08.902 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:02:08.902 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:02:23.906 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:02:23.907 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:02:23.907 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:02:38.909 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:02:38.910 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:02:38.910 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:02:53.918 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:02:53.918 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:02:53.918 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:03:08.910 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:03:08.923 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:03:08.923 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:03:08.924 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:03:23.930 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:03:23.930 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:03:23.930 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:03:38.945 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:03:38.946 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:03:38.946 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:03:53.952 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:03:53.952 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:03:53.952 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:04:10.247 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:04:10.247 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:04:10.247 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:04:10.247 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:04:25.257 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:04:25.257 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:04:25.257 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:04:40.260 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:04:40.260 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:04:40.260 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:04:55.270 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:04:55.270 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:04:55.270 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:05:10.263 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:05:10.276 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:05:10.276 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:05:10.276 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:05:25.291 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:05:25.292 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:05:25.292 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:05:40.296 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:05:40.296 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:05:40.296 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:05:55.328 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:05:55.328 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:05:55.328 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:06:12.129 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:06:12.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:06:12.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:06:12.130 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:06:27.139 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:06:27.139 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:06:27.139 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:06:42.152 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:06:42.152 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:06:42.152 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:06:57.159 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:06:57.159 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:06:57.160 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:07:12.132 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:07:12.161 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:07:12.161 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:07:12.161 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:07:27.187 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:07:27.188 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:07:27.188 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:07:42.196 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:07:42.253 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:07:42.253 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:07:57.269 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:07:57.269 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:07:57.270 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:08:13.397 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:08:13.397 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:08:13.397 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:08:13.397 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:08:28.410 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:08:28.410 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:08:28.410 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:08:43.422 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:08:43.423 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:08:43.423 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:08:58.434 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:08:58.434 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:08:58.434 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:09:13.403 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:09:13.446 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:09:13.446 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:09:13.446 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:09:28.447 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:09:28.448 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:09:28.448 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:09:43.461 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:09:43.461 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:09:43.461 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:09:58.464 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:09:58.464 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:09:58.465 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:10:14.557 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:10:14.557 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:10:14.557 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:10:14.557 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:10:29.571 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:10:29.571 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:10:29.572 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:10:44.587 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:10:44.588 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:10:44.588 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:10:59.597 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:10:59.597 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:10:59.597 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:11:14.563 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:11:14.608 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:11:14.608 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:11:14.608 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:11:29.621 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:11:29.621 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:11:29.621 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:11:44.634 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:11:44.635 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:11:44.635 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:11:59.636 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:11:59.636 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:11:59.636 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:12:16.276 INFO  [scheduling-1] c.s.p.e.FacebookReelVerificationWorker - [REEL VERIFY] Scheduler tick | enabled=false | publisherEnabled=false | mode=LIVE
+2026-11-29 13:12:16.276 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:12:16.276 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:12:16.277 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:12:31.279 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:12:31.279 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:12:31.281 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:12:46.312 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:12:46.312 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:12:46.312 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:13:01.412 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=LIVE | bulkEnabled=false | automationLiveEnabled=false
+2026-11-29 13:13:01.414 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-11-29 13:13:01.414 INFO  [scheduling-1] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-11-29 13:13:11.186 INFO  [SpringApplicationShutdownHook] o.s.boot.tomcat.GracefulShutdown - Commencing graceful shutdown. Waiting for active requests to complete
+2026-11-29 13:13:11.416 INFO  [tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown - Graceful shutdown complete
+2026-11-29 13:13:11.516 INFO  [SpringApplicationShutdownHook] o.s.o.j.LocalContainerEntityManagerFactoryBean - Closing JPA EntityManagerFactory for persistence unit 'default'
+2026-11-29 13:13:11.553 INFO  [SpringApplicationShutdownHook] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Shutdown initiated...
+2026-11-29 13:13:11.572 INFO  [SpringApplicationShutdownHook] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Shutdown completed.
+2026-11-29 13:13:53.658 INFO  [main] com.socialhub.SocialHubApplication - Starting SocialHubApplication using Java 25.0.2 with PID 30584 (D:\vox-social-media\SocialHub_Automation_2K_Phase1_SafePatch\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend\target\classes started by Khanhhy in D:\vox-social-media\SocialHub_Automation_2K_Phase1_SafePatch\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend)
+2026-11-29 13:13:53.716 INFO  [main] com.socialhub.SocialHubApplication - No active profile set, falling back to 1 default profile: "default"

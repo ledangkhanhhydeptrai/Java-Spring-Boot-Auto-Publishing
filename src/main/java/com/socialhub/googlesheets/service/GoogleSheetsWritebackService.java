@@ -198,6 +198,27 @@ public class GoogleSheetsWritebackService {
         }
     }
 
+    public record ConfirmedLinkBatch(int cursor, Report report) {
+    }
+
+    /**
+     * Only existing PUBLISHED results, no changes to F/G, no publishing calls.
+     */
+    public ConfirmedLinkBatch syncConfirmedLinks(UUID workspace, UUID id, int cursor) {
+        Connection c = connection(workspace, id);
+        List<Candidate> pending = pendingCandidates(c);
+        if (pending.isEmpty()) return new ConfirmedLinkBatch(1,
+                new Report(id, false, 0, 0, 0, 0, List.of(), List.of()));
+        int start = 0;
+        while (start < pending.size() && pending.get(start).row() <= cursor) start++;
+        int count = Math.min(10, pending.size());
+        List<Candidate> batch = new ArrayList<>(count);
+        for (int n = 0; n < count; n++) batch.add(pending.get((start + n) % pending.size()));
+        synchronized (writeLock) {
+            return new ConfirmedLinkBatch(batch.getLast().row(), executeBatch(c, batch, count, "ALL", false, true));
+        }
+    }
+
     private List<Candidate> pendingCandidates(Connection c) {
         Map<AuditKey, AuditValue> completed = new HashMap<>();
         db.query("""
@@ -321,14 +342,14 @@ public class GoogleSheetsWritebackService {
 
     private Report executeCandidates(Connection c, List<Candidate> candidates, int limit,
                                      String platform, boolean dryRun) {
-        if (dryRun) return executeBatch(c, candidates, limit, platform, true);
+        if (dryRun) return executeBatch(c, candidates, limit, platform, true, false);
         synchronized (writeLock) {
-            return executeBatch(c, candidates, limit, platform, false);
+            return executeBatch(c, candidates, limit, platform, false, false);
         }
     }
 
     private Report executeBatch(Connection c, List<Candidate> candidates, int limit,
-                                String platform, boolean dryRun) {
+                                String platform, boolean dryRun, boolean linksOnly) {
         var rows = new ArrayList<Item>();
         var errors = new ArrayList<String>();
 
@@ -417,7 +438,7 @@ public class GoogleSheetsWritebackService {
                                 ? item.originalDate()
                                 : parseSheetDate(currentF);
 
-                if (dateEligible
+                if (!linksOnly && dateEligible
                         && originalDay != null
                         && item.scheduledAt() != null
                         && item.publishedAt() != null) {
@@ -520,12 +541,12 @@ public class GoogleSheetsWritebackService {
                         looksLikeThreadsLink(newH);
 
                 String newG =
-                        (hasFacebookEvidence || hasThreadsEvidence)
+                        (!linksOnly && (hasFacebookEvidence || hasThreadsEvidence))
                                 ? "Đã đăng"
                                 : currentG;
 
                 String note =
-                        "Single status G (any platform); Threads H; Facebook I";
+                        linksOnly ? "Confirmed links only; F/G preserved" : "Single status G (any platform); Threads H; Facebook I";
 
                 if (!newF.equals(currentF)) {
                     note += "; overdue date F -> " + newF;

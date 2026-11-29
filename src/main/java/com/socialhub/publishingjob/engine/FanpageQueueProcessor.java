@@ -1,6 +1,7 @@
 
 package com.socialhub.publishingjob.engine;
 
+import com.socialhub.automation.ratelimit.PublishingClaimGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.socialhub.facebookoauth.storage.FacebookTokenStorage;
@@ -582,6 +583,14 @@ public class FanpageQueueProcessor {
             }
 
             ClaimedJob job = claimed.getFirst();
+            if (isLive()) {
+                var admission = PublishingClaimGuard.check(db, job.id());
+                if (admission != PublishingClaimGuard.Decision.ALLOWED) {
+                    status.setRollbackOnly();
+                    log.warn("[FANPAGE] Admission denied before network: {}", admission);
+                    return null;
+                }
+            }
 
             db.update("""
                             INSERT INTO publishing_attempts (
@@ -745,6 +754,14 @@ public class FanpageQueueProcessor {
             }
 
             ClaimedJob job = claimed.getFirst();
+            if (isLive()) {
+                var admission = PublishingClaimGuard.check(db, job.id());
+                if (admission != PublishingClaimGuard.Decision.ALLOWED) {
+                    status.setRollbackOnly();
+                    log.warn("[FANPAGE] Admission denied before network: {}", admission);
+                    return null;
+                }
+            }
 
             db.update("""
                             INSERT INTO publishing_attempts (
@@ -918,6 +935,12 @@ public class FanpageQueueProcessor {
                     jobId, allowedPageId, maxImagesPerPost);
             if (rows.isEmpty()) return null;
             ClaimedJob item = rows.getFirst();
+            var admission = PublishingClaimGuard.check(db, item.id());
+            if (admission != PublishingClaimGuard.Decision.ALLOWED) {
+                status.setRollbackOnly();
+                log.warn("[FANPAGE EXACT] Admission denied before network: {}", admission);
+                return null;
+            }
             db.update("""
                     INSERT INTO publishing_attempts(publishing_job_id,attempt_number,status)
                     VALUES (?,?,'PROCESSING')
