@@ -1,0 +1,9 @@
+PASS disabled path cannot claim
+PASS independent mode attempts atomic claim only
+PASS no Threads schedule in dependency claim
+PASS no Facebook or Excel date prerequisite in claim
+PASS registered import and authorized sheet binding
+PASS fresh snapshot and first attempt only
+PASS parameter order and number
+PASS ordinary manual route unchanged
+TOTAL 8/8 service claim checks; no network requests, no real SQL execution

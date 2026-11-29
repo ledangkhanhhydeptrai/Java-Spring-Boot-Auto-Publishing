@@ -406,7 +406,7 @@ public class GoogleSheetsWritebackService {
 
                 boolean dateEligible =
                         (doFb && fbUrl != null)
-                                || (doThreads
+                                || (doFb && doThreads
                                 && threadsPublished
                                 && !fbPublished);
 

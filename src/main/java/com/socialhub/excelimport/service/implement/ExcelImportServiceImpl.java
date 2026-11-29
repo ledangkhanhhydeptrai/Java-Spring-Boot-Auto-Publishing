@@ -60,8 +60,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             int rowNumber,
             String topic,
             String content,
-            String image1,
-            String image2,
+            List<ExcelMediaList.Item> media,
             LocalDate publishDate,
             String status,
             String publishedUrl,
@@ -302,6 +301,13 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             // giới hạn 500 ký tự ở bước import. Validate khi lên lịch Threads.
             // Không đặt lịch đăng cho Post trong bước này.
 
+            // Reject invalid media rows as a whole; never import a partial list.
+            if (row.media() == null) {
+                saveImportRow(excelImport, row, "SKIPPED_INVALID", row.validationError(), null);
+                skippedCount++;
+                continue;
+            }
+
             // 6. Tạo Post.
             Post post = new Post();
 
@@ -318,11 +324,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             post = posts.save(post);
 
             // 7. Lưu ảnh nguồn.
-            savePostMedia(
-                    post,
-                    row.image1(),
-                    row.image2()
-            );
+            savePostMedia(post, row.media());
 
             // 8. Không tạo PublishingJob khi import nháp.
             // Chỉ tạo job sau khi ảnh đã có publicUrl và người dùng đặt lịch.
@@ -557,12 +559,20 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                     }
                 }
 
+                List<ExcelMediaList.Item> media = null;
+                try {
+                    Integer mediaTypeColumn = columns.get("loại media");
+                    String explicitType = mediaTypeColumn == null ? "" : cellText(row, mediaTypeColumn, formatter);
+                    media = ExcelMediaList.parse(image1, image2, explicitType);
+                } catch (IllegalArgumentException e) {
+                    validationError = "Row " + rowNumber + ": " + e.getMessage();
+                }
+
                 result.add(new ImportRow(
                         rowNumber,
                         topic,
                         content,
-                        image1,
-                        image2,
+                        media,
                         publishDate,
                         status,
                         publishedUrl,
@@ -705,34 +715,15 @@ public class ExcelImportServiceImpl implements ExcelImportService {
         return formatter.formatCellValue(cell).trim();
     }
 
-    private void savePostMedia(
-            Post post,
-            String image1,
-            String image2
-    ) {
-        List<String> images = Arrays.asList(
-                image1,
-                image2
-        );
-
-        for (int index = 0;
-             index < images.size();
-             index++) {
-
-            String sourceUrl = images.get(index);
-
-            if (sourceUrl == null ||
-                    sourceUrl.isBlank()) {
-                continue;
-            }
-
+    private void savePostMedia(Post post, List<ExcelMediaList.Item> items) {
+        for (int index = 0; index < items.size(); index++) {
+            ExcelMediaList.Item item = items.get(index);
             PostMedia media = new PostMedia();
             media.setPost(post);
-            media.setSourceUrl(sourceUrl.trim());
-            media.setPublicUrl(null);
-            media.setMediaType("IMAGE");
+            media.setSourceUrl(item.sourceUrl());
+            media.setPublicUrl(item.publicUrl());
+            media.setMediaType(item.mediaType());
             media.setDisplayOrder(index);
-
             postMediaRepository.save(media);
         }
     }

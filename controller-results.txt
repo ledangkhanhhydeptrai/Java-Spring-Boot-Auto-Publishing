@@ -1,0 +1,23 @@
+PASS preview selects existing row
+PASS preview never publishes or writes back
+PASS confirmation required
+PASS stale token rejected
+PASS rejected requests never publish
+PASS changed source rejected
+PASS Facebook absence does not block preview
+PASS no eligible job displayed
+PASS no eligible job cannot start
+PASS unregistered sheet rejected
+PASS external URL rejected
+PASS conflicting gid rejected
+PASS failed sync rejected
+PASS flag defaults to off when not enabled
+PASS disabled pilot cannot start
+PASS scheduled publisher conflict blocks start
+PASS one publish and one scoped writeback
+PASS uncertain publication skips writeback
+PASS missing permalink skips writeback
+PASS writeback failure preserves published status
+PASS writeback conflict not reported success
+PASS mismatched H URL not reported success
+TOTAL 22/22 offline controller scenarios (fake JDBC, fake publisher, fake Sheets)

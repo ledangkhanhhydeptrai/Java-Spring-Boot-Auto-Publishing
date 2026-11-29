@@ -72,6 +72,11 @@ public class ThreadsFacebookSheetController {
     private record Plan(Connection connection, int rows, List<Candidate> candidates, Map<String, Integer> reasons) {
     }
 
+    @GetMapping("/recovery")
+    public ThreadsPublishingService.RecoveryReport recovery(@PathVariable UUID workspaceId) {
+        return publisher.inspectUncertainJobs(workspaceId);
+    }
+
     @PostMapping("/preview")
     public synchronized Preview preview(@PathVariable UUID workspaceId, @RequestBody Request req) {
         access.admin(workspaceId);
@@ -109,23 +114,7 @@ public class ThreadsFacebookSheetController {
     }
 
     private Plan plan(UUID workspace, Request req) {
-        if (req == null || req.spreadsheetUrl() == null || req.spreadsheetUrl().length() > 2048)
-            throw conflict("Google Sheets URL with gid required");
-        String url = req.spreadsheetUrl().trim();
-        var m = URL.matcher(url);
-        var gm = GID.matcher(url);
-        if (!m.matches() || !gm.find()) throw conflict("Use the registered Google Sheets tab URL with gid");
-        String gid = gm.group(1);
-        while (gm.find()) if (!gid.equals(gm.group(1))) throw conflict("Conflicting tab gid");
-        var connections = db.query("""
-                SELECT id FROM google_sheet_connections c WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?
-                  AND tab_name IS NOT NULL AND btrim(tab_name)<>'' AND writeback_enabled=TRUE
-                  AND EXISTS(SELECT 1 FROM google_sheet_import_links l WHERE l.connection_id=c.id AND l.workspace_id=c.workspace_id AND l.enabled=TRUE)
-                """, (rs, n) -> new Connection(rs.getObject(1, UUID.class)), workspace, m.group(1), gid);
-        if (connections.size() != 1)
-            throw conflict("Sheet tab must already be registered, named, linked to imports and writeback enabled by admin");
-        Connection connection = connections.getFirst();
-        // Refresh from registered source; a failed read aborts, never uses a stale snapshot.
+        Connection connection = registeredConnection(workspace, req);
         var refreshed = sync.syncNow(workspace, connection.id());
         if (!"SYNCED".equals(refreshed.status())) throw conflict("Sheet sync not confirmed");
         List<Candidate> candidates = db.query("""
@@ -157,10 +146,15 @@ public class ThreadsFacebookSheetController {
                   AND NOT EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=p.id AND (m.media_type IS NULL OR m.public_url IS NULL OR
                       NOT ((m.media_type='IMAGE' AND m.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/image/upload/[^?#]+([?][^#]*)?$') OR
                            (m.media_type IN ('VIDEO','REEL') AND m.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/video/upload/[^?#]+([?][^#]*)?$'))))
-                  AND ARRAY(SELECT btrim(u) FROM unnest(ARRAY[s.image_1,s.image_2]) u WHERE NULLIF(btrim(u),'') IS NOT NULL)
+                  AND ARRAY(SELECT btrim(replace(u.url,chr(13),''))
+                            FROM unnest(string_to_array(concat_ws(chr(10),s.image_1,s.image_2),chr(10)))
+                                 WITH ORDINALITY AS u(url,pos)
+                            WHERE NULLIF(btrim(replace(u.url,chr(13),'')),'') IS NOT NULL
+                            ORDER BY u.pos)
                       = ARRAY(SELECT btrim(m.public_url) FROM post_media m WHERE m.post_id=p.id ORDER BY m.display_order,m.id)
-                  AND (NOT EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=p.id AND m.media_type IN ('VIDEO','REEL')) OR
-                      (SELECT COUNT(*) FROM post_media m WHERE m.post_id=p.id)=1)
+                  AND (SELECT COUNT(*) FROM post_media m WHERE m.post_id=p.id)<=20
+                  AND (NOT EXISTS (SELECT 1 FROM post_media rm WHERE rm.post_id=p.id AND rm.media_type='REEL')
+                       OR (SELECT COUNT(*) FROM post_media rm WHERE rm.post_id=p.id)=1)
                 ORDER BY s.source_row_number,j.id
                 """, (rs, n) -> new Candidate(rs.getObject("id", UUID.class), rs.getObject("import_id", UUID.class), rs.getInt("source_row_number"), rs.getString("content"), rs.getString("display_name"), rs.getObject("account_id", UUID.class), rs.getString("row_hash"), rs.getInt("media_count"), rs.getString("media_hash")), connection.id(), workspace, connection.id(), workspace);
         Map<String, Integer> reasons = new LinkedHashMap<>();
@@ -169,7 +163,7 @@ public class ThreadsFacebookSheetController {
             if (!readyRows.add(candidate.row())) throw conflict("Ambiguous candidate rows");
         var diagnostics = db.query("""
                 WITH linked AS (
-                    SELECT p.id AS post_id,p.content,COUNT(*) OVER(PARTITION BY p.content) AS matches
+                    SELECT p.id AS post_id,p.content,p.workspace_id,COUNT(*) OVER(PARTITION BY p.content) AS matches
                     FROM google_sheet_import_links l JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
                     JOIN excel_import_rows r ON r.import_id=e.id JOIN posts p ON p.id=r.post_id AND p.workspace_id=e.workspace_id
                     WHERE l.connection_id=? AND l.workspace_id=? AND l.enabled=TRUE
@@ -178,12 +172,16 @@ public class ThreadsFacebookSheetController {
                     WHERE s.connection_id=? AND s.present_in_sheet=TRUE
                 ) SELECT s.source_row_number, CASE
                     WHEN COALESCE(btrim(s.source_published_url),'')<>'' THEN 'HAS_H'
-                    WHEN s.publish_eligible IS NOT TRUE THEN 'SHEET_STATUS_OR_CONTENT'
                     WHEN s.matches<>1 OR l.post_id IS NULL THEN 'AMBIGUOUS_MAPPING'
                     WHEN EXISTS (SELECT 1 FROM publishing_jobs t JOIN social_accounts ta ON ta.id=t.social_account_id
                         WHERE t.post_id=l.post_id AND ta.platform='THREADS' AND ta.workspace_id=? AND (t.status='PUBLISHED' OR t.external_post_id IS NOT NULL OR t.published_at IS NOT NULL OR t.published_url IS NOT NULL)) THEN 'PUBLISHED_OR_RESULT_REVIEW'
+                    WHEN s.publish_eligible IS NOT TRUE AND lower(btrim(s.source_status))='đã đăng' AND COALESCE(btrim(s.content),'')<>'' THEN 'G_SHARED_PUBLISHED_NO_H'
+                    WHEN s.publish_eligible IS NOT TRUE THEN 'SHEET_STATUS_OR_CONTENT'
                     WHEN NOT EXISTS (SELECT 1 FROM publishing_jobs t JOIN social_accounts ta ON ta.id=t.social_account_id
                         WHERE t.post_id=l.post_id AND ta.platform='THREADS' AND ta.workspace_id=?) THEN 'NO_THREADS_JOB'
+                    WHEN EXISTS (SELECT 1 FROM publishing_jobs t JOIN social_accounts ta ON ta.id=t.social_account_id
+                        JOIN publishing_jobs active ON active.social_account_id=t.social_account_id
+                        WHERE t.post_id=l.post_id AND ta.platform='THREADS' AND ta.workspace_id=l.workspace_id AND active.status IN ('PROCESSING','NEEDS_REVIEW')) THEN 'ACCOUNT_UNCERTAIN'
                     ELSE 'OTHER_REVIEW' END AS reason
                     FROM sheet s LEFT JOIN linked l ON l.content=s.content AND l.matches=1
                     ORDER BY s.source_row_number
@@ -201,6 +199,114 @@ public class ThreadsFacebookSheetController {
         }
         if (!readyRows.isEmpty()) throw conflict("Candidate not in current sheet");
         return new Plan(connection, refreshed.readRows(), candidates, Map.copyOf(reasons));
+    }
+
+    private Connection registeredConnection(UUID workspace, Request req) {
+        if (req == null || req.spreadsheetUrl() == null || req.spreadsheetUrl().length() > 2048)
+            throw conflict("Google Sheets URL with gid required");
+        String url = req.spreadsheetUrl().trim();
+        var m = URL.matcher(url);
+        var gm = GID.matcher(url);
+        if (!m.matches() || !gm.find()) throw conflict("Use the registered Google Sheets tab URL with gid");
+        String gid = gm.group(1);
+        while (gm.find()) if (!gid.equals(gm.group(1))) throw conflict("Conflicting tab gid");
+        var connections = db.query("""
+                SELECT id FROM google_sheet_connections c WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?
+                  AND tab_name IS NOT NULL AND btrim(tab_name)<>'' AND writeback_enabled=TRUE
+                  AND EXISTS(SELECT 1 FROM google_sheet_import_links l WHERE l.connection_id=c.id AND l.workspace_id=c.workspace_id AND l.enabled=TRUE)
+                """, (rs, n) -> new Connection(rs.getObject(1, UUID.class)), workspace, m.group(1), gid);
+        if (connections.size() != 1)
+            throw conflict("Sheet tab must already be registered, named, linked to imports and writeback enabled by admin");
+        Connection connection = connections.getFirst();
+        return connection;
+    }
+
+    public record RepairPreview(Integer row, String content, String publishedUrl, String previewToken, boolean enabled,
+                                String message) {
+    }
+
+    private record RepairCandidate(UUID jobId, UUID importId, int row, String content, String externalId,
+                                   String publishedUrl, String rowHash) {
+    }
+
+    @PostMapping("/repair-preview")
+    public synchronized RepairPreview repairPreview(@PathVariable UUID workspaceId, @RequestBody Request req) {
+        access.admin(workspaceId);
+        Connection c = registeredConnection(workspaceId, req);
+        var item = repairCandidate(workspaceId, c);
+        if (item == null)
+            return new RepairPreview(null, null, null, null, false, "Không có link H thiếu đủ bằng chứng để khôi phục.");
+        var report = writeback.preview(workspaceId, c.id(), item.importId(), item.row(), item.row(), 1, "THREADS");
+        if (!repairReportMatches(report, item))
+            throw conflict("Writeback preview conflict; verify the actual sheet row");
+        return new RepairPreview(item.row(), item.content(), item.publishedUrl(), repairToken(c, item), enabled, "Chỉ ghi kết quả đã xác nhận; không gọi API đăng bài.");
+    }
+
+    @PostMapping("/repair-write")
+    public synchronized Result repairWrite(@PathVariable UUID workspaceId, @RequestBody Request req) {
+        access.admin(workspaceId);
+        if (!enabled || req == null || !req.confirmOne() || req.previewToken() == null)
+            throw conflict("Repair requires isolated mode and explicit confirmation");
+        Connection c = registeredConnection(workspaceId, req);
+        var item = repairCandidate(workspaceId, c);
+        if (item == null || !repairToken(c, item).equals(req.previewToken()))
+            throw conflict("Repair candidate changed; preview again");
+        var before = writeback.preview(workspaceId, c.id(), item.importId(), item.row(), item.row(), 1, "THREADS");
+        if (!repairReportMatches(before, item)) throw conflict("Writeback preview conflict; no write sent");
+        try {
+            var report = writeback.writeNow(workspaceId, c.id(), item.importId(), item.row(), item.row(), 1, "THREADS");
+            String state = !repairReportMatches(report, item) ? "REVIEW" : report.written() == 1 ? "WRITTEN" : report.unchanged() == 1 ? "ALREADY_CURRENT" : "REVIEW";
+            return new Result("PUBLISHED", item.publishedUrl(), state, "Chỉ đồng bộ kết quả cũ, không xuất bản lại.");
+        } catch (RuntimeException ex) {
+            return new Result("PUBLISHED", item.publishedUrl(), "REVIEW", "Chưa xác nhận ghi H. Không đăng lại bài.");
+        }
+    }
+
+    private static boolean repairReportMatches(GoogleSheetsWritebackService.Report r, RepairCandidate item) {
+        return r.conflicts() == 0 && r.errors().isEmpty() && r.candidates() == 1 && r.rows().size() == 1
+                && r.rows().getFirst().sheetRow() == item.row() && r.rows().getFirst().threadsPublished()
+                && item.publishedUrl().equals(r.rows().getFirst().threadsUrl());
+    }
+
+    private RepairCandidate repairCandidate(UUID workspace, Connection c) {
+        var fresh = sync.syncNow(workspace, c.id());
+        if (!"SYNCED".equals(fresh.status())) throw conflict("Sheet sync not confirmed");
+        var rows = db.query("""
+                WITH linked AS (
+                    SELECT e.id AS import_id,p.id AS post_id,p.content,r.processing_status,e.social_account_id,
+                           COUNT(*) OVER(PARTITION BY p.content) AS matches
+                    FROM google_sheet_import_links l JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
+                    JOIN excel_import_rows r ON r.import_id=e.id JOIN posts p ON p.id=r.post_id AND p.workspace_id=e.workspace_id
+                    WHERE l.connection_id=? AND l.workspace_id=? AND l.enabled=TRUE
+                ), sheet AS (
+                    SELECT s.*,COUNT(*) OVER(PARTITION BY s.content) AS matches FROM google_sheet_staged_rows s
+                    WHERE s.connection_id=? AND s.present_in_sheet=TRUE
+                ) SELECT j.id,l.import_id,s.source_row_number,l.content,j.external_post_id,j.published_url,s.row_hash
+                  FROM sheet s JOIN linked l ON l.content=s.content AND l.matches=1 AND s.matches=1
+                  JOIN publishing_jobs j ON j.post_id=l.post_id JOIN social_accounts a ON a.id=j.social_account_id
+                  WHERE a.workspace_id=? AND a.platform='THREADS' AND j.status='PUBLISHED'
+                    AND j.external_post_id ~ '^[0-9]+$' AND j.published_at IS NOT NULL
+                    AND (j.published_url LIKE 'https://www.threads.com/%' OR j.published_url LIKE 'https://www.threads.net/%')
+                    AND COALESCE(btrim(s.source_published_url),'')='' AND l.social_account_id IS NOT NULL
+                    AND (l.processing_status IS NULL OR l.processing_status NOT LIKE 'SKIPPED_%')
+                    AND NOT EXISTS (SELECT 1 FROM publishing_jobs t JOIN social_accounts ta ON ta.id=t.social_account_id
+                        WHERE t.id<>j.id AND ta.platform='THREADS' AND t.post_id=j.post_id)
+                    AND NOT EXISTS (SELECT 1 FROM publishing_jobs t WHERE t.id<>j.id AND t.social_account_id=j.social_account_id AND t.external_post_id=j.external_post_id)
+                  ORDER BY s.source_row_number,j.id LIMIT 1
+                """, (rs, n) -> new RepairCandidate(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getInt(3), rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7)), c.id(), workspace, c.id(), workspace);
+        if (rows.isEmpty()) return null;
+        var item = rows.getFirst();
+        if (!ThreadsPublishingService.validRecoveryLink(item.publishedUrl()))
+            throw conflict("Invalid recorded Threads permalink");
+        return item;
+    }
+
+    private static String repairToken(Connection c, RepairCandidate item) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(("repair\u001f" + c.id() + "\u001f" + item).getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static String token(Connection connection, Candidate c) {

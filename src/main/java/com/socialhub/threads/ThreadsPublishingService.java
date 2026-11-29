@@ -82,7 +82,11 @@ public class ThreadsPublishingService {
             AND EXISTS (SELECT 1 FROM google_sheet_staged_rows s WHERE s.connection_id=CAST(? AS uuid)
                         AND s.source_row_number=? AND s.present_in_sheet=TRUE AND s.row_hash=?
                         AND COALESCE(btrim(s.source_published_url),'')='' AND s.publish_eligible=TRUE AND s.content=p.content
-                        AND ARRAY(SELECT btrim(u) FROM unnest(ARRAY[s.image_1,s.image_2]) u WHERE NULLIF(btrim(u),'') IS NOT NULL)
+                        AND ARRAY(SELECT btrim(replace(u.url,chr(13),''))
+                                FROM unnest(string_to_array(concat_ws(chr(10),s.image_1,s.image_2),chr(10)))
+                                     WITH ORDINALITY AS u(url,pos)
+                                WHERE NULLIF(btrim(replace(u.url,chr(13),'')),'') IS NOT NULL
+                                ORDER BY u.pos)
                             = ARRAY(SELECT btrim(m.public_url) FROM post_media m WHERE m.post_id=p.id ORDER BY m.display_order,m.id))
             AND NOT EXISTS (SELECT 1 FROM publishing_jobs other JOIN social_accounts oa ON oa.id=other.social_account_id
                   JOIN posts op ON op.id=other.post_id WHERE other.id<>j.id AND oa.platform='THREADS'
@@ -126,7 +130,10 @@ public class ThreadsPublishingService {
     private record Claim(UUID jobId, int attempt, UUID accountId, String text) {
     }
 
-    private record MediaItem(UUID id, String publicUrl, String mediaType) {
+    record MediaItem(UUID id, String publicUrl, String sourceType) {
+        String mediaType() {
+            return normalizeMediaType(sourceType);
+        }
     }
 
     @Value("${app.threads.publisher-batch-size:3}")
@@ -192,6 +199,8 @@ public class ThreadsPublishingService {
                                OR (m.media_type='IMAGE' AND m.public_url !~* '^https://res[.]cloudinary[.]com/[^/?#]+/image/upload/[^?#]+([?][^#]*)?$')
                                OR (m.media_type IN ('VIDEO','REEL') AND m.public_url !~* '^https://res[.]cloudinary[.]com/[^/?#]+/video/upload/[^?#]+([?][^#]*)?$')))
                       AND (SELECT COUNT(*) FROM post_media m WHERE m.post_id=p.id) <= 20
+                      AND (NOT EXISTS (SELECT 1 FROM post_media rm WHERE rm.post_id=p.id AND rm.media_type='REEL')
+                           OR (SELECT COUNT(*) FROM post_media rm WHERE rm.post_id=p.id)=1)
                       AND (
                           NOT EXISTS (SELECT 1 FROM post_media vm WHERE vm.post_id=p.id AND vm.media_type IN ('VIDEO','REEL'))
                           OR (SELECT COUNT(*) FROM post_media vm WHERE vm.post_id=p.id) = 1
@@ -291,7 +300,9 @@ public class ThreadsPublishingService {
                                OR (m.media_type='IMAGE' AND m.public_url !~* '^https://res[.]cloudinary[.]com/[^/?#]+/image/upload/[^?#]+([?][^#]*)?$')
                                OR (m.media_type IN ('VIDEO','REEL') AND m.public_url !~* '^https://res[.]cloudinary[.]com/[^/?#]+/video/upload/[^?#]+([?][^#]*)?$')))
                       AND (SELECT COUNT(*) FROM post_media m WHERE m.post_id=p.id) <= 20
-                      AND (
+                      AND (NOT EXISTS (SELECT 1 FROM post_media rm WHERE rm.post_id=p.id AND rm.media_type='REEL')
+                           OR (SELECT COUNT(*) FROM post_media rm WHERE rm.post_id=p.id)=1)
+                      AND (FALSE /* sheet carousel mode */ OR
                           NOT EXISTS (SELECT 1 FROM post_media vm WHERE vm.post_id=p.id AND vm.media_type IN ('VIDEO','REEL'))
                           OR (SELECT COUNT(*) FROM post_media vm WHERE vm.post_id=p.id) = 1
                       )
@@ -304,6 +315,7 @@ public class ThreadsPublishingService {
             if (dependency != null) {
                 sql = sql.replace("AND COALESCE(j.scheduled_at,j.created_at)<=NOW()",
                         "AND j.attempt_count=0 " + SHEET_SNAPSHOT_SQL);
+                sql = sql.replace("FALSE /* sheet carousel mode */", "TRUE /* sheet carousel mode */");
                 args = append(args, dependencyArgs(dependency));
             }
             var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4)), args);
@@ -329,12 +341,17 @@ public class ThreadsPublishingService {
 
             requireApprovedForPublish(claim.jobId(), claim.attempt());
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
+            List<MediaItem> media = getPostMedia(claim.jobId());
+            validateMedia(media, dependency != null);
+            if (dependency != null && !mediaSnapshot(media).equals(dependency.mediaHash()))
+                throw new IllegalStateException("Approved media snapshot changed; no Threads request");
+            requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
-            String creationId = createThreadsContainer(base, token, claim.text(), claim.jobId(), claim.attempt());
+            String creationId = createThreadsContainer(base, token, claim.text(), claim.jobId(), claim.attempt(), media);
             log.info("[THREADS] Container created | jobId={}, creationId={}", claim.jobId(), creationId);
             // Video encoding can take longer than image processing.
-            boolean videoPost = getPostMedia(claim.jobId()).stream().anyMatch(m -> "VIDEO".equals(m.mediaType()));
+            boolean videoPost = media.stream().anyMatch(m -> "VIDEO".equals(m.mediaType()));
             awaitContainerReady(creationId, token, claim.jobId(), videoPost ? 60 : 6);
             // Parent FINISHED can precede visibility at Meta's publish endpoint.
             // One publish attempt only: NEVER blindly retry /threads_publish.
@@ -467,35 +484,50 @@ public class ThreadsPublishingService {
                 JOIN publishing_jobs j ON j.post_id = m.post_id
                 WHERE j.id = ?
                 ORDER BY m.display_order ASC, m.id ASC
-                """, (rs, i) -> new MediaItem(rs.getObject("id", UUID.class), rs.getString("public_url"), normalizeMediaType(rs.getString("media_type"))), jobId);
+                """, (rs, i) -> new MediaItem(rs.getObject("id", UUID.class), rs.getString("public_url"), rs.getString("media_type")), jobId);
     }
 
-    private String createThreadsContainer(String base, String token, String text, UUID jobId, int attempt) throws Exception {
-        List<MediaItem> media = getPostMedia(jobId);
-        if (media.size() > 20) throw new IllegalArgumentException("Threads carousel supports at most 20 images");
-        long videoCount = media.stream().filter(m -> "VIDEO".equals(m.mediaType())).count();
-        if (videoCount > 0 && (videoCount != 1 || media.size() != 1)) {
-            throw new IllegalArgumentException("Use one VIDEO per Threads post; mixed media is not supported yet");
-        }
+    static String mediaSnapshot(List<MediaItem> media) {
+        return media.stream().map(m -> m.id() + ":" + m.sourceType() + ":" + m.publicUrl())
+                .collect(java.util.stream.Collectors.joining("\n"));
+    }
+
+    static void validateMedia(List<MediaItem> media, boolean allowMixedCarousel) {
+        if (media.size() > 20)
+            throw new IllegalArgumentException("Threads supports at most 20 media items per carousel");
+        if (media.size() > 1 && media.stream().anyMatch(m -> "REEL".equals(m.sourceType())))
+            throw new IllegalArgumentException("REEL requires exactly one video");
+        if (!allowMixedCarousel && media.size() > 1 && media.stream().anyMatch(m -> "VIDEO".equals(m.mediaType())))
+            throw new IllegalArgumentException("Legacy route accepts images or one video only");
         for (MediaItem item : media) {
-            if (!"IMAGE".equals(item.mediaType()) && !"VIDEO".equals(item.mediaType()))
-                throw new IllegalArgumentException("Unsupported Threads media type");
             if (!validThreadsMediaUrl(item.mediaType(), item.publicUrl()))
                 throw new IllegalArgumentException("Use a public Cloudinary HTTPS upload URL matching IMAGE or VIDEO");
         }
+    }
+
+    static String mediaForm(MediaItem item, boolean child) {
+        if (!validThreadsMediaUrl(item.mediaType(), item.publicUrl()))
+            throw new IllegalArgumentException("Invalid Threads media");
+        String form = "VIDEO".equals(item.mediaType())
+                ? "media_type=VIDEO&video_url=" + enc(item.publicUrl())
+                : "media_type=IMAGE&image_url=" + enc(item.publicUrl());
+        return form + (child ? "&is_carousel_item=true" : "");
+    }
+
+    private String createThreadsContainer(String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media) throws Exception {
         if (media.isEmpty()) {
             return requireContainerId(post(base + "/threads", "media_type=TEXT&text=" + enc(text), token, jobId, attempt));
         }
         if (media.size() == 1) {
             MediaItem item = media.getFirst();
-            String body = "VIDEO".equals(item.mediaType()) ? "media_type=VIDEO&video_url=" + enc(item.publicUrl()) : "media_type=IMAGE&image_url=" + enc(item.publicUrl());
+            String body = mediaForm(item, false);
             return requireContainerId(post(base + "/threads", body + "&text=" + enc(text), token, jobId, attempt));
         }
         List<String> children = new ArrayList<>();
         for (MediaItem item : media) {
-            String childId = requireContainerId(post(base + "/threads", "media_type=IMAGE&image_url=" + enc(item.publicUrl()) + "&is_carousel_item=true", token, jobId, attempt));
+            String childId = requireContainerId(post(base + "/threads", mediaForm(item, true), token, jobId, attempt));
             log.info("[THREADS] Carousel child created | jobId={}, mediaId={}, childId={}", jobId, item.id(), childId);
-            awaitContainerReady(childId, token, jobId);
+            awaitContainerReady(childId, token, jobId, "VIDEO".equals(item.mediaType()) ? 60 : 6);
             children.add(childId);
         }
         // The last FINISHED response can precede availability of the child ID on
@@ -561,13 +593,129 @@ public class ThreadsPublishingService {
                     JOIN posts p ON p.id = j.post_id
                     JOIN social_accounts a ON a.id = j.social_account_id
                     WHERE j.id = ? AND j.status = 'PROCESSING' AND j.attempt_count = ?
+                      AND j.locked_until > NOW() + INTERVAL '65 seconds'
                       AND p.status IN ('READY', 'SCHEDULED') AND p.approval_status = 'APPROVED'
                       AND a.platform = 'THREADS' AND a.status = 'CONNECTED'
                       AND a.workspace_id = p.workspace_id
                 )
                 """, Boolean.class, jobId, attempt);
         if (!Boolean.TRUE.equals(approved))
-            throw new IllegalStateException("Threads publishing blocked: post not approved or job not eligible");
+            throw new IllegalStateException("Threads publishing blocked: approval, account, job or remaining lease invalid");
+    }
+
+
+    public record RecoveryMatch(String id, String permalink, String timestamp, String mediaType,
+                                boolean alreadyRecorded) {
+    }
+
+    public record RecoveryJob(UUID jobId, String status, String content, String startedAt,
+                              String account, List<RecoveryMatch> matches) {
+    }
+
+    public record RecoveryReport(List<RecoveryJob> jobs, int scannedPosts, String message) {
+    }
+
+    private record RecoveryRow(UUID jobId, UUID accountId, String status, String content,
+                               OffsetDateTime startedAt, String account) {
+    }
+
+    private record RemotePost(String id, String permalink, String timestamp, String text, String mediaType) {
+    }
+
+    // Read-only evidence collection. Never changes job status or submits media.
+    public synchronized RecoveryReport inspectUncertainJobs(UUID workspaceId) {
+        access.admin(workspaceId);
+        var rows = db.query("""
+                SELECT j.id, j.social_account_id, j.status, p.content, j.processing_started_at, a.display_name
+                FROM publishing_jobs j JOIN posts p ON p.id=j.post_id
+                JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=p.workspace_id
+                WHERE p.workspace_id=? AND a.platform='THREADS' AND j.status IN ('NEEDS_REVIEW','PROCESSING')
+                ORDER BY j.processing_started_at NULLS LAST,j.id LIMIT 101
+                """, (rs, n) -> new RecoveryRow(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getString(3),
+                rs.getString(4), rs.getObject(5, OffsetDateTime.class), rs.getString(6)), workspaceId);
+        if (rows.isEmpty()) return new RecoveryReport(List.of(), 0, "Không có job Threads cần đối soát.");
+        var accountIds = rows.stream().map(RecoveryRow::accountId).distinct().toList();
+        if (rows.size() > 100 || accountIds.size() != 1)
+            throw new ApiException(HttpStatus.CONFLICT, "Đối soát giới hạn một tài khoản và tối đa 100 job; cần kiểm tra quản trị.");
+        UUID accountId = accountIds.getFirst();
+        var account = accounts.findById(accountId).orElseThrow(() -> new ApiException(HttpStatus.CONFLICT, "Không tìm thấy tài khoản Threads"));
+        if (account.tokenExpiresAt == null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now()) || account.externalAccountId == null || !account.externalAccountId.matches("[0-9]+"))
+            throw new ApiException(HttpStatus.CONFLICT, "Tài khoản Threads cần kiểm tra kết nối/token.");
+        // Only query official own-posts endpoint; never follow arbitrary paging URLs.
+        var posts = new java.util.LinkedHashMap<String, RemotePost>();
+        boolean more = false;
+        String warning = "";
+        try {
+            String token = decrypt(account.accessTokenEncrypted);
+            String cursor = "";
+            var seenCursors = new java.util.HashSet<String>();
+            for (int page = 0; page < 8; page++) {
+                String url = GRAPH_BASE + account.externalAccountId + "/threads?fields=id,text,permalink,timestamp,media_type&limit=50" + (cursor.isEmpty() ? "" : "&after=" + enc(cursor));
+                var req = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(15))
+                        .header("Authorization", "Bearer " + token).GET().build();
+                var response = http.send(req, HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() != 200) {
+                    warning = "Meta trả HTTP " + response.statusCode() + "; dừng đọc, không suy ra bài chưa đăng.";
+                    break;
+                }
+                JsonNode doc = json.readTree(response.body());
+                if (!doc.path("data").isArray()) {
+                    warning = "Meta không trả danh sách hợp lệ.";
+                    break;
+                }
+                for (JsonNode item : doc.path("data")) {
+                    String id = item.path("id").asText("");
+                    String link = item.path("permalink").asText("");
+                    if (id.matches("[0-9]+") && validRecoveryLink(link))
+                        posts.putIfAbsent(id, new RemotePost(id, link, item.path("timestamp").asText(""), item.path("text").asText(""), item.path("media_type").asText("")));
+                }
+                more = !doc.path("paging").path("next").asText("").isBlank();
+                if (!more) break;
+                String next = doc.path("paging").path("cursors").path("after").asText("");
+                if (next.isBlank() || next.equals(cursor) || next.length() > 2048 || !seenCursors.add(next)) {
+                    warning = "Không thể tiếp tục phân trang Meta.";
+                    break;
+                }
+                cursor = next;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            warning = "Đối soát bị gián đoạn.";
+        } catch (Exception e) {
+            warning = "Không thể đọc Threads API. Kiểm tra kết nối và quyền đọc; không suy ra bài chưa đăng.";
+        }
+        var recorded = new java.util.HashSet<>(db.query("SELECT external_post_id FROM publishing_jobs WHERE social_account_id=? AND external_post_id IS NOT NULL", (rs, n) -> rs.getString(1), accountId));
+        var result = new ArrayList<RecoveryJob>();
+        for (var row : rows) {
+            var matches = posts.values().stream().filter(p -> matchesRecovery(row.content(), row.startedAt(), p.text(), p.timestamp()))
+                    .map(p -> new RecoveryMatch(p.id(), p.permalink(), p.timestamp(), p.mediaType(), recorded.contains(p.id()))).toList();
+            result.add(new RecoveryJob(row.jobId(), row.status(), row.content(), row.startedAt() == null ? null : row.startedAt().toString(), row.account(), matches));
+        }
+        return new RecoveryReport(result, posts.size(), (warning.isEmpty() ? (more ? "Đã đọc tối đa 8 trang Meta; có thể còn bài cũ." : "Đã đọc danh sách Meta trong phạm vi cho phép.") : warning)
+                + " Kết quả chỉ là ứng viên đối chiếu. Không tìm thấy không chứng minh chưa đăng. Không thay đổi trạng thái, không retry.");
+    }
+
+    static boolean validRecoveryLink(String link) {
+        try {
+            URI u = URI.create(link);
+            return "https".equalsIgnoreCase(u.getScheme()) && u.getUserInfo() == null && u.getPort() == -1
+                    && java.util.Set.of("threads.com", "www.threads.com", "threads.net", "www.threads.net").contains(u.getHost())
+                    && u.getPath() != null && u.getPath().matches("/@[^/]+/post/[^/]+/?");
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    static boolean matchesRecovery(String expected, OffsetDateTime started, String actual, String timestamp) {
+        if (expected == null || expected.isBlank() || started == null || !expected.equals(actual) || timestamp == null)
+            return false;
+        try {
+            String iso = timestamp.replaceFirst("([+-][0-9]{2})([0-9]{2})$", "$1:$2");
+            var posted = OffsetDateTime.parse(iso);
+            return !posted.isBefore(started.minusMinutes(1));
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private String decrypt(String value) throws Exception {

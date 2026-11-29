@@ -1,0 +1,17 @@
+PASS text, blank media
+PASS four ordered images D then E
+PASS 125 images preserved at import, not a publish permission
+PASS multiple videos
+PASS mixed media order
+PASS direct video delivery URL reused
+PASS explicit single reel
+PASS reject multi reel
+PASS reject reel with image
+PASS reject missing reel
+PASS Drive stays unprepared for legacy image validation
+PASS reject entire row with unsupported source
+PASS reject spoofed host
+PASS reject traversal
+PASS reject multiple URL on one line
+PASS ignore blank lines
+TOTAL 16/16 actual parser checks

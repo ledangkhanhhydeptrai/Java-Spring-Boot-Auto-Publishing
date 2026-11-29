@@ -1,0 +1,23 @@
+PASS text
+PASS single image
+PASS single video
+PASS four images
+PASS two videos
+PASS mixed media
+PASS single reel
+PASS reject reel mixed
+PASS reject multiple reels
+PASS 20 items
+PASS 21 items rejected
+PASS legacy mixed rejected
+PASS legacy multiple video rejected
+PASS type URL mismatch
+PASS unapproved host
+PASS unknown type
+PASS image child form
+PASS video child form
+PASS REEL local normalization
+PASS single item is not child
+PASS snapshot preserves raw types/order
+PASS snapshot order change detected
+TOTAL 22/22 offline media checks; no network

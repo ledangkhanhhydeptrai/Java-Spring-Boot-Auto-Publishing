@@ -1,0 +1,16 @@
+PASS offset without colon
+PASS UTC timestamp
+PASS different text
+PASS older post not matched
+PASS invalid timestamp
+PASS missing attempt time
+PASS official permalink
+PASS legacy official permalink
+PASS foreign host
+PASS userinfo spoof
+PASS profile is not permalink
+PASS HTTPS required
+PASS admin check
+PASS read scoped to workspace
+PASS empty report; no provider access
+TOTAL 15 isolated checks, no provider/DB connection
