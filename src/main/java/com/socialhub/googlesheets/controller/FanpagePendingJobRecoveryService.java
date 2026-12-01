@@ -22,8 +22,6 @@ public class FanpagePendingJobRecoveryService {
     private static final int LIMIT = 100;
     private final JdbcTemplate db;
     private final AccessService access;
-    private final int interval;
-    private final int perDay;
     private final LocalTime dailyStart;
     private final String scopeWorkspace;
     private final String scopePage;
@@ -31,16 +29,12 @@ public class FanpagePendingJobRecoveryService {
 
     public FanpagePendingJobRecoveryService(JdbcTemplate db, AccessService access,
             @Value("${app.facebook.sheet-run.enabled:false}") boolean enabled,
-            @Value("${app.facebook.sheet-run.allocation-interval-minutes:30}") int interval,
-            @Value("${app.facebook.sheet-run.allocation-max-posts-per-day:10}") int perDay,
             @Value("${app.facebook.sheet-run.test-publish-time:09:00}") String dailyStart,
             @Value("${app.facebook.sheet-run.workspace-id:}") String scopeWorkspace,
             @Value("${FACEBOOK_LIVE_ALLOWED_PAGE_ID:}") String scopePage) {
         this.db = db;
         this.access = access;
         this.enabled = enabled;
-        this.interval = interval;
-        this.perDay = perDay;
         this.dailyStart = LocalTime.parse(dailyStart);
         this.scopeWorkspace = scopeWorkspace;
         this.scopePage = scopePage;
@@ -60,8 +54,35 @@ public class FanpagePendingJobRecoveryService {
     /** Caller must hold the PREPARING auto-start task row in its transaction. */
     @Transactional(propagation = Propagation.MANDATORY)
     public Result recover(UUID workspace, String spreadsheetId, String gid) {
+        return recoverInternal(workspace, spreadsheetId, gid, null);
+    }
+
+    /** Resolve a paused, unfinished run from the exact workspace and tab; never trust a config ID. */
+    public boolean hasPausedPendingRun(UUID workspace, String spreadsheetId, String gid, UUID run) {
         access.admin(workspace);
-        if (!enabled || interval < 1 || interval > 1440 || perDay < 1 || perDay > 100)
+        if (run == null) return false;
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM fanpage_pilot_control g
+                  JOIN facebook_bulk_runs br ON br.id=g.run_id AND br.workspace_id=g.workspace_id
+                  JOIN google_sheet_connections c ON c.id=g.connection_id AND c.workspace_id=g.workspace_id
+                  WHERE g.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=? AND g.run_id=?
+                    AND NOT g.enabled AND br.status='RUNNING'
+                    AND EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
+                      WHERE b.bulk_run_id=br.id AND j.status='PENDING'))
+                """, Boolean.class, workspace, spreadsheetId, gid, run));
+    }
+
+    /** Called under the locked PREPARING auto-start row, in the same transaction as resume. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Result repackPausedRun(UUID workspace, String spreadsheetId, String gid, UUID run) {
+        if (!hasPausedPendingRun(workspace, spreadsheetId, gid, run))
+            throw blocked("Không có đợt PENDING đã tạm dừng của đúng tab.");
+        return recoverInternal(workspace, spreadsheetId, gid, run);
+    }
+
+    private Result recoverInternal(UUID workspace, String spreadsheetId, String gid, UUID pausedRun) {
+        access.admin(workspace);
+        if (!enabled)
             throw blocked("Cấu hình khôi phục Fanpage không hợp lệ.");
         FanpageSheetRunScope.lock(db);
         if (FanpageSheetRunScope.otherEnabled(db, null))
@@ -74,10 +95,29 @@ public class FanpagePendingJobRecoveryService {
                     WHERE l.connection_id=g.id AND l.workspace_id=g.workspace_id AND l.enabled)
                 FOR UPDATE OF g
                 """, (r,n) -> r.getObject(1, UUID.class), workspace, spreadsheetId, gid);
-        if (connections.isEmpty()) return new Result(null, 0, 0, 0);
+        if (connections.isEmpty()) {
+            if (pausedRun != null) throw blocked("Không tìm thấy kết nối nguồn của đợt cần xếp lại.");
+            return new Result(null, 0, 0, 0);
+        }
         if (connections.size()!=1) throw blocked("Ánh xạ tab Sheet không duy nhất.");
         UUID connection = connections.getFirst();
+        var policy = FanpageSchedulePolicy.read(db, workspace, connection);
 
+        if (pausedRun != null) {
+            var locked = db.query("""
+                    SELECT br.id FROM facebook_bulk_runs br JOIN fanpage_pilot_control g ON g.run_id=br.id
+                    WHERE br.id=? AND br.workspace_id=? AND g.workspace_id=br.workspace_id
+                      AND g.connection_id=? AND NOT g.enabled AND br.status='RUNNING'
+                    FOR UPDATE OF br,g
+                    """, (r,n) -> r.getObject(1, UUID.class), pausedRun, workspace, connection);
+            if (locked.size()!=1) throw blocked("Đợt cần xếp lại chưa được tạm dừng hoặc không đúng Sheet.");
+            if (Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b
+                        LEFT JOIN publishing_jobs j ON j.id=b.publishing_job_id
+                        WHERE b.bulk_run_id=? AND (j.id IS NULL OR j.status NOT IN ('PENDING','PUBLISHED','CANCELLED')))
+                    """, Boolean.class, pausedRun)))
+                throw blocked("Đợt có job đang gửi hoặc cần đối soát; không xếp lại.");
+        }
         if (Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM google_sheet_import_links l
                     JOIN excel_import_rows r ON r.import_id=l.import_id
@@ -85,13 +125,17 @@ public class FanpagePendingJobRecoveryService {
                     JOIN social_accounts a ON a.id=j.social_account_id
                     JOIN facebook_bulk_run_jobs b ON b.publishing_job_id=j.id
                     WHERE l.workspace_id=? AND l.connection_id=? AND l.enabled
-                      AND a.platform='FACEBOOK_PAGE' AND j.status NOT IN ('PUBLISHED','CANCELLED'))
-                """, Boolean.class, workspace, connection)))
+                      AND a.platform='FACEBOOK_PAGE' AND j.status NOT IN ('PUBLISHED','CANCELLED')
+                      AND (CAST(? AS uuid) IS NULL OR b.bulk_run_id<>CAST(? AS uuid)))
+                """, Boolean.class, workspace, connection, pausedRun, pausedRun)))
             throw blocked("Tab có job thuộc Bulk Run chưa kết thúc; cần đối soát đợt trước.");
 
         // Count all pending jobs from this tab, including ones that may fail eligibility.
         // Never silently drop an ineligible pending job and create replacements.
-        var ids = db.query("""
+        var ids = pausedRun != null ? db.query("""
+                SELECT j.id FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
+                WHERE b.bulk_run_id=? AND j.status='PENDING' ORDER BY j.id
+                """, (r,n) -> r.getObject(1, UUID.class), pausedRun) : db.query("""
                 SELECT DISTINCT j.id FROM google_sheet_import_links l
                 JOIN excel_import_rows r ON r.import_id=l.import_id
                 JOIN publishing_jobs j ON j.post_id=r.post_id
@@ -101,7 +145,10 @@ public class FanpagePendingJobRecoveryService {
                   AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id)
                 ORDER BY j.id
                 """, (r,n) -> r.getObject(1, UUID.class), workspace, connection);
-        if (ids.isEmpty()) return new Result(connection, 0, 0, 0);
+        if (ids.isEmpty()) {
+            if (pausedRun != null) throw blocked("Đợt không còn job PENDING để xếp lại.");
+            return new Result(connection, 0, 0, 0);
+        }
         if (ids.size()>LIMIT) throw blocked("Có hơn 100 job cũ; cần đối soát trước khi mở đợt.");
         if (!Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM google_sheet_connections
@@ -109,7 +156,8 @@ public class FanpagePendingJobRecoveryService {
                 """, Boolean.class, connection, workspace)))
             throw blocked("Sheet chưa đồng bộ hoặc chưa cấp quyền writeback.");
         var scope = FanpageSheetRunScope.forConnection(db, scopeWorkspace, scopePage, workspace, connection);
-        if (scope==null || !workspace.equals(scope.workspace()))
+        if (scope==null || !workspace.equals(scope.workspace())
+                || (pausedRun != null && !FanpageSheetRunScope.runInScope(db, scope, pausedRun)))
             throw blocked("Chưa xác định được phạm vi Fanpage của tab.");
 
         // Lock accounts in stable order, like the existing account-serialized planner.
@@ -144,7 +192,9 @@ public class FanpagePendingJobRecoveryService {
                   AND r.source_status='Chưa đăng' AND COALESCE(BTRIM(r.source_published_url),'')=''
                   AND r.source_publish_date IS NOT NULL AND e.publish_time IS NOT NULL
                   AND m.sheet_row_number BETWEEN 2 AND 10001
-                  AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id)
+                  AND ((CAST(? AS uuid) IS NULL AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id))
+                    OR (CAST(? AS uuid) IS NOT NULL AND EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id AND b.bulk_run_id=CAST(? AS uuid))
+                      AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id AND b.bulk_run_id<>CAST(? AS uuid))))
                   AND NOT EXISTS (SELECT 1 FROM campaign_jobs c WHERE c.publishing_job_id=j.id)
                   AND NOT EXISTS (SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id)
                   AND NOT EXISTS (SELECT 1 FROM facebook_photo_upload_progress x WHERE x.publishing_job_id=j.id)
@@ -158,7 +208,7 @@ public class FanpagePendingJobRecoveryService {
                 r.getInt("source_row_number"), r.getObject("facebook_connection_id",UUID.class),
                 r.getObject("scheduled_at",OffsetDateTime.class).toInstant(),
                 r.getObject("source_publish_date",LocalDate.class), r.getObject("publish_time",LocalTime.class),
-                r.getString("reason")), workspace, connection);
+                r.getString("reason")), workspace, connection, pausedRun, pausedRun, pausedRun, pausedRun);
         if (jobs.size()!=ids.size() || !new HashSet<>(ids).equals(new HashSet<>(jobs.stream().map(Job::id).toList()))
                 || jobs.stream().map(Job::id).distinct().count()!=jobs.size()
                 || jobs.stream().map(Job::post).distinct().count()!=jobs.size()
@@ -174,8 +224,13 @@ public class FanpagePendingJobRecoveryService {
         for (Job j : jobs) {
             Instant original = ZonedDateTime.of(j.sourceDate(), j.sourceTime(), VN).toInstant();
             if (j.scheduled().isAfter(horizon)) throw blocked("Job vượt phạm vi lịch 30 ngày.");
-            if (j.scheduled().isAfter(cutoff)) continue;
-            if (original.isAfter(now)) throw blocked("Dòng " + j.sourceRow() + ": lịch gốc chưa hết hạn; cần đối soát.");
+            if (pausedRun == null && j.scheduled().isAfter(cutoff)) continue;
+            if (original.isAfter(now)) {
+                // Do not move an explicitly requested future source date.
+                if (pausedRun != null && original.equals(j.scheduled()) && j.scheduled().isAfter(cutoff)
+                        && (j.reason()==null || j.reason().isBlank())) continue;
+                throw blocked("Dòng " + j.sourceRow() + ": lịch gốc chưa hết hạn; cần đối soát.");
+            }
             // A prior allocation marker must match the exact old schedule, even if now expired.
             String expected = ExpiredExcelAllocation.marker(j.sourceDate(), j.sourceTime(), j.scheduled(), original);
             boolean originalSlot = original.equals(j.scheduled()) && (j.reason()==null || j.reason().isBlank());
@@ -212,7 +267,7 @@ public class FanpagePendingJobRecoveryService {
             Instant due = j.scheduled();
             String marker = j.reason();
             if (moving.contains(j.id())) {
-                due = allocate(calendars.get(j.account()), now, horizon);
+                due = allocate(calendars.get(j.account()), now, horizon, pausedRun != null, policy);
                 marker = ExpiredExcelAllocation.marker(j.sourceDate(), j.sourceTime(), due, now);
                 if (marker==null) throw blocked("Không tạo được dấu vết phân bổ lịch hợp lệ.");
             }
@@ -275,10 +330,11 @@ public class FanpagePendingJobRecoveryService {
         }
     }
 
-    private Instant allocate(CalendarSlots calendar, Instant now, Instant horizon) {
+    private Instant allocate(CalendarSlots calendar, Instant now, Instant horizon, boolean fillEarliest, FanpageSchedulePolicy policy) {
+        int interval = policy.intervalMinutes(), perDay = policy.maxPostsPerDay();
         Instant earliest = now.plus(21,ChronoUnit.MINUTES).truncatedTo(ChronoUnit.MINUTES);
         // Append after existing future bookings rather than moving their dates.
-        if (!calendar.times.isEmpty() && calendar.times.last().isAfter(earliest)) {
+        if (!fillEarliest && !calendar.times.isEmpty() && calendar.times.last().isAfter(earliest)) {
             Instant after=calendar.times.last().plus(interval,ChronoUnit.MINUTES);
             earliest=after.truncatedTo(ChronoUnit.MINUTES);
             if (earliest.isBefore(after)) earliest=earliest.plus(1,ChronoUnit.MINUTES);

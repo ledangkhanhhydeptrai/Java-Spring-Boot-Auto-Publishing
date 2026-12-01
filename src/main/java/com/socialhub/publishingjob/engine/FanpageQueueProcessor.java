@@ -1,10 +1,12 @@
-
 package com.socialhub.publishingjob.engine;
 
 import com.socialhub.automation.ratelimit.PublishingClaimGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.socialhub.facebookoauth.storage.FacebookTokenStorage;
+import com.socialhub.googlesheets.service.ConfirmedLinkSyncService;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.socialhub.publishingjob.bulk.service.FacebookBulkPilotRules;
 import com.socialhub.publishingjob.bulk.service.FanpageSheetRunScope;
 import lombok.RequiredArgsConstructor;
@@ -48,6 +50,10 @@ public class FanpageQueueProcessor {
     private final ObjectMapper json;
     private final TransactionTemplate transactions;
     private final FacebookTokenStorage tokenStorage;
+
+    // Optional API-role service. Keep the existing constructor and lazy resolution.
+    @Autowired
+    private ObjectProvider<ConfirmedLinkSyncService> confirmedLinkSync;
     @Value("${META_GRAPH_VERSION:v23.0}")
     private String graphVersion;
 
@@ -1552,7 +1558,22 @@ public class FanpageQueueProcessor {
             // Complete the parent bulk run in the same transaction as the
             // successful publication and Excel synchronization.
             completeBulkRunIfAllPublished(job.id());
+            requestImmediateWritebackAfterCommit(job.id());
         });
+    }
+
+    /**
+     * A Sheet failure must never roll back a public post or enter the publish retry path.
+     */
+    private void requestImmediateWritebackAfterCommit(UUID jobId) {
+        if (!isLive() || confirmedLinkSync == null) return;
+        try {
+            var sync = confirmedLinkSync.getIfAvailable();
+            if (sync != null) sync.syncPublishedFanpageJobAfterCommit(jobId);
+        } catch (RuntimeException failure) {
+            log.warn("[FANPAGE WRITEBACK] Cannot register immediate sync job={} cause={}",
+                    jobId, failure.getClass().getSimpleName());
+        }
     }
 
     /**

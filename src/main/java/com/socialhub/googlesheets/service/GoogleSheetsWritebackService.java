@@ -219,6 +219,32 @@ public class GoogleSheetsWritebackService {
         }
     }
 
+    /** Exact confirmed Facebook row, called with the confirmed_link_sync row locked. */
+    public Report syncConfirmedFanpageRow(UUID workspace, UUID id, UUID importId,
+                                         int sheetRow, String externalId, String publishedUrl) {
+        Connection c = connection(workspace, id);
+        if (sheetRow < 2 || sheetRow > 10001 || importId == null
+                || externalId == null || externalId.isBlank() || !looksLikeFacebookLink(publishedUrl)) {
+            return new Report(id, false, 0, 0, 0, 1, List.of(), List.of("Invalid confirmed Facebook target"));
+        }
+        synchronized (writeLock) {
+            // Reuse the canonical content-unique resolver; filter ONLY after its
+            // uniqueness checks. The live row and existing URL are checked again
+            // by executeBatch before Google is written to.
+            var exact = candidates(c, importId, sheetRow, sheetRow).stream()
+                    .filter(item -> Objects.equals(item.facebookId(), externalId)
+                            && Objects.equals(item.facebookPublishedUrl(), publishedUrl))
+                    .toList();
+            if (exact.size() != 1) {
+                return new Report(id, false, 0, 0, 0, 1, List.of(),
+                        List.of("Confirmed Facebook row changed or is ambiguous"));
+            }
+            // linksOnly=true preserves F/G. FACEBOOK_PAGE preserves H, and L is
+            // untouched. Existing conflicting I is never overwritten.
+            return executeBatch(c, exact, 1, "FACEBOOK_PAGE", false, true);
+        }
+    }
+
     private List<Candidate> pendingCandidates(Connection c) {
         Map<AuditKey, AuditValue> completed = new HashMap<>();
         db.query("""

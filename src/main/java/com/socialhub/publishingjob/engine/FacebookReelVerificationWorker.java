@@ -3,6 +3,9 @@ package com.socialhub.publishingjob.engine;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.socialhub.facebookoauth.storage.FacebookTokenStorage;
+import com.socialhub.googlesheets.service.ConfirmedLinkSyncService;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.socialhub.publishingjob.bulk.service.FacebookBulkPilotRules;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -43,6 +46,10 @@ public class FacebookReelVerificationWorker {
     private final ObjectMapper json;
     private final TransactionTemplate transactions;
     private final FacebookTokenStorage tokenStorage;
+
+    // Optional API-role writeback service. Preserve the existing constructor.
+    @Autowired
+    private ObjectProvider<ConfirmedLinkSyncService> confirmedLinkSync;
 
     @Value("${app.facebook.reels-auto-verify-enabled:false}")
     private boolean enabled;
@@ -456,7 +463,23 @@ public class FacebookReelVerificationWorker {
                     jobId,
                     videoId
             );
+
+            // Register only after the existing guarded PUBLISHED transition
+            // and its related database updates succeed. A rollback must never
+            // emit a link, and a Sheets error must never retry a Meta upload.
+            requestImmediateWritebackAfterCommit(jobId);
         });
+    }
+
+    private void requestImmediateWritebackAfterCommit(UUID jobId) {
+        if (confirmedLinkSync == null) return;
+        try {
+            var sync = confirmedLinkSync.getIfAvailable();
+            if (sync != null) sync.syncPublishedFanpageJobAfterCommit(jobId);
+        } catch (RuntimeException failure) {
+            log.warn("[REEL WRITEBACK] Cannot register immediate sync job={} cause={}",
+                    jobId, failure.getClass().getSimpleName());
+        }
     }
 
     /**

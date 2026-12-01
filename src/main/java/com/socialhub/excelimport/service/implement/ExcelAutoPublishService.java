@@ -38,7 +38,7 @@ public class ExcelAutoPublishService {
     private static final ZoneId ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final int MEDIA_BATCH_SIZE = 5;
 
-    @Value("${app.excel.auto-publish-enabled:-}")
+    @Value("${app.excel.auto-publish-enabled:false}")
     private boolean enabled;
 
     private final AccessService access;
@@ -370,7 +370,7 @@ public class ExcelAutoPublishService {
                         row.excelRowId(),
                         row.postId(), snapshot.accountId(),
                         row.scheduledAt().atZoneSameInstant(ZONE), config.intervalMinutes(),
-                        "RESCHEDULED".equals(row.action()));
+                        "RESCHEDULED".equals(row.action()), fanpageSheetOnly ? config.maxPostsPerDay() : 0);
                 if ("PLANNED".equals(outcome)) {
                     created++;
                     actual.add(new BatchPlanRow(row.excelRowId(), row.sourceRowNumber(), row.postId(),
@@ -421,8 +421,8 @@ public class ExcelAutoPublishService {
             throw new ApiException(HttpStatus.BAD_REQUEST,
                     "Only timezone Asia/Ho_Chi_Minh is supported for this Excel import");
         }
-        int interval = request.intervalMinutes() == null ? 30 : request.intervalMinutes();
-        int perDay = request.maxPostsPerDay() == null ? 10 : request.maxPostsPerDay();
+        int interval = request.intervalMinutes() == null ? (fanpageSheetOnly ? 5 : 30) : request.intervalMinutes();
+        int perDay = request.maxPostsPerDay() == null ? (fanpageSheetOnly ? 100 : 10) : request.maxPostsPerDay();
         // Deliberately default to one LIVE job per confirmation for initial testing.
         int maxRows = request.maxRows() == null ? 1 : request.maxRows();
         if (interval < 1 || interval > 1440
@@ -474,6 +474,8 @@ public class ExcelAutoPublishService {
                 .getResultList();
         List<Instant> reserved = new ArrayList<>();
         for (OffsetDateTime at : activeTimes) reserved.add(at.toInstant());
+        if (fanpageSheetOnly)
+            addPublishedSlots(accountId, cfg.startDate().minusDays(1).atStartOfDay(ZONE).toOffsetDateTime(), reserved);
 
         Instant earliestAllowed = Instant.now().plusSeconds(300);
         Map<UUID, BatchPlanRow> planned = new LinkedHashMap<>();
@@ -571,6 +573,12 @@ public class ExcelAutoPublishService {
                         false, "Original future date is less than 5 minutes away; cannot safely prepare, leave it unchanged"));
                 continue;
             }
+            if (fanpageSheetOnly && slotsOnDay(reserved, original.toLocalDate()) >= cfg.maxPostsPerDay()) {
+                planned.put(source.getId(), new BatchPlanRow(source.getId(), source.getSourceRowNumber(),
+                        post.getId(), "BLOCKED", original.toOffsetDateTime(), false, false,
+                        "Fanpage daily quota reached; original future date preserved"));
+                continue;
+            }
             if (isOccupied(original.toInstant(), reserved, cfg.intervalMinutes())) {
                 planned.put(source.getId(), new BatchPlanRow(source.getId(), source.getSourceRowNumber(),
                         post.getId(), "BLOCKED", original.toOffsetDateTime(), false,
@@ -585,25 +593,43 @@ public class ExcelAutoPublishService {
         }
 
         long slot = 0;
+        ZonedDateTime fanpageCursor = ZonedDateTime.of(cfg.startDate(), cfg.startTime(), ZONE);
         for (ExcelImportRow source : chosen) {
             if (planned.containsKey(source.getId())) continue;
             OffsetDateTime next = null;
             // Maximum horizon of 365 days prevents unbounded loops.
             long bound = (long) cfg.maxPostsPerDay() * 365;
-            while (slot < bound) {
-                long index = slot++;
-                ZonedDateTime candidate;
-                if (fanpageSheetOnly) {
-                    candidate = FanpageImmediateSlots.at(cfg.startDate(), cfg.startTime(), cfg.intervalMinutes(), cfg.maxPostsPerDay(), index, ZONE);
-                } else {
-                    long today = index / cfg.maxPostsPerDay();
-                    int withinDay = (int) (index % cfg.maxPostsPerDay());
-                    candidate = ZonedDateTime.of(cfg.startDate().plusDays(today),
-                            cfg.startTime().plusMinutes((long) withinDay * cfg.intervalMinutes()), ZONE);
+            if (fanpageSheetOnly) {
+                // Use remaining capacity today; start subsequent calendar days at 09:00.
+                // Count actual published slots as well as pending reservations.
+                LocalDate endDay = cfg.startDate().plusDays(365);
+                while (fanpageCursor.toLocalDate().isBefore(endDay)) {
+                    LocalDate day = fanpageCursor.toLocalDate();
+                    if (slotsOnDay(reserved, day) >= cfg.maxPostsPerDay()) {
+                        fanpageCursor = day.plusDays(1).atTime(9, 0).atZone(ZONE);
+                        continue;
+                    }
+                    Instant at = fanpageCursor.toInstant();
+                    if (at.isAfter(earliestAllowed) && !isOccupied(at, reserved, cfg.intervalMinutes())) {
+                        next = fanpageCursor.toOffsetDateTime();
+                        reserved.add(at);
+                        fanpageCursor = fanpageCursor.plusMinutes(cfg.intervalMinutes());
+                        if (!fanpageCursor.toLocalDate().equals(day))
+                            fanpageCursor = day.plusDays(1).atTime(9, 0).atZone(ZONE);
+                        break;
+                    }
+                    fanpageCursor = fanpageCursor.plusMinutes(1);
+                    if (!fanpageCursor.toLocalDate().equals(day))
+                        fanpageCursor = day.plusDays(1).atTime(9, 0).atZone(ZONE);
                 }
+            } else while (slot < bound) {
+                long index = slot++;
+                long today = index / cfg.maxPostsPerDay();
+                int withinDay = (int) (index % cfg.maxPostsPerDay());
+                ZonedDateTime candidate = ZonedDateTime.of(cfg.startDate().plusDays(today),
+                        cfg.startTime().plusMinutes((long) withinDay * cfg.intervalMinutes()), ZONE);
                 if (candidate.toLocalDate().isBefore(cfg.startDate().plusDays(365))
                         && candidate.toInstant().isAfter(earliestAllowed)
-                        && (!fanpageSheetOnly || reserved.stream().filter(at -> at.atZone(ZONE).toLocalDate().equals(candidate.toLocalDate())).count() < cfg.maxPostsPerDay())
                         && !isOccupied(candidate.toInstant(), reserved, cfg.intervalMinutes())) {
                     next = candidate.toOffsetDateTime();
                     reserved.add(candidate.toInstant());
@@ -659,6 +685,22 @@ public class ExcelAutoPublishService {
                         || (!"IMAGE".equals(m.getMediaType()) && m.getPublicUrl().contains("/video/upload/"))));
     }
 
+    private static long slotsOnDay(List<Instant> slots, LocalDate day) {
+        return slots.stream().filter(at -> at.atZone(ZONE).toLocalDate().equals(day)).count();
+    }
+
+    private void addPublishedSlots(UUID accountId, OffsetDateTime from, List<Instant> slots) {
+        // Count actual publication date, with scheduled time as a fallback for legacy rows.
+        List<OffsetDateTime> published = entityManager.createQuery("""
+                        SELECT COALESCE(j.publishedAt,j.scheduledAt) FROM PublishingJob j
+                        WHERE j.socialAccount.id=:accountId AND j.status='PUBLISHED'
+                          AND COALESCE(j.publishedAt,j.scheduledAt)>=:from
+                        ORDER BY COALESCE(j.publishedAt,j.scheduledAt)
+                        """, OffsetDateTime.class).setParameter("accountId", accountId)
+                .setParameter("from", from).getResultList();
+        for (OffsetDateTime at : published) if (at != null) slots.add(at.toInstant());
+    }
+
     private boolean isOccupied(Instant time, List<Instant> occupied, int gapMinutes) {
         Duration minimumGap = Duration.ofMinutes(gapMinutes);
         for (Instant existing : occupied) {
@@ -703,14 +745,14 @@ public class ExcelAutoPublishService {
 
     private String scheduleRow(UUID workspaceId, UUID rowId, UUID postId,
                                UUID accountId, ZonedDateTime at) {
-        return scheduleRow(workspaceId, rowId, postId, accountId, at, 0, false);
+        return scheduleRow(workspaceId, rowId, postId, accountId, at, 0, false, 0);
     }
 
     /**
      * Account-serialized conflict recheck for batch requests, inside the Job transaction.
      */
     private String scheduleRow(UUID workspaceId, UUID rowId, UUID postId,
-                               UUID accountId, ZonedDateTime at, int minGapMinutes, boolean expiredBatchAllocation) {
+                               UUID accountId, ZonedDateTime at, int minGapMinutes, boolean expiredBatchAllocation, int fanpageDailyLimit) {
         return Objects.requireNonNull(transactions.execute(tx -> {
             ExcelImportRow locked = entityManager.find(
                     ExcelImportRow.class, rowId, LockModeType.PESSIMISTIC_WRITE);
@@ -747,6 +789,11 @@ public class ExcelAutoPublishService {
                         .getResultList();
                 List<Instant> occupiedInstants = new ArrayList<>();
                 for (OffsetDateTime due : occupied) occupiedInstants.add(due.toInstant());
+                if (fanpageDailyLimit > 0) {
+                    addPublishedSlots(accountId, at.toLocalDate().minusDays(1).atStartOfDay(ZONE).toOffsetDateTime(), occupiedInstants);
+                    if (slotsOnDay(occupiedInstants, at.toLocalDate()) >= fanpageDailyLimit)
+                        throw new IllegalStateException("Fanpage daily quota reached; preview again");
+                }
                 if (isOccupied(at.toInstant(), occupiedInstants, minGapMinutes)) {
                     throw new IllegalStateException(
                             "An active publishing job for this account conflicts with the planned time");

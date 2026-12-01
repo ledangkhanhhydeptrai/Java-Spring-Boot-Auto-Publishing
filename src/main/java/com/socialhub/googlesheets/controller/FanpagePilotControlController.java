@@ -50,8 +50,6 @@ public class FanpagePilotControlController {
     private EntityManager entityManager;
     private final ExcelAutoPublishService planner;
     private final boolean testAllocation;
-    private final int allocationInterval;
-    private final int allocationPerDay;
     private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
 
@@ -60,8 +58,6 @@ public class FanpagePilotControlController {
                                          FanpageSheetAuditController audit, FacebookBulkRunService bulkRuns,
                                          ExcelAutoPublishService planner, FanpageSheetConnectionService sheetConnection, FanpageFreshTestImport freshImport,
                                          @Value("${app.facebook.sheet-run.test-allocation-enabled:false}") boolean testAllocation,
-                                         @Value("${app.facebook.sheet-run.allocation-interval-minutes:30}") int allocationInterval,
-                                         @Value("${app.facebook.sheet-run.allocation-max-posts-per-day:10}") int allocationPerDay,
                                          @Value("${app.facebook.sheet-run.enabled:false}") boolean dynamic,
                                          @Value("${app.facebook.sheet-run.workspace-id:}") String scopeWorkspace,
                                          @Value("${FACEBOOK_LIVE_ALLOWED_PAGE_ID:}") String scopePage,
@@ -87,8 +83,6 @@ public class FanpagePilotControlController {
         this.testAllocation = testAllocation;
         this.sheetConnection = sheetConnection;
         this.freshImport = freshImport;
-        this.allocationInterval = allocationInterval;
-        this.allocationPerDay = allocationPerDay;
         this.scopeWorkspace = scopeWorkspace;
         this.scopePage = scopePage;
         this.configured = (dynamic ? pilot == null && !av && liveStart && schedulerBulk && "LIVE".equalsIgnoreCase(schedulerMode) : pilot != null) && worker && !other && bulk && "LIVE".equalsIgnoreCase(mode) && "https://graph.facebook.com".equals(base);
@@ -205,6 +199,46 @@ public class FanpagePilotControlController {
                                     boolean confirmed, int createdJobs, List<ImportPlan> imports) {
     }
 
+    public record SchedulePolicyRequest(String spreadsheetUrl, Integer intervalMinutes, Integer maxPostsPerDay) {}
+
+    @PostMapping("/schedule-policy/read")
+    public FanpageSchedulePolicy schedulePolicy(@PathVariable UUID workspaceId, @RequestBody Request request) {
+        UUID c = connection(workspaceId, request, false);
+        if (c == null) throw blocked("Tab chưa kết nối.");
+        return FanpageSchedulePolicy.read(db, workspaceId, c);
+    }
+
+    @PostMapping("/schedule-policy")
+    @Transactional
+    public FanpageSchedulePolicy updateSchedulePolicy(@PathVariable UUID workspaceId,
+                                                       @RequestBody SchedulePolicyRequest request) {
+        if (request == null || request.intervalMinutes() == null || request.maxPostsPerDay() == null)
+            throw bad();
+        UUID c = connection(workspaceId, new Request(request.spreadsheetUrl()), false);
+        if (c == null) throw blocked("Tab chưa kết nối.");
+        var policy = new FanpageSchedulePolicy(request.intervalMinutes(), request.maxPostsPerDay());
+        policy.validate();
+        // Do not race the AutoStart state machine; use the same lock order.
+        db.query("SELECT workspace_id FROM fanpage_auto_start WHERE workspace_id=? ORDER BY sheet_url FOR UPDATE",
+                (rs,n) -> rs.getObject(1, UUID.class), workspaceId);
+        FanpageSheetRunScope.lock(db);
+        db.queryForObject("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND id=? FOR UPDATE",
+                UUID.class, workspaceId, c);
+        if (Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM fanpage_auto_start WHERE workspace_id=? AND state IN ('QUEUED','PREPARING','RUNNING'))
+                OR EXISTS(SELECT 1 FROM fanpage_pilot_control WHERE workspace_id=? AND connection_id=? AND enabled)
+                OR EXISTS(SELECT 1 FROM google_sheet_import_links l JOIN excel_import_rows r ON r.import_id=l.import_id
+                    JOIN publishing_jobs j ON j.post_id=r.post_id JOIN social_accounts a ON a.id=j.social_account_id
+                    WHERE l.workspace_id=? AND l.connection_id=? AND l.enabled AND a.platform='FACEBOOK_PAGE'
+                      AND j.status NOT IN ('PUBLISHED','CANCELLED'))
+                """, Boolean.class, workspaceId, workspaceId, c, workspaceId, c)))
+            throw blocked("Chỉ đổi chính sách khi không còn đợt đang chạy hoặc job chưa kết thúc.");
+        if (db.update("UPDATE google_sheet_connections SET fanpage_interval_minutes=?, fanpage_max_posts_per_day=? WHERE workspace_id=? AND id=?",
+                policy.intervalMinutes(), policy.maxPostsPerDay(), workspaceId, c) != 1)
+            throw blocked("Kết nối Sheet đã thay đổi.");
+        return policy;
+    }
+
     /**
      * Recover the scheduling step for existing imports on this exact tab.
      * Preview first; confirmation requires the allocator's token for each chosen import.
@@ -232,8 +266,8 @@ public class FanpagePilotControlController {
         int max = request.maxRows() == null ? 100 : request.maxRows();
         if (max < 1 || max > 500)
             throw new ApiException(HttpStatus.BAD_REQUEST, "maxRows phải từ 1 đến 500 cho mỗi import.");
-        if (allocationInterval < 1 || allocationInterval > 1440 || allocationPerDay < 1 || allocationPerDay > 100)
-            throw blocked("Cấu hình phân lịch không hợp lệ.");
+        var policy = FanpageSchedulePolicy.read(db, workspaceId, c);
+        int allocationInterval = policy.intervalMinutes(), allocationPerDay = policy.maxPostsPerDay();
         ZoneId vn = ZoneId.of("Asia/Ho_Chi_Minh");
         LocalTime time = request.startTime() == null ? LocalTime.of(9, 0) : request.startTime();
         ZonedDateTime now = ZonedDateTime.now(vn);
@@ -401,11 +435,12 @@ public class FanpagePilotControlController {
         var page = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + source.tab() + "'!A1:L3"));
         if (!FanpageTestAllocation.matches(source, page.rows(), media))
             throw blocked("Dòng thử nghiệm không khớp nguồn, trạng thái, ngày hoặc media. Không gửi bài.");
-        var request = FanpageTestAllocation.request(source.publishTime(), allocationInterval, allocationPerDay, Instant.now(), true, null);
-        var preview = planner.planBatch(w, source.importId(), request);
+        var policy = FanpageSchedulePolicy.read(db, w, c);
+        var request = FanpageTestAllocation.request(source.publishTime(), policy.intervalMinutes(), policy.maxPostsPerDay(), Instant.now(), true, null);
+        var preview = planner.planFanpageSheetBatch(w, source.importId(), request);
         if (!FanpageTestAllocation.eligible(source, preview))
             throw blocked("Bộ phân bổ lịch không tìm được lịch hợp lệ hoặc bài cần duyệt lại.");
-        var result = planner.planBatch(w, source.importId(), FanpageTestAllocation.confirm(request, preview.previewToken()));
+        var result = planner.planFanpageSheetBatch(w, source.importId(), FanpageTestAllocation.confirm(request, preview.previewToken()));
         if (result.createdJobs() != 1 || result.blocked() != 0 || result.alreadyPlanned() != 0)
             throw blocked("Không tạo được đúng một job mới; giao dịch không được tiếp tục.");
         entityManager.flush(); // JDBC audit below must see the allocation marker before commit.

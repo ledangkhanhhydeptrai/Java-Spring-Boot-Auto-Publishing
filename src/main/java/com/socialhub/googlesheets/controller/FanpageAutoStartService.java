@@ -263,7 +263,11 @@ public class FanpageAutoStartService {
             }));
             if (!claimed) return;
             var p = runs.status(t.workspace(), req);
-            if (p.enabled() || p.futurePending() > 0) {
+            if (p.processing() > 0 && !p.enabled()) {
+                defer(t, "Đang chờ job đang gửi kết thúc; chưa đổi lịch.");
+                return;
+            }
+            if (p.enabled() || p.futurePending() > 0 || recovery.hasPausedPendingRun(t.workspace(), sheetId(t.url()), gid(t.url()), t.run())) {
                 activate(t, req);
                 return;
             }
@@ -407,6 +411,10 @@ public class FanpageAutoStartService {
         tx.executeWithoutResult(s -> {
             Task current = load(t.workspace(), t.url(), true);
             if (current == null || !"PREPARING".equals(current.state())) return;
+            if (recovery.hasPausedPendingRun(current.workspace(), sheetId(current.url()), gid(current.url()), current.run())) {
+                // User initiated Start/Resume. Repack only this paused run; resume failure rolls back schedule changes.
+                recovery.repackPausedRun(current.workspace(), sheetId(current.url()), gid(current.url()), current.run());
+            }
             var p = runs.resume(t.workspace(), req);
             if (!p.enabled()) throw blocked("Đợt LIVE chưa được bật: " + p.state());
             var ids = db.query("""

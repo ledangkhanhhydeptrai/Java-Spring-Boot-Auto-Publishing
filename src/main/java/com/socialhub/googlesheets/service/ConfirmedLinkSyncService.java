@@ -11,7 +11,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.OffsetDateTime;
 import java.util.UUID;
@@ -27,6 +30,7 @@ public class ConfirmedLinkSyncService {
     private final GoogleSheetsWritebackService links;
     private final GroupWritebackTargetService groups;
     private final TransactionTemplate tx;
+    private final TransactionTemplate immediateTx;
     private final boolean legacyWorkers;
 
     public ConfirmedLinkSyncService(JdbcTemplate db, GoogleSheetsWritebackService links,
@@ -37,6 +41,8 @@ public class ConfirmedLinkSyncService {
         this.links = links;
         this.groups = groups;
         this.tx = new TransactionTemplate(manager);
+        this.immediateTx = new TransactionTemplate(manager);
+        this.immediateTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.legacyWorkers = oldHi || oldL;
     }
 
@@ -46,6 +52,100 @@ public class ConfirmedLinkSyncService {
     }
 
     private record Run(UUID id, UUID workspace, long revision, int cursor) {
+    }
+
+    private record ImmediateTarget(Run run, UUID importId, int sheetRow,
+                                   String externalId, String publishedUrl) { }
+
+    /**
+     * Shared post-commit hook for any confirmed LIVE Facebook Page publication.
+     * Invoke inside the transaction which persists PUBLISHED, external_post_id,
+     * published_url and published_at. The caller must have verified the actual
+     * publication; an accepted VIDEO upload or REEL FINISH is not enough.
+     * This method never throws back into the publisher and never sends to Meta.
+     */
+    public void syncPublishedFanpageJobAfterCommit(UUID jobId) {
+        if (legacyWorkers || jobId == null) return;
+        try {
+            if (!TransactionSynchronizationManager.isActualTransactionActive()
+                    || !TransactionSynchronizationManager.isSynchronizationActive()) {
+                log.warn("[FANPAGE WRITEBACK] No active commit hook for job={}; periodic sync retained", jobId);
+                return;
+            }
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        syncPublishedFanpageJob(jobId);
+                    } catch (RuntimeException failure) {
+                        log.warn("[FANPAGE WRITEBACK] Post-commit sync deferred job={} cause={}",
+                                jobId, failure.getClass().getSimpleName());
+                    }
+                }
+            });
+        } catch (RuntimeException failure) {
+            log.warn("[FANPAGE WRITEBACK] Cannot register commit hook job={} cause={}",
+                    jobId, failure.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * Called after a real Fanpage publication has committed. Resolve the exact
+     * destination dynamically. Use the same per-connection lock and permission
+     * checks as the periodic writer; never call a publisher or change a Job.
+     * The existing poll is the durable fallback if this attempt cannot run.
+     */
+    public void syncPublishedFanpageJob(UUID jobId) {
+        if (legacyWorkers || jobId == null) return;
+        try {
+            immediateTx.executeWithoutResult(status -> {
+                var targets = db.query("""
+                        SELECT c.connection_id,c.workspace_id,c.revision,c.cursor_row,
+                               m.import_id,m.sheet_row_number,j.external_post_id,j.published_url
+                        FROM confirmed_link_sync c
+                        JOIN google_sheet_resolved_rows m ON m.connection_id=c.connection_id
+                          AND m.workspace_id=c.workspace_id
+                        JOIN excel_imports e ON e.id=m.import_id AND e.workspace_id=c.workspace_id
+                        JOIN publishing_jobs j ON j.post_id=m.post_id AND j.social_account_id=e.social_account_id
+                        JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=c.workspace_id
+                        WHERE j.id=? AND j.status='PUBLISHED' AND j.published_at IS NOT NULL
+                          AND a.platform='FACEBOOK_PAGE' AND c.enabled
+                          AND NULLIF(BTRIM(j.external_post_id),'') IS NOT NULL
+                          AND NULLIF(BTRIM(j.published_url),'') IS NOT NULL
+                        ORDER BY c.connection_id,m.sheet_row_number
+                        FOR UPDATE OF c SKIP LOCKED
+                        """, (r,n) -> new ImmediateTarget(
+                        new Run(r.getObject(1, UUID.class), r.getObject(2, UUID.class), r.getLong(3), r.getInt(4)),
+                        r.getObject(5, UUID.class), r.getInt(6), r.getString(7), r.getString(8)), jobId);
+                // A job can have multiple explicit Sheet links. Repeated targets for one
+                // connection would violate the unique-row mapping; fail before any writes.
+                if (targets.stream().map(t -> t.run().id()).distinct().count() != targets.size()) {
+                    log.warn("[FANPAGE WRITEBACK] Ambiguous target job={}; periodic review retained", jobId);
+                    return;
+                }
+                for (var target : targets) {
+                    var run = target.run();
+                    if (!allowed(run.workspace(), run.id())) {
+                        finish(run, false, "PERMISSION_CHANGED", run.cursor(), 0, 0, 0);
+                        continue;
+                    }
+                    var result = links.syncConfirmedFanpageRow(run.workspace(), run.id(), target.importId(),
+                            target.sheetRow(), target.externalId(), target.publishedUrl());
+                    if (result.conflicts() > 0 || !result.errors().isEmpty()) {
+                        finish(run, false, "REVIEW_REQUIRED", run.cursor(), result.written(), 0, result.conflicts());
+                    }
+                    // On success do not move the periodic cursor or last_run_at:
+                    // older pending links must keep their original poll eligibility.
+                    log.info("[FANPAGE WRITEBACK] Immediate job={} sheet={} row={} written={} unchanged={} conflicts={}",
+                            jobId, run.id(), target.sheetRow(), result.written(), result.unchanged(), result.conflicts());
+                }
+            });
+        } catch (RuntimeException failure) {
+            // Preserve the existing enabled state for the next periodic reconciliation.
+            // The periodic service still applies its original error/review policy.
+            log.warn("[FANPAGE WRITEBACK] Immediate sync deferred job={} cause={}",
+                    jobId, failure.getClass().getSimpleName());
+        }
     }
 
     private boolean exists(UUID w, UUID c) {
