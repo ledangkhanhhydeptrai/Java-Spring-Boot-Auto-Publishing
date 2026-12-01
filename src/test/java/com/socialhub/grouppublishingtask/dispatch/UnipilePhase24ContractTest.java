@@ -8,6 +8,8 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import java.util.List;
 import java.util.UUID;
 
+import static org.mockito.Mockito.*;
+
 /**
  * Offline guard tests: no DB connections, no real account/API key, no provider requests.
  */
@@ -54,10 +56,20 @@ public class UnipilePhase24ContractTest {
         check(UnipileManualPublishService.validReady(text, text.sha256()));
         var invalid = c("READY", true, true, "demo", List.of(a, b, a));
         check(!UnipileManualPublishService.validReady(invalid, invalid.sha256()));
-        var db = new JdbcTemplate();
+        var db = mock(JdbcTemplate.class);
         var manager = new DataSourceTransactionManager();
         UUID w = UUID.randomUUID(), g = UUID.randomUUID(), t = UUID.randomUUID();
-        var accounts = new UnipileAccountService(db, manager, w.toString(), "acc_offline", "offline-not-a-key");
+        UUID other = UUID.randomUUID(), emptyWorkspace = UUID.randomUUID();
+        when(db.queryForList("SELECT account_id FROM group_unipile_accounts WHERE workspace_id=?", String.class, w)).thenReturn(List.of("acc_offline", "acc_not_allowed"));
+        when(db.queryForList("SELECT account_id FROM group_unipile_accounts WHERE workspace_id=?", String.class, other)).thenReturn(List.of("acc_other"));
+        when(db.queryForList("SELECT account_id FROM group_unipile_accounts WHERE workspace_id=?", String.class, emptyWorkspace)).thenReturn(List.of());
+        var accounts = new UnipileAccountService(db, manager, "acc_offline,acc_other", "offline-not-a-key");
+        accounts.scope(w);
+        accounts.scope(other);
+        reject(HttpStatus.SERVICE_UNAVAILABLE, () -> accounts.scope(emptyWorkspace));
+        reject(HttpStatus.FORBIDDEN, () -> accounts.checkGroup(w, g, "acc_other"));
+        reject(HttpStatus.FORBIDDEN, () -> accounts.checkGroup(other, g, "acc_offline"));
+        reject(HttpStatus.FORBIDDEN, () -> accounts.checkGroup(w, g, "acc_not_allowed"));
         var disabled = new UnipileManualPublishService(db, manager, accounts, "offline-not-a-key", false, false, false);
         var old = new UnipileManualPublishService(db, manager, accounts, "offline-not-a-key", true, true, false);
         var legacy = new UnipileManualPublishService(db, manager, accounts, "offline-not-a-key", true, false, true);
@@ -72,7 +84,7 @@ public class UnipilePhase24ContractTest {
         reject(HttpStatus.BAD_REQUEST, () -> enabled.publish(w, g, t, "wrong", true));
         reject(HttpStatus.BAD_REQUEST, () -> enabled.publish(w, null, t, ready.sha256(), true));
         reject(HttpStatus.BAD_REQUEST, () -> enabled.publish(w, g, null, ready.sha256(), true));
-        reject(HttpStatus.SERVICE_UNAVAILABLE, () -> enabled.publish(UUID.randomUUID(), g, t, ready.sha256(), true));
+        reject(HttpStatus.SERVICE_UNAVAILABLE, () -> enabled.publish(emptyWorkspace, g, t, ready.sha256(), true));
         System.out.println("PASS: " + count + " Phase 2.4 offline guard checks");
     }
 }

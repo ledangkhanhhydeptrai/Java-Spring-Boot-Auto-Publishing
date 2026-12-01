@@ -14,17 +14,19 @@ import java.util.*;
 public class UnipileAccountService {
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
-    private final String workspace, key;
+    private final String key;
+    private final String serviceKey;
     private final Set<String> allowed;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public UnipileAccountService(JdbcTemplate db, PlatformTransactionManager manager,
-                                 @Value("${app.group.unipile-accounts.workspace-id:}") String workspace,
                                  @Value("${app.group.unipile-accounts.allowed-ids:}") String ids,
-                                 @Value("${UNIPILE_API_KEY:}") String key) {
+                                 @Value("${UNIPILE_API_KEY:}") String key,
+                                 @Value("${UNIPILE_SERVICE_KEY:${UNIPILE_API_KEY:}}") String serviceKey) {
         this.db = db;
         this.tx = new TransactionTemplate(manager);
-        this.workspace = workspace;
         this.key = key;
+        this.serviceKey = serviceKey;
         Set<String> a = new HashSet<>();
         for (String id : ids.split(","))
             if (!id.isBlank()) {
@@ -33,6 +35,11 @@ public class UnipileAccountService {
                 a.add(id.trim());
             }
         this.allowed = Set.copyOf(a);
+    }
+
+    // Preserve constructor used by existing contract tests.
+    public UnipileAccountService(JdbcTemplate db, PlatformTransactionManager manager, String ids, String key) {
+        this(db, manager, ids, key, key);
     }
 
     public record AccountView(String id, String name, String status, boolean locked, boolean paused, String pauseReason,
@@ -49,14 +56,43 @@ public class UnipileAccountService {
     record Binding(String accountId, String hash) {
     }
 
+    // Legacy grants still require the old allowlist. Hosted Auth grants require a matching persisted provider scope.
+    private Set<String> workspaceAccounts(UUID w) {
+        if (w == null || key.isBlank())
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "Unipile API key chưa được cấu hình.");
+        var ids = db.query("""
+                SELECT a.account_id, a.provider_scope_id, s.scope_id
+                FROM group_unipile_accounts a LEFT JOIN group_unipile_workspace_scopes s ON s.workspace_id=a.workspace_id
+                WHERE a.workspace_id=?
+                AND NOT EXISTS (SELECT 1 FROM group_unipile_accounts x WHERE x.account_id=a.account_id AND x.workspace_id<>a.workspace_id)
+                """, (r, n) -> {
+            String id = r.getString(1), actual = r.getString(2), expected = r.getString(3);
+            return UnipileAccountDirectory.validId(id) && (actual == null ? allowed.contains(id) : actual.equals(expected)) ? id : null;
+        }, w);
+        var scoped = new HashSet<String>();
+        for (String id : ids) if (id != null) scoped.add(id);
+        return Set.copyOf(scoped);
+    }
+
     void scope(UUID w) {
-        if (!w.toString().equalsIgnoreCase(workspace) || allowed.isEmpty() || key.isBlank())
-            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "Unipile workspace/allowlist/API key not configured");
+        if (workspaceAccounts(w).isEmpty())
+            throw new ApiException(HttpStatus.CONFLICT, "Workspace chưa kết nối tài khoản Unipile. Vào Tài khoản MXH để kết nối.");
+    }
+
+    // Re-read provider account and Scope before using a Hosted Auth grant; never accept a client-supplied scope.
+    private Optional<UnipileAccountDirectory.Account> liveAccount(UUID w, String id) {
+        var scopes = db.queryForList("SELECT provider_scope_id FROM group_unipile_accounts WHERE workspace_id=? AND account_id=?", String.class, w, id);
+        if (scopes.size() != 1) return Optional.empty();
+        String expected = scopes.getFirst();
+        if (expected == null)
+            return directory().accounts(Set.of(id)).stream().filter(x -> id.equals(x.id())).findFirst();
+        var api = new UnipileHostedApi(key, serviceKey);
+        if (!api.activeScope(expected)) return Optional.empty();
+        return Optional.of(api.scopedAccount(id, expected));
     }
 
     private void accountScope(UUID w, String id) {
-        scope(w);
-        if (!UnipileAccountDirectory.validId(id) || !allowed.contains(id))
+        if (!UnipileAccountDirectory.validId(id) || !workspaceAccounts(w).contains(id))
             throw new ApiException(HttpStatus.FORBIDDEN, "Account outside authorized workspace scope");
     }
 
@@ -69,28 +105,30 @@ public class UnipileAccountService {
     }
 
     public List<AccountView> list(UUID w) {
-        scope(w);
+        var scoped = workspaceAccounts(w);
         return db.query("SELECT account_id,display_name,provider_status,provider_locked,paused,pause_reason,checked_at,resume_after FROM group_unipile_accounts WHERE workspace_id=? ORDER BY display_name,account_id",
-                (r, n) -> new AccountView(r.getString(1), r.getString(2), r.getString(3), r.getBoolean(4), r.getBoolean(5), r.getString(6), r.getString(7), r.getString(8)), w).stream().filter(a -> allowed.contains(a.id())).toList();
+                (r, n) -> new AccountView(r.getString(1), r.getString(2), r.getString(3), r.getBoolean(4), r.getBoolean(5), r.getString(6), r.getString(7), r.getString(8)), w).stream().filter(a -> scoped.contains(a.id())).toList();
     }
 
     public List<AccountView> sync(UUID w) {
-        scope(w);
+        var scoped = workspaceAccounts(w);
         final List<UnipileAccountDirectory.Account> found;
         try {
-            found = directory().accounts(allowed);
+            var result = new ArrayList<UnipileAccountDirectory.Account>();
+            for (String id : scoped) liveAccount(w, id).ifPresent(result::add);
+            found = List.copyOf(result);
         } catch (UnipileAccountDirectory.ProviderError e) {
             throw providerFailure(e);
         }
         tx.executeWithoutResult(s -> {
-            // Missing from this response is not proof of deletion (pagination may exist). Fail closed.
-            db.update("UPDATE group_unipile_accounts SET provider_status='not_observed',provider_locked=true,checked_at=now() WHERE workspace_id=?", w);
+            // Refresh only pre-authorized rows. Never discover/insert new grants from a global API key.
+            for (String id : scoped)
+                db.update("UPDATE group_unipile_accounts SET provider_status='not_observed',provider_locked=true,checked_at=now() WHERE workspace_id=? AND account_id=?", w, id);
             for (var a : found)
                 db.update("""
-                        INSERT INTO group_unipile_accounts(workspace_id,account_id,display_name,provider_status,provider_locked,checked_at)
-                        VALUES (?,?,?,?,?,now()) ON CONFLICT(workspace_id,account_id) DO UPDATE SET display_name=excluded.display_name,
-                        provider_status=excluded.provider_status,provider_locked=excluded.provider_locked,checked_at=now()
-                        """, w, a.id(), a.name(), a.status(), a.locked());
+                        UPDATE group_unipile_accounts SET display_name=?,provider_status=?,provider_locked=?,checked_at=now()
+                        WHERE workspace_id=? AND account_id=?
+                        """, a.name(), a.status(), a.locked(), w, a.id());
         });
         return list(w);
     }
@@ -106,14 +144,15 @@ public class UnipileAccountService {
         String external = externalGroup(w, g);
         if (paused(w, id)) return new GroupView("paused", false, false);
         try {
-            var a = directory().accounts(allowed).stream().filter(x -> id.equals(x.id())).findFirst();
+            var a = liveAccount(w, id);
             if (a.isEmpty()) {
                 db.update("UPDATE group_unipile_accounts SET provider_status='not_observed',provider_locked=true,checked_at=now() WHERE workspace_id=? AND account_id=?", w, id);
                 return new GroupView("unavailable", false, false);
             }
             var current = a.get();
             db.update("UPDATE group_unipile_accounts SET display_name=?,provider_status=?,provider_locked=?,checked_at=now() WHERE workspace_id=? AND account_id=?", current.name(), current.status(), current.locked(), w, id);
-            if (!current.operational() || paused(w, id)) return new GroupView("unavailable", false, false);
+            if (!current.operational() || paused(w, id) || !workspaceAccounts(w).contains(id))
+                return new GroupView("unavailable", false, false);
             var group = directory().group(id, external);
             return new GroupView(group.membershipStatus(), group.admin(), group.member() && !paused(w, id));
         } catch (UnipileAccountDirectory.ProviderError e) {
@@ -134,7 +173,7 @@ public class UnipileAccountService {
             if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM group_unipile_accounts WHERE workspace_id=? AND account_id=? AND resume_after>now())", Boolean.class, w, id)))
                 throw new ApiException(HttpStatus.CONFLICT, "Provider cooldown is still active");
             try {
-                if (directory().accounts(allowed).stream().noneMatch(a -> id.equals(a.id()) && a.operational()))
+                if (liveAccount(w, id).filter(UnipileAccountDirectory.Account::operational).isEmpty())
                     throw new ApiException(HttpStatus.CONFLICT, "Account not operational");
             } catch (UnipileAccountDirectory.ProviderError e) {
                 throw providerFailure(e);

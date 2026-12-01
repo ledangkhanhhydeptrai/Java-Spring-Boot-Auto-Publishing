@@ -50,7 +50,7 @@ final class UnipileMediaResolver {
     }
 
     java.util.List<Attachment> resolveAll(java.util.List<UnipilePilotPayload.MediaRef> refs) throws IOException {
-        if (refs.isEmpty() || refs.size() > UnipilePilotPayload.MAX_IMAGES || (refs.size() > 1 && refs.stream().anyMatch(r -> !"IMAGE".equals(r.type()))))
+        if (refs.isEmpty() || (refs.size() > 1 && refs.stream().anyMatch(r -> !"IMAGE".equals(r.type()))))
             throw new IOException("Unsupported media combination");
         var result = new java.util.ArrayList<Attachment>();
         int remaining = MAX_BYTES;

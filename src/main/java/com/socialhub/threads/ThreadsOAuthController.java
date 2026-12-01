@@ -3,7 +3,6 @@ package com.socialhub.threads;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.socialhub.security.AccessService;
-import com.socialhub.socialaccount.entity.SocialAccount;
 import com.socialhub.socialaccount.repository.SocialAccountRepository;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
@@ -35,7 +34,9 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
 
-/** Threads authorization-code OAuth. The callback is public but requires a signed, short-lived state and a matching HttpOnly cookie. */
+/**
+ * Threads authorization-code OAuth. The callback is public but requires a signed, short-lived state and a matching HttpOnly cookie.
+ */
 @RestController
 @RequestMapping("/api/threads/oauth")
 @RequiredArgsConstructor
@@ -48,12 +49,18 @@ public class ThreadsOAuthController {
     private final SecureRandom random = new SecureRandom();
     private final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
 
-    @Value("${app.threads.app-id:}") private String appId;
-    @Value("${app.threads.app-secret:}") private String appSecret;
-    @Value("${app.threads.redirect-uri:}") private String redirectUri;
-    @Value("${app.threads.state-secret:}") private String stateSecret;
-    @Value("${app.threads.token-key:}") private String tokenKey;
-    @Value("${app.threads.frontend-return-url:http://localhost:5173/social-accounts}") private String frontendReturnUrl;
+    @Value("${app.threads.app-id:}")
+    private String appId;
+    @Value("${app.threads.app-secret:}")
+    private String appSecret;
+    @Value("${app.threads.redirect-uri:}")
+    private String redirectUri;
+    @Value("${app.threads.state-secret:}")
+    private String stateSecret;
+    @Value("${app.threads.token-key:}")
+    private String tokenKey;
+    @Value("${app.threads.frontend-return-url:http://localhost:5173/social-accounts}")
+    private String frontendReturnUrl;
 
     @GetMapping("/start")
     public ResponseEntity<Void> start(@RequestParam UUID workspaceId, HttpServletResponse response) {
@@ -83,10 +90,13 @@ public class ThreadsOAuthController {
     private boolean validState(String state) {
         try {
             String[] parts = state.split("\\.");
-            if (parts.length != 2 || !MessageDigest.isEqual(sign(parts[0]).getBytes(StandardCharsets.UTF_8), parts[1].getBytes(StandardCharsets.UTF_8))) return false;
+            if (parts.length != 2 || !MessageDigest.isEqual(sign(parts[0]).getBytes(StandardCharsets.UTF_8), parts[1].getBytes(StandardCharsets.UTF_8)))
+                return false;
             String[] values = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8).split(":");
             return values.length == 4 && Math.abs(Instant.now().getEpochSecond() - Long.parseLong(values[2])) <= STATE_TTL_SECONDS;
-        } catch (Exception e) { return false; }
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     @GetMapping("/callback")
@@ -137,11 +147,42 @@ public class ThreadsOAuthController {
                     expiresIn = longJson.path("expires_in").asLong(5184000);
                 }
             }
-            String meUrl = UriComponentsBuilder.fromUriString("https://graph.threads.net/v1.0/me")
-                    .queryParam("fields", "id,username,name")
-                    .queryParam("access_token", accessToken).build().encode().toUriString();
-            HttpResponse<String> profile = http.send(HttpRequest.newBuilder(URI.create(meUrl)).GET().build(), HttpResponse.BodyHandlers.ofString());
-            if (profile.statusCode() / 100 != 2) return back("profile_failed");
+            String meUrl = "https://graph.threads.net/v1.0/me"
+                    + "?fields=id,username"
+                    + "&access_token=" + enc(accessToken);
+
+            HttpResponse<String> profile = http.send(
+                    HttpRequest.newBuilder(URI.create(meUrl))
+                            .timeout(java.time.Duration.ofSeconds(20))
+                            .GET()
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+
+            if (profile.statusCode() / 100 != 2) {
+                JsonNode metaError = json.createObjectNode();
+
+                try {
+                    JsonNode body = json.readTree(profile.body());
+                    if (body != null) {
+                        metaError = body.path("error");
+                    }
+                } catch (Exception ignored) {
+                    // Never log raw provider response.
+                }
+
+                org.slf4j.LoggerFactory
+                        .getLogger(ThreadsOAuthController.class)
+                        .warn(
+                                "THREADS_PROFILE_FAILED http={} code={} subcode={} longTokenHttp={}",
+                                profile.statusCode(),
+                                metaError.path("code").asInt(-1),
+                                metaError.path("error_subcode").asInt(-1),
+                                longer.statusCode()
+                        );
+
+                return back("profile_failed");
+            }
             JsonNode me = json.readTree(profile.body());
             String externalId = me.path("id").asText("");
             if (externalId.isBlank()) return back("profile_missing_id");
@@ -166,18 +207,31 @@ public class ThreadsOAuthController {
         if (appId.isBlank() || appSecret.isBlank() || redirectUri.isBlank() || stateSecret.isBlank() || tokenKey.isBlank())
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Threads OAuth environment variables are missing");
     }
+
     private String sign(String payload) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(stateSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
             return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal(payload.getBytes(StandardCharsets.UTF_8)));
-        } catch (Exception e) { throw new IllegalStateException("Cannot sign OAuth state", e); }
+        } catch (Exception e) {
+            throw new IllegalStateException("Cannot sign OAuth state", e);
+        }
     }
-    private String randomString(int length) { byte[] b = new byte[length]; random.nextBytes(b); return Base64.getUrlEncoder().withoutPadding().encodeToString(b); }
-    private static String enc(String v) { return URLEncoder.encode(v, StandardCharsets.UTF_8); }
+
+    private String randomString(int length) {
+        byte[] b = new byte[length];
+        random.nextBytes(b);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(b);
+    }
+
+    private static String enc(String v) {
+        return URLEncoder.encode(v, StandardCharsets.UTF_8);
+    }
+
     private void addStateCookie(HttpServletResponse response, String value, int maxAge) {
         response.addHeader("Set-Cookie", STATE_COOKIE + "=" + value + "; Path=/api/threads/oauth; Max-Age=" + maxAge + "; HttpOnly; Secure; SameSite=Lax");
     }
+
     private ResponseEntity<Void> back(String status) {
         String separator = frontendReturnUrl.contains("?") ? "&" : "?";
         return ResponseEntity.status(HttpStatus.FOUND).location(URI.create(frontendReturnUrl + separator + "threads=" + enc(status))).build();

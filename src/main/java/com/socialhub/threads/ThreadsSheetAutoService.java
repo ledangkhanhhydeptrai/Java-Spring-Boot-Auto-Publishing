@@ -1,0 +1,334 @@
+package com.socialhub.threads;
+
+import com.socialhub.common.ApiException;
+import com.socialhub.excelimport.service.implement.ExcelThreadsBridgeService;
+import com.socialhub.googlesheets.service.ConfirmedLinkSyncService;
+import com.socialhub.googlesheets.service.GoogleSheetsSyncService;
+import com.socialhub.security.AccessService;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.*;
+import java.time.format.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
+
+/**
+ * Opt-in, scoped scheduler for previously linked, approved posts. No global publisher activation.
+ */
+@Service
+public class ThreadsSheetAutoService {
+    private static final ZoneId VN = ZoneId.of("Asia/Ho_Chi_Minh");
+    private static final int LIMIT = 100;
+    private final JdbcTemplate db;
+    private final AccessService access;
+    private final GoogleSheetsSyncService sync;
+    private final ConfirmedLinkSyncService links;
+    private final ExcelThreadsBridgeService bridge;
+    private final ThreadsPublishingService publisher;
+    private final TransactionTemplate tx;
+    private final boolean configured;
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean busy = new AtomicBoolean();
+    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
+    private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
+
+    public ThreadsSheetAutoService(JdbcTemplate db, AccessService access, GoogleSheetsSyncService sync,
+                                   ConfirmedLinkSyncService links, ExcelThreadsBridgeService bridge, ThreadsPublishingService publisher,
+                                   TransactionTemplate tx,
+                                   @Value("${app.threads.sheet-auto.enabled:false}") boolean enabled,
+                                   @Value("${app.runtime.role:api}") String role,
+                                   @Value("${app.threads.publisher-enabled:false}") boolean global,
+                                   @Value("${app.threads.manual-publishing-enabled:false}") boolean manual,
+                                   @Value("${app.threads.sheet-pilot.enabled:false}") boolean pilot,
+                                   @Value("${app.threads.auto-planner.enabled:false}") boolean planner,
+                                   @Value("${app.automation.live.enabled:false}") boolean live,
+                                   @Value("${APP_EXCEL_ORCHESTRATOR_WORKER_ENABLED:false}") boolean orchestrator) {
+        this.db = db;
+        this.access = access;
+        this.sync = sync;
+        this.links = links;
+        this.bridge = bridge;
+        this.publisher = publisher;
+        this.tx = tx;
+        this.configured = enabled && "api".equalsIgnoreCase(role) && !global && !manual && !pilot && !planner && !live && !orchestrator;
+    }
+
+    public record Target(UUID id, String name) {
+    }
+
+    public record Status(String state, String message, boolean enabled, UUID runId, UUID accountId,
+                         int scanned, int skipped, long created, long pending, long processing, long published,
+                         long permalinkSaved, long review) {
+    }
+
+    private record Run(UUID id, UUID workspace, UUID connection, UUID account, UUID actor, String state) {
+    }
+
+    private record Candidate(UUID post, UUID imported, int row, String content, String hash, String mediaHash,
+                             String date, LocalDate importedDate, LocalTime time) {
+    }
+
+    private record Due(UUID job, UUID imported, int row, String content, String hash, String mediaHash) {
+    }
+
+    private static ApiException conflict(String message) {
+        return new ApiException(HttpStatus.CONFLICT, message);
+    }
+
+    private UUID resolve(UUID w, String url) {
+        if (url == null || url.length() > 2048) throw conflict("Dán link Google Sheets có gid.");
+        var m = URL.matcher(url.trim());
+        var g = GID.matcher(url.trim());
+        if (!m.matches() || !g.find()) throw conflict("Dán link Google Sheets có gid.");
+        String gid = g.group(1);
+        while (g.find()) if (!gid.equals(g.group(1))) throw conflict("gid không nhất quán.");
+        var ids = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?", (r, n) -> r.getObject(1, UUID.class), w, m.group(1), gid);
+        if (ids.size() != 1) throw conflict("Tab chưa có kết nối duy nhất. Cần import và liên kết Sheet trước.");
+        return ids.getFirst();
+    }
+
+    public List<Target> accounts(UUID w) {
+        access.admin(w);
+        return db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now() ORDER BY display_name,id", (r, n) -> new Target(r.getObject(1, UUID.class), r.getString(2)), w);
+    }
+
+    private boolean exists(String sql, Object... args) {
+        return Boolean.TRUE.equals(db.queryForObject(sql, Boolean.class, args));
+    }
+
+    public Status start(UUID w, String url, UUID account) {
+        access.admin(w);
+        if (!configured) throw conflict("Threads Sheet worker chưa bật hoặc publisher Threads cũ còn bật. Xem README.");
+        var choices = accounts(w);
+        UUID selected = account == null && choices.size() == 1 ? choices.getFirst().id() : account;
+        if (selected == null || choices.stream().noneMatch(a -> a.id().equals(selected)))
+            throw conflict("Chọn đúng tài khoản Threads CONNECTED còn hạn.");
+        UUID c = resolve(w, url);
+        if (!links.status(w, c).canStart())
+            throw conflict("Tab chưa liên kết import có quyền ghi link hoặc writeback cũ còn bật.");
+        // Do not silently switch account or adopt unrelated pre-existing jobs.
+        tx.executeWithoutResult(t -> {
+            db.query("SELECT pg_advisory_xact_lock(hashtext(?))", (r, n) -> 1, "threads-sheet-auto:" + w);
+            var old = find(w, c, true);
+            if (old != null && !old.account().equals(selected))
+                throw conflict("Tab đã gắn tài khoản Threads khác. Không tự đổi đích.");
+            if (exists("SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_runs WHERE account_id=? AND connection_id<>? AND state IN ('QUEUED','PREPARING','RUNNING'))", selected, c))
+                throw conflict("Tài khoản đang chạy tab khác.");
+            if (old == null)
+                db.update("INSERT INTO threads_sheet_auto_runs(workspace_id,connection_id,account_id,actor_id,state,message) VALUES (?,?,?,?,'QUEUED','Đã nhận yêu cầu')", w, c, selected, access.userId());
+            else if (Set.of("PAUSED", "FAILED", "COMPLETED").contains(old.state()))
+                db.update("UPDATE threads_sheet_auto_runs SET actor_id=?,state='QUEUED',message='Đã nhận yêu cầu; kiểm tra job đã lưu',updated_at=now() WHERE id=?", access.userId(), old.id());
+        });
+        return status(w, url);
+    }
+
+    private Run find(UUID w, UUID c, boolean lock) {
+        var list = db.query("SELECT id,workspace_id,connection_id,account_id,actor_id,state FROM threads_sheet_auto_runs WHERE workspace_id=? AND connection_id=?" + (lock ? " FOR UPDATE" : ""), ThreadsSheetAutoService::run, w, c);
+        return list.isEmpty() ? null : list.getFirst();
+    }
+
+    private static Run run(java.sql.ResultSet r, int n) throws java.sql.SQLException {
+        return new Run(r.getObject(1, UUID.class), r.getObject(2, UUID.class), r.getObject(3, UUID.class), r.getObject(4, UUID.class), r.getObject(5, UUID.class), r.getString(6));
+    }
+
+    public Status status(UUID w, String url) {
+        access.admin(w);
+        UUID c = resolve(w, url);
+        var rows = db.query("""
+                SELECT r.state,r.message,r.id,r.account_id,r.scanned,r.skipped,count(j.id),
+                  count(j.id) FILTER(WHERE j.status='PENDING'),count(j.id) FILTER(WHERE j.status='PROCESSING'),
+                  count(j.id) FILTER(WHERE j.status='PUBLISHED'),count(j.id) FILTER(WHERE j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NOT NULL),
+                  count(j.id) FILTER(WHERE j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now())) OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at) OR (j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL))
+                FROM threads_sheet_auto_runs r LEFT JOIN threads_sheet_auto_jobs m ON m.run_id=r.id LEFT JOIN publishing_jobs j ON j.id=m.job_id
+                WHERE r.workspace_id=? AND r.connection_id=? GROUP BY r.id
+                """, (r, n) -> new Status(r.getString(1), r.getString(2), configured && "RUNNING".equals(r.getString(1)), r.getObject(3, UUID.class), r.getObject(4, UUID.class), r.getInt(5), r.getInt(6), r.getLong(7), r.getLong(8), r.getLong(9), r.getLong(10), r.getLong(11), r.getLong(12)), w, c);
+        return rows.isEmpty() ? new Status("IDLE", "Chưa bắt đầu", false, null, null, 0, 0, 0, 0, 0, 0, 0, 0) : rows.getFirst();
+    }
+
+    public Status pause(UUID w, String url) {
+        access.admin(w);
+        UUID c = resolve(w, url);
+        db.update("UPDATE threads_sheet_auto_runs SET state='PAUSED',message='Đã dừng nhận job mới; bài đang gửi có thể hoàn tất.',updated_at=now() WHERE workspace_id=? AND connection_id=? AND state IN ('QUEUED','PREPARING','RUNNING')", w, c);
+        return status(w, url);
+    }
+
+    @Scheduled(initialDelay = 8000, fixedDelay = 5000)
+    public void tick() {
+        if (!configured || !busy.compareAndSet(false, true)) return;
+        try {
+            executor.submit(() -> {
+                try {
+                    cycle();
+                } finally {
+                    busy.set(false);
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            busy.set(false);
+        }
+    }
+
+    @PreDestroy
+    public void close() {
+        executor.shutdownNow();
+    }
+
+    private void cycle() {
+        // A dedicated advisory lock serializes cycles across API instances.
+        try (var connection = Objects.requireNonNull(db.getDataSource()).getConnection()) {
+            try (var p = connection.prepareStatement("SELECT pg_try_advisory_lock(830154373)"); var r = p.executeQuery()) {
+                if (!r.next() || !r.getBoolean(1)) return;
+            }
+            try {
+                var tasks = db.query("SELECT id,workspace_id,connection_id,account_id,actor_id,state FROM threads_sheet_auto_runs WHERE state IN ('QUEUED','PREPARING','RUNNING') ORDER BY updated_at,id LIMIT 1", ThreadsSheetAutoService::run);
+                if (!tasks.isEmpty()) process(tasks.getFirst());
+            } finally {
+                try (var p = connection.prepareStatement("SELECT pg_advisory_unlock(830154373)")) {
+                    p.execute();
+                }
+            }
+        } catch (Exception e) {
+            LoggerFactory.getLogger(getClass()).warn("Threads Sheet cycle failed", e);
+        }
+    }
+
+    private void update(Run r, String state, String message) {
+        db.update("UPDATE threads_sheet_auto_runs SET state=?,message=?,updated_at=now() WHERE id=? AND state IN ('QUEUED','PREPARING','RUNNING')", state, message, r.id());
+    }
+
+    private void process(Run r) {
+        var previous = SecurityContextHolder.getContext();
+        try {
+            String role = db.queryForObject("SELECT role FROM users WHERE id=?", String.class, r.actor());
+            var ctx = SecurityContextHolder.createEmptyContext();
+            ctx.setAuthentication(new UsernamePasswordAuthenticationToken(r.actor().toString(), null, List.of(new SimpleGrantedAuthority("ROLE_" + role))));
+            SecurityContextHolder.setContext(ctx);
+            access.admin(r.workspace());
+            if (accounts(r.workspace()).stream().noneMatch(a -> a.id().equals(r.account())))
+                throw conflict("Threads token hết hạn hoặc tài khoản ngắt kết nối.");
+            if (exists("""
+                    SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id WHERE m.run_id=?
+                    AND (j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at) OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now()))
+                      OR (j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL)))
+                    """, r.id()))
+                throw conflict("Có job lỗi, chưa rõ kết quả hoặc thiếu permalink. Đối soát trước; không tự gửi lại.");
+            if (exists("SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id WHERE m.run_id=? AND j.status IN ('PENDING','PROCESSING'))", r.id())) {
+                if (!links.status(r.workspace(), r.connection()).enabled())
+                    throw conflict("Đồng bộ link đang tắt hoặc cần đối soát.");
+                update(r, "RUNNING", "Đã lập lịch; chờ giờ đăng Threads.");
+                var due = db.query("""
+                        SELECT j.id,m.import_id,m.source_row,m.content,m.row_hash,m.media_hash FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id
+                        WHERE m.run_id=? AND j.status='PENDING' AND j.scheduled_at<=now() ORDER BY j.scheduled_at,j.id LIMIT 1
+                        """, (rs, n) -> new Due(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getInt(3), rs.getString(4), rs.getString(5), rs.getString(6)), r.id());
+                if (due.isEmpty()) return;
+                refresh(r);
+                Due d = due.getFirst();
+                var result = publisher.publishScheduledSheet(d.job(), new ThreadsPublishingService.SheetSnapshot(d.imported(), r.connection(), d.row(), d.hash(), r.account(), d.content(), d.mediaHash()), r.id());
+                if (!"PUBLISHED".equals(result.status()) || result.publishedUrl() == null || result.publishedUrl().isBlank())
+                    throw conflict("Kết quả gửi Threads cần đối soát; không tự gửi lại.");
+                return;
+            }
+            update(r, "PREPARING", "Đang đọc Sheet và kiểm tra Post đã liên kết.");
+            int scanned = refresh(r);
+            tx.executeWithoutResult(t -> prepare(r, scanned));
+        } catch (RuntimeException ex) {
+            LoggerFactory.getLogger(getClass()).warn("Threads Sheet run stopped {}", r.id(), ex);
+            update(r, "FAILED", ex instanceof ApiException ? ex.getMessage() : "Xử lý thất bại; xem log Threads Sheet. Job đã lưu không bị xóa.");
+        } finally {
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
+    private int refresh(Run r) {
+        var s = sync.syncNow(r.workspace(), r.connection());
+        if (!"SYNCED".equals(s.status())) throw conflict("Không đọc được Sheet mới nhất.");
+        return s.readRows();
+    }
+
+    private void prepare(Run r, int scanned) {
+        var current = find(r.workspace(), r.connection(), true);
+        if (current == null || !"PREPARING".equals(current.state())) return;
+        // Only use exact, unique, approved Post matches. H must be blank; D/E and F must match stored data.
+        var candidates = db.query("""
+                WITH linked AS (
+                  SELECT p.id AS post_id,p.content,e.id AS import_id,r.source_publish_date,e.publish_time,r.processing_status,p.status,p.approval_status,
+                    count(*) OVER(PARTITION BY p.content) AS matches
+                  FROM google_sheet_import_links l JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
+                  JOIN excel_import_rows r ON r.import_id=e.id JOIN posts p ON p.id=r.post_id AND p.workspace_id=e.workspace_id
+                  WHERE l.workspace_id=? AND l.connection_id=? AND l.enabled
+                ), sheet AS (
+                  SELECT s.*,count(*) OVER(PARTITION BY content) AS matches FROM google_sheet_staged_rows s WHERE connection_id=? AND present_in_sheet
+                )
+                SELECT l.post_id,l.import_id,s.source_row_number,s.content,s.row_hash,
+                  coalesce((SELECT string_agg(m.id::text||':'||m.media_type||':'||m.public_url,chr(10) ORDER BY m.display_order,m.id) FROM post_media m WHERE m.post_id=l.post_id),''),
+                  s.source_publish_date,l.source_publish_date,l.publish_time
+                FROM sheet s JOIN linked l ON s.content=l.content AND l.matches=1 AND s.matches=1
+                WHERE s.publish_eligible AND coalesce(btrim(s.source_published_url),'')='' AND char_length(s.content) BETWEEN 1 AND 500
+                  AND l.approval_status='APPROVED' AND l.status IN ('READY','SCHEDULED') AND coalesce(l.processing_status,'') NOT LIKE 'SKIPPED_%'
+                  AND NOT EXISTS(SELECT 1 FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id JOIN posts p ON p.id=j.post_id WHERE p.workspace_id=? AND p.content=s.content AND a.platform='THREADS')
+                  AND NOT EXISTS(SELECT 1 FROM posts p WHERE p.workspace_id=? AND p.content=s.content AND p.id<>l.post_id)
+                  AND ARRAY(SELECT btrim(replace(u.url,chr(13),'')) FROM unnest(string_to_array(concat_ws(chr(10),s.image_1,s.image_2),chr(10))) WITH ORDINALITY AS u(url,pos) WHERE nullif(btrim(replace(u.url,chr(13),'')),'') IS NOT NULL ORDER BY u.pos)
+                    = ARRAY(SELECT btrim(m.public_url) FROM post_media m WHERE m.post_id=l.post_id ORDER BY m.display_order,m.id)
+                  AND NOT EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=l.post_id AND (m.public_url IS NULL OR m.media_type IS NULL OR NOT ((m.media_type='IMAGE' AND m.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/image/upload/[^?#]+([?][^#]*)?$') OR (m.media_type IN ('VIDEO','REEL') AND m.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/video/upload/[^?#]+([?][^#]*)?$'))))
+                  AND (SELECT count(*) FROM post_media m WHERE m.post_id=l.post_id)<=20
+                  AND (NOT EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=l.post_id AND m.media_type IN ('VIDEO','REEL')) OR (SELECT count(*) FROM post_media m WHERE m.post_id=l.post_id)=1)
+                ORDER BY s.source_row_number
+                """, (rs, n) -> new Candidate(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getInt(3), rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7), rs.getObject(8, LocalDate.class), rs.getObject(9, LocalTime.class)), r.workspace(), r.connection(), r.connection(), r.workspace(), r.workspace());
+        var valid = candidates.stream().filter(ThreadsSheetAutoService::dateMatches).toList();
+        long previous = db.queryForObject("SELECT count(*) FROM threads_sheet_auto_jobs WHERE run_id=?", Long.class, r.id());
+        int skipped = (int) Math.max(0, scanned - valid.size() - previous);
+        db.update("UPDATE threads_sheet_auto_runs SET scanned=?,skipped=? WHERE id=?", scanned, skipped, r.id());
+        if (valid.isEmpty()) {
+            update(r, previous > 0 ? "COMPLETED" : "FAILED", "Không còn dòng mới đủ điều kiện. Đã đọc " + scanned + ", job đã tạo " + previous + ", dòng chưa chọn " + skipped + ". Kiểm tra liên kết, duyệt, ngày F, media, H và job đã có.");
+            return;
+        }
+        var selected = valid.stream().limit(LIMIT).toList();
+        var ids = selected.stream().map(Candidate::imported).distinct().sorted().toList();
+        Set<UUID> allowed = new HashSet<>();
+        selected.forEach(x -> allowed.add(x.post()));
+        // Planner requires a start strictly more than five minutes ahead, including confirmation.
+        var start = ZonedDateTime.now(VN).plusMinutes(6).withNano(0);
+        var request = new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, 10, true, false, null);
+        var preview = bridge.planScoped(r.workspace(), request, allowed);
+        if (preview.eligible() == 0)
+            throw conflict("Không có lịch hợp lệ trong đợt: " + preview.rows().stream().filter(x -> "BLOCKED".equals(x.action())).limit(3).map(x -> x.note()).toList());
+        var confirmed = bridge.planScoped(r.workspace(), new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, 10, false, true, preview.previewToken()), allowed);
+        if (confirmed.created() != preview.eligible() || confirmed.created() > LIMIT)
+            throw conflict("Kết quả tạo job không khớp preview; rollback.");
+        Map<UUID, Candidate> byPost = new HashMap<>();
+        selected.forEach(x -> byPost.put(x.post(), x));
+        for (var row : confirmed.rows())
+            if ("JOB_CREATED".equals(row.action())) {
+                var c = Objects.requireNonNull(byPost.get(row.postId()));
+                UUID job = db.queryForObject("SELECT id FROM publishing_jobs WHERE post_id=? AND social_account_id=?", UUID.class, c.post(), r.account());
+                db.update("INSERT INTO threads_sheet_auto_jobs(job_id,run_id,import_id,source_row,row_hash,content,media_hash,scheduled_at) VALUES (?,?,?,?,?,?,?,?)", job, r.id(), c.imported(), c.row(), c.hash(), c.content(), c.mediaHash(), row.scheduledAt());
+            }
+        if (!links.status(r.workspace(), r.connection()).enabled()) links.set(r.workspace(), r.connection(), true);
+        update(r, "RUNNING", "Đã tạo " + confirmed.created() + " job trong đợt; " + confirmed.blocked() + " dòng bị chặn lịch. Worker chỉ gửi job của tab này khi đến giờ.");
+    }
+
+    private static boolean dateMatches(Candidate c) {
+        if (c.importedDate() == null || c.time() == null || c.date() == null) return false;
+        String[] parts = c.date().trim().split("[ T]", 2);
+        for (String format : List.of("d/M/uuuu", "d-M-uuuu", "uuuu-MM-dd"))
+            try {
+                LocalDate d = LocalDate.parse(parts[0], DateTimeFormatter.ofPattern(format).withResolverStyle(ResolverStyle.STRICT));
+                if (!d.equals(c.importedDate())) return false;
+                return parts.length == 1 || LocalTime.parse(parts[1], DateTimeFormatter.ofPattern("H:mm[:ss]").withResolverStyle(ResolverStyle.STRICT)).equals(c.time());
+            } catch (DateTimeException ignored) {
+            }
+        return false;
+    }
+}

@@ -207,8 +207,9 @@ public class FanpageSheetAuditController {
                 JOIN excel_import_rows r ON r.import_id=e.id
                 JOIN publishing_jobs j ON j.post_id=r.post_id AND j.social_account_id=e.social_account_id
                 JOIN posts p ON p.id=j.post_id AND p.workspace_id=e.workspace_id
+                JOIN google_sheet_resolved_rows m ON m.connection_id=l.connection_id AND m.workspace_id=l.workspace_id AND m.import_id=r.import_id AND m.excel_row_id=r.id
                 WHERE l.connection_id=? AND l.workspace_id=? AND l.enabled
-                  AND r.source_row_number=? AND j.id=? AND r.processing_status='AUTO_SCHEDULED'
+                  AND m.sheet_row_number=? AND j.id=? AND r.processing_status='AUTO_SCHEDULED'
                   AND j.status='PENDING' AND j.attempt_count=0
                   AND j.external_post_id IS NULL AND j.published_url IS NULL AND j.published_at IS NULL
                   AND r.reason LIKE 'EXPIRED_BATCH_V1|%'
@@ -228,13 +229,14 @@ public class FanpageSheetAuditController {
                 JOIN excel_import_rows r ON r.import_id=l.import_id
                 JOIN excel_imports e ON e.id=r.import_id AND e.workspace_id=l.workspace_id
                 JOIN publishing_jobs j ON j.post_id=r.post_id AND j.social_account_id=e.social_account_id
+                JOIN google_sheet_resolved_rows m ON m.connection_id=l.connection_id AND m.workspace_id=l.workspace_id AND m.import_id=r.import_id AND m.excel_row_id=r.id
                 WHERE l.connection_id=? AND l.workspace_id=? AND l.enabled
-                  AND r.source_row_number=? AND j.id=?
+                  AND m.sheet_row_number=? AND j.id=?
                 """, Long.class, connection, workspace, row, job);
         // Refuse ambiguous import rows even if a matching job is among them.
         Long all = db.queryForObject("""
-                SELECT COUNT(*) FROM google_sheet_import_links l JOIN excel_import_rows r ON r.import_id=l.import_id
-                WHERE l.connection_id=? AND l.workspace_id=? AND l.enabled AND r.source_row_number=? AND r.post_id IS NOT NULL
+                SELECT COUNT(*) FROM google_sheet_resolved_rows m
+                WHERE m.connection_id=? AND m.workspace_id=? AND m.sheet_row_number=?
                 """, Long.class, connection, workspace, row);
         return Long.valueOf(1).equals(n) && Long.valueOf(1).equals(all);
     }

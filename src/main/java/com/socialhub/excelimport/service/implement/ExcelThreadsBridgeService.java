@@ -318,17 +318,26 @@ public class ExcelThreadsBridgeService {
     private int planningCeiling = 50;
 
     public MultiResult planAll(UUID workspaceId, MultiRequest req) {
+        return planScoped(workspaceId, req, null);
+    }
+
+    /**
+     * Internal opt-in Sheet automation: at most 100 explicitly validated Post IDs.
+     */
+    public MultiResult planScoped(UUID workspaceId, MultiRequest req, Set<UUID> allowedPosts) {
         access.admin(workspaceId);
+        if (allowedPosts != null && (allowedPosts.isEmpty() || allowedPosts.size() > 100))
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Sheet batch must contain 1..100 posts");
         validateMulti(req);
         boolean preview = !Boolean.FALSE.equals(req.dryRun());
         if (!preview && (!Boolean.TRUE.equals(req.confirmLive()) || req.previewToken() == null)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Explicit confirmation and previewToken required");
         }
-        if (preview) return multiResult(req, buildMulti(workspaceId, req), true);
+        if (preview) return multiResult(req, buildMulti(workspaceId, req, allowedPosts), true);
         // One transaction for the entire confirmed plan. Existing create() must use REQUIRED.
         return transactions.execute(tx -> {
             lockAccount(req.threadsAccountId());
-            MultiSnapshot snapshot = buildMulti(workspaceId, req);
+            MultiSnapshot snapshot = buildMulti(workspaceId, req, allowedPosts);
             if (!MessageDigest.isEqual(snapshot.token().getBytes(StandardCharsets.UTF_8),
                     req.previewToken().getBytes(StandardCharsets.UTF_8))) {
                 throw new ApiException(HttpStatus.CONFLICT, "Preview expired or source/slots changed; preview again");
@@ -382,7 +391,7 @@ public class ExcelThreadsBridgeService {
                 """, (rs, i) -> rs.getObject(1, OffsetDateTime.class).toInstant(), accountId);
     }
 
-    private MultiSnapshot buildMulti(UUID workspaceId, MultiRequest req) {
+    private MultiSnapshot buildMulti(UUID workspaceId, MultiRequest req, Set<UUID> allowedPosts) {
         List<ImportedSource> sources = new ArrayList<>();
         for (UUID importId : req.importIds()) {
             validateLinkage(workspaceId, importId, req.threadsAccountId());
@@ -399,7 +408,9 @@ public class ExcelThreadsBridgeService {
             if (actual == null || actual != batch.size()) {
                 throw new ApiException(HttpStatus.CONFLICT, "Source rows outside supported range; import=" + importId);
             }
-            for (Source source : batch) sources.add(new ImportedSource(importId, source));
+            for (Source source : batch)
+                if (allowedPosts == null || allowedPosts.contains(source.postId()))
+                    sources.add(new ImportedSource(importId, source));
             if (sources.size() > MAX_SOURCE_ROWS)
                 throw new ApiException(HttpStatus.BAD_REQUEST, "Select at most 10000 source rows per plan");
         }

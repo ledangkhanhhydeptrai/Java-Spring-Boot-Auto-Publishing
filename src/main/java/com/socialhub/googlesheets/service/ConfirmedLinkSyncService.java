@@ -84,17 +84,23 @@ public class ConfirmedLinkSyncService {
         return status(w, c);
     }
 
-    @Scheduled(initialDelay = 60000, fixedDelay = 120000)
+    @Scheduled(initialDelay = 10000, fixedDelay = 30000)
     public void tick() {
         if (legacyWorkers) return;
+        // Fanpage pilot tabs stay eligible for faster writeback even after the run ends.
+        // Other tabs keep their two-minute eligibility window. Shared H/I/L sync stays intact.
         // An explicit DB opt-in is required even on restart. Serialize the selected Sheet across API instances.
         Run[] selected = new Run[1];
         try {
             tx.executeWithoutResult(s -> {
                 var rows = db.query("""
-                        SELECT connection_id,workspace_id,revision,cursor_row FROM confirmed_link_sync
-                        WHERE enabled AND (last_run_at IS NULL OR last_run_at <= NOW()-INTERVAL '2 minutes')
-                        ORDER BY last_run_at NULLS FIRST, connection_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                        SELECT c.connection_id,c.workspace_id,c.revision,c.cursor_row FROM confirmed_link_sync c
+                        WHERE c.enabled AND (c.last_run_at IS NULL OR c.last_run_at <= NOW() -
+                            CASE WHEN EXISTS (
+                                SELECT 1 FROM fanpage_pilot_control f
+                                WHERE f.connection_id=c.connection_id AND f.workspace_id=c.workspace_id
+                            ) THEN INTERVAL '30 seconds' ELSE INTERVAL '2 minutes' END)
+                        ORDER BY c.last_run_at NULLS FIRST, c.connection_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
                         """, (r, n) -> new Run(r.getObject(1, UUID.class), r.getObject(2, UUID.class), r.getLong(3), r.getInt(4)));
                 if (rows.isEmpty()) return;
                 var run = rows.getFirst();
@@ -111,7 +117,7 @@ public class ConfirmedLinkSyncService {
                 finish(run, !review, review ? "REVIEW_REQUIRED" : "OK", hi.cursor(), hi.report().written(), group == null ? 0 : group.written(), blocked);
             });
         } catch (RuntimeException failure) {
-            log.warn("Confirmed link sync stopped: {}", failure.getClass().getSimpleName());
+            log.warn("Confirmed link sync stopped: {} | reason={}", failure.getClass().getSimpleName(), failure.getMessage());
             Run run = selected[0];
             if (run != null) {
                 // No retry in the same cycle. A subsequent explicit restart re-reads live links.

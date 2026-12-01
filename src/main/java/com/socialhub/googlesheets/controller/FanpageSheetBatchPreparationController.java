@@ -81,9 +81,18 @@ public class FanpageSheetBatchPreparationController {
         return new ApiException(HttpStatus.CONFLICT, text);
     }
 
+    public record Progress(String phase, int scannedRows, Integer totalRows, Integer eligibleRows, int preparedRows) {
+    }
+
     @PostMapping
     @Transactional(rollbackFor = Exception.class)
     public Result prepare(@PathVariable UUID workspaceId, @RequestBody Request req) {
+        return prepareWithProgress(workspaceId, req, ignored -> {
+        });
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public Result prepareWithProgress(UUID workspaceId, Request req, java.util.function.Consumer<Progress> progress) {
         access.admin(workspaceId);
         if (req == null || req.spreadsheetUrl() == null || req.spreadsheetUrl().length() > 2048)
             throw bad("Thiếu link Sheet");
@@ -100,6 +109,7 @@ public class FanpageSheetBatchPreparationController {
         if (tab == null || tab.isBlank() || tab.contains("'") || tab.contains("\n") || tab.contains("\r"))
             throw bad("Tên tab không hợp lệ");
         List<FanpageSheetBatchRows.Row> all = new ArrayList<>();
+        progress.accept(new Progress("SCANNING", 0, null, null, 0));
         boolean header = false;
         for (int first = 1; first <= 10002; first += 200) {
             int last = Math.min(10002, first + 199);
@@ -113,6 +123,7 @@ public class FanpageSheetBatchPreparationController {
                 if (row.rowNumber() > 10001) throw bad("Sheet vượt giới hạn 10000 dòng của importer hiện tại");
                 all.add(new FanpageSheetBatchRows.Row(row.rowNumber(), row.cells()));
             }
+            progress.accept(new Progress("SCANNING", all.size(), null, null, 0));
             if (response.returnedRows() < last - first + 1) break;
         }
         if (!header) throw bad("Header Sheet A:I không đúng mẫu hiện tại");
@@ -121,6 +132,8 @@ public class FanpageSheetBatchPreparationController {
         var selected = FanpageSheetBatchRows.select(all, pages, existing);
         int eligible = selected.groups().values().stream().mapToInt(List::size).sum();
         List<Imported> results = new ArrayList<>();
+        int preparedRows = 0;
+        progress.accept(new Progress("IMPORTING", all.size(), selected.total(), eligible, preparedRows));
         if (Boolean.TRUE.equals(req.importNewRows())) {
             if (req.startTime() == null) throw bad("Cần giờ đăng từ cấu hình phân lịch hiện có");
             if (!selected.groups().isEmpty()) {
@@ -156,6 +169,8 @@ public class FanpageSheetBatchPreparationController {
                             + (details.isEmpty() ? "" : ". " + String.join("; ", details)));
                 }
                 results.add(new Imported(item.getKey(), out.id(), out.importedRows(), out.skippedRows()));
+                preparedRows += out.importedRows();
+                progress.accept(new Progress("IMPORTING", all.size(), selected.total(), eligible, preparedRows));
             }
             if (!results.isEmpty()) {
                 em.flush();

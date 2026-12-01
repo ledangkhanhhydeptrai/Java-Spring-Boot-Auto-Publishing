@@ -47,6 +47,9 @@ public class PublishingJobServiceImpl implements PublishingJobService {
     @Value("${app.facebook.connection-auto-bind:false}")
     private boolean autoBindFacebookConnection;
 
+    @Value("${app.facebook.sheet-run.enabled:false}")
+    private boolean fanpageSheetRunEnabled;
+
     private PublishingJobDto.View view(PublishingJob j) {
         return new PublishingJobDto.View(
                 j.getId(),
@@ -176,7 +179,14 @@ public class PublishingJobServiceImpl implements PublishingJobService {
         j.setSocialAccount(a);
 
         if ("FACEBOOK_PAGE".equals(a.getPlatform())
-                && autoBindFacebookConnection) {
+                && (autoBindFacebookConnection || fanpageSheetRunEnabled)) {
+
+            if (!"CONNECTED".equals(a.getStatus())) {
+                throw new ApiException(
+                        HttpStatus.CONFLICT,
+                        "Facebook Page is not connected"
+                );
+            }
 
             var eligible = facebookConnections.findEligible(a.getId());
 
@@ -187,7 +197,13 @@ public class PublishingJobServiceImpl implements PublishingJobService {
                 );
             }
 
-            // Prefer the most recently connected authorized grantor.
+            if (fanpageSheetRunEnabled && eligible.size() != 1) {
+                throw new ApiException(
+                        HttpStatus.CONFLICT,
+                        "Multiple eligible Facebook connections; account review required"
+                );
+            }
+
             j.setFacebookConnection(eligible.getFirst());
         }
 
@@ -480,8 +496,44 @@ public class PublishingJobServiceImpl implements PublishingJobService {
             );
         }
 
+        // A scoped Threads Sheet run owns the original scheduled_at snapshot.
+        // A verified retry must preserve that snapshot; never reset attempt history.
+        boolean preserveSheetSchedule = false;
+        if ("THREADS".equals(account.getPlatform())) {
+            Object sheetTable = entityManager.createNativeQuery(
+                            "SELECT CAST(to_regclass('threads_sheet_auto_jobs') AS text)")
+                    .getSingleResult();
+            if (sheetTable != null) {
+                Number membership = (Number) entityManager.createNativeQuery("""
+                                SELECT COUNT(*) FROM threads_sheet_auto_jobs m
+                                WHERE m.job_id = :jobId
+                                """)
+                        .setParameter("jobId", jobId).getSingleResult();
+                if (membership.longValue() > 0) {
+                    Number valid = (Number) entityManager.createNativeQuery("""
+                                    SELECT COUNT(*) FROM threads_sheet_auto_jobs m
+                                    JOIN threads_sheet_auto_runs r ON r.id = m.run_id
+                                    JOIN publishing_jobs pj ON pj.id = m.job_id
+                                    JOIN posts p ON p.id = pj.post_id
+                                    WHERE m.job_id = :jobId
+                                      AND r.workspace_id = p.workspace_id
+                                      AND r.account_id = pj.social_account_id
+                                      AND r.state IN ('FAILED', 'PAUSED')
+                                      AND pj.scheduled_at = m.scheduled_at
+                                    """)
+                            .setParameter("jobId", jobId).getSingleResult();
+                    if (membership.longValue() != 1 || valid.longValue() != 1) {
+                        throw new ApiException(HttpStatus.CONFLICT,
+                                "Pause Threads Sheet run and reconcile its original schedule before retry");
+                    }
+                    preserveSheetSchedule = true;
+                }
+            }
+        }
         j.setStatus("PENDING");
-        j.setScheduledAt(OffsetDateTime.now());
+        if (!preserveSheetSchedule) {
+            j.setScheduledAt(OffsetDateTime.now());
+        }
         j.setNextRetryAt(null);
         j.setLockedUntil(null);
         j.setProcessingStartedAt(null);

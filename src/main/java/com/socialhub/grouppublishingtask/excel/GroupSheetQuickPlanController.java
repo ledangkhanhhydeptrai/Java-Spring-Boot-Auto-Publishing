@@ -66,7 +66,18 @@ public class GroupSheetQuickPlanController {
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
     public record Request(String sheetUrl, OffsetDateTime startAt, String previewToken, Boolean confirmSchedule,
-                          UUID connectionId, UUID facebookGroupId, Integer intervalMinutes, Integer maxTasksPerDay) {
+                          UUID connectionId, UUID facebookGroupId, Integer intervalMinutes, Integer maxTasksPerDay,
+                          Boolean sheetSchedule, Boolean automatic) {
+        public Request(String sheetUrl, OffsetDateTime startAt, String previewToken, Boolean confirmSchedule,
+                       UUID connectionId, UUID facebookGroupId, Integer intervalMinutes, Integer maxTasksPerDay, Boolean sheetSchedule) {
+            this(sheetUrl, startAt, previewToken, confirmSchedule, connectionId, facebookGroupId, intervalMinutes, maxTasksPerDay, sheetSchedule, false);
+        }
+
+        public Request(String sheetUrl, OffsetDateTime startAt, String previewToken, Boolean confirmSchedule,
+                       UUID connectionId, UUID facebookGroupId, Integer intervalMinutes, Integer maxTasksPerDay) {
+            this(sheetUrl, startAt, previewToken, confirmSchedule, connectionId, facebookGroupId, intervalMinutes, maxTasksPerDay, false);
+        }
+
         public Request(String sheetUrl, OffsetDateTime startAt, String previewToken, Boolean confirmSchedule) {
             this(sheetUrl, startAt, previewToken, confirmSchedule, null, null, null, null);
         }
@@ -314,10 +325,19 @@ public class GroupSheetQuickPlanController {
                         """, (rs, n) -> rs.getObject(1, OffsetDateTime.class),
                 src.group().id(), workspaceId, startAt.minusDays(2));
         GroupPlanSlots slots = new GroupPlanSlots(startAt, GROUP_ZONE, gap, dailyLimit, occupied);
+        boolean sheetMode = Boolean.TRUE.equals(request.sheetSchedule());
+        GroupSheetSchedulePolicy policy = sheetMode ? new GroupSheetSchedulePolicy(startAt, gap, dailyLimit, occupied) : null;
+        JsonNode live = sheetMode ? readSheetValues(src.connection(), src.mapped().getLast().sheet().row(), oauthToken()) : null;
+        if (sheetMode && !cell(sheetRow(live, 1), 11).isBlank() && !"Link Facebook Group".equals(cell(sheetRow(live, 1), 11)))
+            throw new ApiException(HttpStatus.CONFLICT, "Cột L phải là Link Facebook Group hoặc để trống.");
+        if (sheetMode && Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM group_sheet_writeback_targets WHERE connection_id=? AND (workspace_id<>? OR facebook_group_id<>?))
+                """, Boolean.class, src.connection().id(), workspaceId, src.group().id())))
+            throw new ApiException(HttpStatus.CONFLICT, "Tab đã gắn với Group khác.");
         List<Row> rows = new ArrayList<>();
         StringBuilder fingerprint = new StringBuilder(src.connection().id().toString())
                 .append('|').append(src.group().id()).append('|').append(src.group().externalId())
-                .append('|').append(startAt.toInstant()).append('|').append(gap).append('|').append(dailyLimit);
+                .append('|').append(startAt.toInstant()).append('|').append(gap).append('|').append(dailyLimit).append('|').append(sheetMode).append('|').append(Boolean.TRUE.equals(request.automatic()));
         int ready = 0, existing = 0, blocked = 0;
         // Sheet row index (not imported file row index) controls ordering and schedule.
         for (int i = 0; i < src.mapped().size(); i++) {
@@ -361,7 +381,7 @@ public class GroupSheetQuickPlanController {
             } else if (p.otherCount() > 0 || p.imageCount() != p.mediaCount()) {
                 action = "BLOCKED";
                 reason = "UNSUPPORTED_MEDIA: media_type unknown or mixed";
-            } else if (p.imageCount() > MAX_GROUP_IMAGES_PER_POST) {
+            } else if (!Boolean.TRUE.equals(request.automatic()) && p.imageCount() > MAX_GROUP_IMAGES_PER_POST) {
                 action = "BLOCKED";
                 reason = "TOO_MANY_IMAGES: " + p.imageCount() +
                         " images; limit for scheduling is " + MAX_GROUP_IMAGES_PER_POST;
@@ -376,10 +396,44 @@ public class GroupSheetQuickPlanController {
                 reason = "IMAGE_PENDING_WORKER: " + p.imageCount() +
                         " image(s), PENDING schedule ONLY; requires one-task Edge media verification";
             }
+            if (Boolean.TRUE.equals(request.automatic()) && "READY_TO_CREATE".equals(action)
+                    && !com.socialhub.grouppublishingtask.dispatch.GroupSheetAutoRunner.supportedMedia(db, p.postId())) {
+                action = "BLOCKED";
+                reason = "Unipile chưa hỗ trợ tổ hợp media này (nhiều ảnh hoặc 1 MP4 Cloudinary hợp lệ, không trộn ảnh/video)";
+            }
+            OffsetDateTime preferred = null;
+            if (sheetMode && "READY_TO_CREATE".equals(action)) {
+                List<String> actual = sheetRow(live, m.sheet().row());
+                String date = cell(actual, 5).trim();
+                preferred = GroupSheetSchedulePolicy.parse(date);
+                if (!m.sheet().content().equals(cell(actual, 1).trim())) {
+                    action = "BLOCKED";
+                    reason = "Nội dung B đã thay đổi";
+                } else if (!cell(actual, 11).isBlank()) {
+                    action = "BLOCKED";
+                    reason = "Cột L đã có dữ liệu, không tạo thêm task";
+                } else if (preferred == null) {
+                    action = "BLOCKED";
+                    reason = "Ngày F không hợp lệ";
+                } else if (!matchesSheetMedia(p.postId(), actual)) {
+                    action = "BLOCKED";
+                    reason = "Media D/E không khớp Post đã import";
+                } else if (ready >= 100) {
+                    action = "DEFERRED";
+                    reason = "Để lại đợt sau (giới hạn 100 task)";
+                }
+            }
+            if (sheetMode) {
+                List<String> actual = sheetRow(live, m.sheet().row());
+                for (int col : new int[]{1, 3, 4, 5, 11}) {
+                    String value = cell(actual, col);
+                    fingerprint.append('|').append(value.length()).append(':').append(value);
+                }
+            }
             switch (action) {
                 case "READY_TO_CREATE" -> {
                     try {
-                        at = slots.next();
+                        at = sheetMode ? policy.next(preferred) : slots.next();
                     } catch (IllegalStateException ex) {
                         throw new ApiException(HttpStatus.CONFLICT, ex.getMessage());
                     }
@@ -412,6 +466,54 @@ public class GroupSheetQuickPlanController {
                 true, src.mapped().size(), ready, existing, blocked, 0,
                 gap, sha256(fingerprint.toString()), List.copyOf(rows));
         return new Snapshot(result, src.mapped());
+    }
+
+    /**
+     * Read-only exact source verification for an explicitly activated automatic batch.
+     */
+    public record AutoRow(String hash, OffsetDateTime earliest) {
+    }
+
+    public Map<UUID, AutoRow> autoRows(UUID workspace, String url, UUID connection, UUID group, Set<UUID> posts) {
+        access.admin(workspace);
+        if (posts.isEmpty() || posts.size() > 100)
+            throw new ApiException(HttpStatus.CONFLICT, "Invalid Group batch scope");
+        var src = source(workspace, url, connection, group);
+        var live = readSheetValues(src.connection(), src.mapped().getLast().sheet().row(), oauthToken());
+        String header = cell(sheetRow(live, 1), 11);
+        if (!header.isBlank() && !"Link Facebook Group".equals(header))
+            throw new ApiException(HttpStatus.CONFLICT, "Cột L không phải Link Facebook Group");
+        Map<UUID, AutoRow> out = new HashMap<>();
+        for (var m : src.mapped()) {
+            if (m.ambiguous() || m.match() == null || !posts.contains(m.match().postId())) continue;
+            var p = m.match();
+            var actual = sheetRow(live, m.sheet().row());
+            var earliest = GroupSheetSchedulePolicy.parse(cell(actual, 5).trim());
+            if (!m.sheet().content().equals(cell(actual, 1)) || !cell(actual, 11).isBlank() || earliest == null ||
+                    importRowSkipped(p.processingStatus()) || !"APPROVED".equals(p.approvalStatus()) || !groupPostEligible(p.postStatus()) || !matchesSheetMedia(p.postId(), actual))
+                throw new ApiException(HttpStatus.CONFLICT, "Dữ liệu hoặc phê duyệt Group không khớp dòng " + m.sheet().row());
+            var key = new StringBuilder();
+            for (String value : List.of(src.connection().id().toString(), src.connection().spreadsheetId(), src.connection().tabName(), src.group().id().toString(), src.group().externalId(), p.postId().toString(), Integer.toString(m.sheet().row()), cell(actual, 1), cell(actual, 2), cell(actual, 3), cell(actual, 4), cell(actual, 5), cell(actual, 11)))
+                key.append(value.length()).append(':').append(value);
+            if (out.put(p.postId(), new AutoRow(sha256(key.toString()), earliest)) != null)
+                throw new ApiException(HttpStatus.CONFLICT, "Post xuất hiện nhiều lần trong Sheet");
+        }
+        if (!out.keySet().equals(posts))
+            throw new ApiException(HttpStatus.CONFLICT, "Không ánh xạ duy nhất tất cả task tới dòng Sheet hiện tại.");
+        return Map.copyOf(out);
+    }
+
+    private boolean matchesSheetMedia(UUID postId, List<String> actual) {
+        List<String> urls = new ArrayList<>();
+        for (int col : new int[]{3, 4})
+            for (String value : cell(actual, col).split("\\R"))
+                if (!value.isBlank()) urls.add(value.trim());
+        var refs = db.query("SELECT source_url,public_url FROM post_media WHERE post_id=? ORDER BY display_order,id",
+                (rs, n) -> new String[]{rs.getString(1), rs.getString(2)}, postId);
+        if (urls.size() != refs.size()) return false;
+        for (int i = 0; i < urls.size(); i++)
+            if (!urls.get(i).equals(refs.get(i)[0]) && !urls.get(i).equals(refs.get(i)[1])) return false;
+        return true;
     }
 
     private Map<UUID, Boolean> existingTasks(UUID groupId) {
@@ -758,9 +860,9 @@ public class GroupSheetQuickPlanController {
                     "Start time must be at least five minutes in the future");
         int gap = request.intervalMinutes() == null ? GAP_MINUTES : request.intervalMinutes();
         int limit = request.maxTasksPerDay() == null ? DEFAULT_DAILY_LIMIT : request.maxTasksPerDay();
-        if (gap < 10 || gap > 1440 || limit < 1 || limit > 20)
+        if (gap < (Boolean.TRUE.equals(request.sheetSchedule()) ? 5 : 10) || gap > 1440 || limit < 1 || limit > (Boolean.TRUE.equals(request.sheetSchedule()) ? 10 : 20))
             throw new ApiException(HttpStatus.BAD_REQUEST,
-                    "intervalMinutes=10..1440, maxTasksPerDay=1..20 (internal planning limit)");
+                    "Invalid interval or daily limit for selected planning mode");
     }
 
     private static String sha256(String raw) {

@@ -5,6 +5,7 @@ import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 final class UnipilePilotPublisher implements GroupProductionPublisher {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(UnipilePilotPublisher.class);
     private final JdbcTemplate db;
     private final UnipilePilotClient client;
     final UUID workspace, group, task;
@@ -77,13 +78,17 @@ final class UnipilePilotPublisher implements GroupProductionPublisher {
         if (!mediaMode)
             return providerAuthorized.getAsBoolean() ? client.publish(externalGroup, c.text()) : new Result(Outcome.NEEDS_REVIEW, null);
         try {
+            log.info("Group task {}: resolving {} media", task, c.media().size());
             var media = resolver.resolveAll(c.media());
+            log.info("Group task {}: media resolved, count={}", task, media.size());
             // Recheck approval and reference after download. Never fall back to text on media failure.
             var current = candidate();
             if (!eligible(current, "PROCESSING") || !request.postId().equals(current.postId()) || !providerAuthorized.getAsBoolean())
                 return new Result(Outcome.NEEDS_REVIEW, null);
             return client.publishAll(externalGroup, c.text(), media);
         } catch (java.io.IOException failure) {
+            log.warn("Group task {}: media resolution failed before POST: {}",
+                    task, failure.getMessage(), failure);
             return new Result(Outcome.NEEDS_REVIEW, null);
         }
     }

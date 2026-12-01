@@ -754,7 +754,29 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                 : (isFacebookUrl(row.facebookPublishedUrl()) ? row.facebookPublishedUrl()
                 : isFacebookUrl(row.publishedUrl()) ? row.publishedUrl() : "");
         item.setSourcePublishedUrl(platformUrl);
+        if (!"IMPORTED".equals(processingStatus)) {
+            String category = processingStatus;
 
+            if (reason != null &&
+                    reason.startsWith("Trạng thái không hợp lệ")) {
+                category = "INVALID_SOURCE_STATUS";
+            } else if (row.media() == null) {
+                category = "INVALID_MEDIA";
+            } else if (row.content().isBlank()) {
+                category = "EMPTY_CONTENT";
+            } else if ("SKIPPED_INVALID".equals(processingStatus)) {
+                category = "INVALID_SOURCE_DATA";
+            }
+
+            log.warn(
+                    "[EXCEL IMPORT SKIP] row={} status={} category={}",
+                    row.rowNumber(),
+                    processingStatus,
+                    category
+            );
+        }
+
+        importRowRepository.save(item);
         importRowRepository.save(item);
     }
 

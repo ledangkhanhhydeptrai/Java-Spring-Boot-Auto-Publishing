@@ -40,9 +40,16 @@ cloudinary:
 
 app:
   google-sheets:
-    writeback-worker-enabled: true
+    writeback-worker-enabled: false
     writeback-delay-ms: 30000
     writeback-initial-delay-ms: 10000
+
+  group:
+    sheet-auto:
+      enabled: ${APP_GROUP_SHEET_AUTO_ENABLED:false}
+    writeback:
+      enabled: false
+
   # =========================
   # AUTHENTICATION / JWT
   # =========================

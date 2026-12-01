@@ -13,7 +13,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.util.*;
 
 /**
- * Operator-confirmed, single-task pilot. No scheduler sends posts; no account reassignment.
+ * Durable single-task transport. Manual confirmation or persisted Sheet authorization; no account reassignment.
  */
 @Service
 public class UnipileManualPublishService {
@@ -88,6 +88,16 @@ public class UnipileManualPublishService {
 
     // Sheet execution binds the same account that was approved in the preview.
     public Result publishBound(UUID w, UUID g, UUID t, String snapshot, boolean confirmed, String expectedAccount) {
+        return publishAuthorized(w,g,t,snapshot,confirmed,expectedAccount,null);
+    }
+
+    /** Only the Sheet runner may supply this stored, admin-authorized scope. */
+    record AutoPermit(UUID connection,UUID generation) {}
+    Result publishAutoBound(UUID w,UUID g,UUID t,String snapshot,String account,AutoPermit permit) {
+        if(permit==null)throw conflict("Missing persisted automation authorization");
+        return publishAuthorized(w,g,t,snapshot,true,account,permit);
+    }
+    private Result publishAuthorized(UUID w, UUID g, UUID t, String snapshot, boolean confirmed, String expectedAccount,AutoPermit permit) {
         if (!enabled)
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "Manual publish disabled; disable both old pilots first");
         accounts.scope(w);
@@ -121,6 +131,35 @@ public class UnipileManualPublishService {
                 throw conflict("Workspace has a provider restriction; resolve it before further pilot publishing");
             if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM group_dispatch_outbox WHERE state='DIRECT_RESERVED' AND created_at>now()-interval '60 seconds')", Boolean.class)))
                 throw conflict("Manual pilot cooldown; wait at least 60 seconds between requests");
+            if(permit!=null) {
+                // Serialize pause and the one-time send reservation; never claim a task outside the persisted batch.
+                var permits=db.query("""
+                    SELECT r.generation FROM group_sheet_auto_runs r
+                    JOIN workspace_members m ON m.workspace_id=r.workspace_id AND m.user_id=r.actor_id
+                    JOIN group_sheet_auto_items i ON i.connection_id=r.connection_id
+                    JOIN group_publishing_tasks t ON t.id=i.task_id AND t.facebook_group_id=r.facebook_group_id
+                    JOIN posts p ON p.id=t.post_id AND p.workspace_id=r.workspace_id
+                    JOIN group_sheet_writeback_targets wb ON wb.connection_id=r.connection_id AND wb.workspace_id=r.workspace_id AND wb.facebook_group_id=r.facebook_group_id AND wb.enabled=TRUE
+                    WHERE r.connection_id=? AND r.generation=? AND r.workspace_id=? AND r.facebook_group_id=?
+                      AND r.state='RUNNING' AND r.account_id=? AND i.task_id=? AND i.payload_hash=?
+                      AND t.scheduled_at=i.scheduled_at AND m.role IN ('OWNER','ADMIN')
+                      AND EXISTS(SELECT 1 FROM google_sheet_import_links l JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
+                        JOIN excel_import_rows er ON er.import_id=e.id AND er.post_id=p.id
+                        WHERE l.connection_id=r.connection_id AND l.workspace_id=r.workspace_id AND l.enabled=TRUE)
+                    FOR UPDATE OF r
+                    """,(rs,n)->rs.getObject(1,UUID.class),permit.connection(),permit.generation(),w,g,account,t,snapshot);
+                if(permits.size()!=1)throw conflict("Automation authorization, schedule or source changed before dispatch");
+                if(Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM group_publishing_tasks t LEFT JOIN group_unipile_task_accounts a ON a.task_id=t.id
+                      WHERE (t.facebook_group_id=? OR (a.workspace_id=? AND a.account_id=?))
+                            AND ((t.status='PUBLISHED' AND t.published_at>now()-interval '5 minutes')
+                              OR (t.status='NEEDS_REVIEW' AND EXISTS(SELECT 1 FROM group_dispatch_inbox i WHERE i.task_id=t.id AND COALESCE(i.completed_at,i.started_at)>now()-interval '5 minutes'))))
+                    """,Boolean.class,g,w,account)))throw conflict("Automation spacing changed; reconcile before continuing");
+                Long today=db.queryForObject("""
+                    SELECT COUNT(*) FROM group_publishing_tasks WHERE facebook_group_id=? AND ((status='PUBLISHED' AND (published_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date=(now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date) OR (status='NEEDS_REVIEW' AND EXISTS(SELECT 1 FROM group_dispatch_inbox i WHERE i.task_id=group_publishing_tasks.id AND (COALESCE(i.completed_at,i.started_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::date=(now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date)))
+                    """,Long.class,g);
+                if(today==null||today>=10)throw conflict("Automation daily limit reached; reconcile before continuing");
+            }
             var current = candidate(w, g, t);
             var b = accounts.binding(w, t);
             if (!validReady(current, snapshot) || b == null || !account.equals(b.accountId()) || !snapshot.equals(b.hash()) || !c.externalGroupId().equals(current.externalGroupId()))
@@ -152,7 +191,9 @@ public class UnipileManualPublishService {
                     code = "PROVIDER_DEFINITIVE_FAILURE";
                 }
             }
-        } catch (RuntimeException uncertain) { /* No retry or account substitution. */ }
+        } catch (RuntimeException uncertain) {
+            org.slf4j.LoggerFactory.getLogger(getClass()).warn("Group task {}: execution exception {}; outcome unconfirmed", t, uncertain.getClass().getSimpleName());
+        }
         if (!execution.finish(r.event(), r.token(), state, link, code, remoteId))
             return new Result(t, "NEEDS_REVIEW", null, "EXECUTION_UNCERTAIN");
         return new Result(t, state, link, code);

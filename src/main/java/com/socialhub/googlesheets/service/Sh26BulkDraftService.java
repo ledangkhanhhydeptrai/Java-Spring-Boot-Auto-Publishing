@@ -3,6 +3,7 @@ package com.socialhub.googlesheets.service;
 import com.socialhub.common.ApiException;
 import com.socialhub.excelimport.dto.ExcelImportDto;
 import com.socialhub.excelimport.service.interfaces.ExcelImportService;
+import com.socialhub.excelimport.service.implement.ExcelMediaList;
 import com.socialhub.googlesheets.dto.GoogleSheetsDto;
 import com.socialhub.googlesheets.dto.Sh26BulkDto;
 import com.socialhub.socialaccount.entity.SocialAccount;
@@ -156,11 +157,15 @@ public class Sh26BulkDraftService {
     }
 
     public Sh26BulkDto.Preview preview(UUID workspaceId, Sh26BulkDto.Request request) {
-        return snapshot(workspaceId, request).preview();
+        return Boolean.TRUE.equals(request.selectedGroupsOnly())
+                ? selectedSnapshot(workspaceId, request).preview() : snapshot(workspaceId, request).preview();
     }
 
     @Transactional(rollbackFor = Exception.class)
     public Sh26BulkDto.Result confirm(UUID workspaceId, Sh26BulkDto.Confirm request) {
+        if (request != null && request.request() != null && Boolean.TRUE.equals(request.request().selectedGroupsOnly())) {
+            return confirmSelected(workspaceId, request);
+        }
         if (!"IMPORT_SH26_1000_DRAFTS".equals(request.confirmation())) {
             throw bad("Confirmation phrase must be IMPORT_SH26_1000_DRAFTS");
         }
@@ -218,6 +223,232 @@ public class Sh26BulkDraftService {
         if (sum != (reuseP001 ? 999 : 1000))
             throw new IllegalStateException("SH26 import count mismatch; rolled back");
         return new Sh26BulkDto.Result(10, sum, false, List.copyOf(imported));
+    }
+
+    // Selected-group draft import: separate from the historical 1000-job demo.
+    // No publisher, approval, schedule, or writeback worker is invoked here.
+    private static final Pattern SELECTED_CODE = Pattern.compile("\\bSH26-(A\\d{2})-(P\\d{3})\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SELECTED_LABEL = Pattern.compile("\\[(IMAGE|VIDEO|REEL|TEXT|MIXED)\\]", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SHEET_GID = Pattern.compile("[?#&]gid=(\\d+)(?=$|[&#])");
+    private static final int SELECTED_MAX_ROWS = 2000;
+
+    private Sh26BulkDto.Result confirmSelected(UUID workspaceId, Sh26BulkDto.Confirm request) {
+        if (!"IMPORT_SH26_SELECTED_DRAFTS".equals(request.confirmation()))
+            throw bad("Explicit selected draft confirmation required");
+        db.queryForObject("SELECT pg_advisory_xact_lock(hashtext(?))", Object.class, "sh26:" + workspaceId);
+        Snapshot snapshot = selectedSnapshot(workspaceId, request.request());
+        Sh26BulkDto.Preview preview = snapshot.preview();
+        if (!preview.valid() || request.previewToken() == null || !MessageDigest.isEqual(
+                preview.previewToken().getBytes(StandardCharsets.UTF_8), request.previewToken().getBytes(StandardCharsets.UTF_8))) {
+            throw new ApiException(HttpStatus.CONFLICT, "Sheet or targets changed; preview again. No drafts created.");
+        }
+        List<Sh26BulkDto.Imported> result = new ArrayList<>();
+        int count = 0;
+        for (var entry : snapshot.grouped().entrySet()) {
+            String group = entry.getKey();
+            List<Item> items = entry.getValue();
+            UUID accountId = snapshot.targets().get(group).getId();
+            // Keep these imports out of the legacy fixed-10 scheduler.
+            var imported = excelImport.importExcel(workspaceId,
+                    new InMemoryXlsx("SHEET_DRAFT_" + group + ".xlsx", createSelectedWorkbook(group, items)), accountId, LocalTime.of(9, 0));
+            if (imported.importedRows() != items.size() || imported.skippedRows() != 0) {
+                throw new ApiException(HttpStatus.CONFLICT, "Import count mismatch for " + group + "; all selected drafts rolled back");
+            }
+            em.flush();
+            result.add(new Sh26BulkDto.Imported(group, accountId, imported.id(), imported.importedRows(), imported.skippedRows()));
+            count += imported.importedRows();
+        }
+        if (count != preview.rows()) throw new IllegalStateException("Selected draft count mismatch");
+        return new Sh26BulkDto.Result(result.size(), count, false, List.copyOf(result));
+    }
+
+    private Snapshot selectedSnapshot(UUID workspaceId, Sh26BulkDto.Request request) {
+        if (request == null || request.targets() == null || request.targets().isEmpty() || request.targets().size() > 99
+                || request.spreadsheetUrl() == null || request.tabName() == null || request.tabName().isBlank()) {
+            throw bad("Choose a named tab and at least one explicit Page target");
+        }
+        Matcher gid = SHEET_GID.matcher(request.spreadsheetUrl());
+        if (!gid.find()) throw bad("Google Sheets URL must include gid");
+        String expectedGid = gid.group(1);
+        while (gid.find()) if (!expectedGid.equals(gid.group(1))) throw bad("Conflicting gid values");
+        String tab = googleSheets.tabNameForGid(request.spreadsheetUrl(), expectedGid);
+        if (!tab.equals(request.tabName()))
+            throw bad("URL gid does not match the tab previewed; check tab name and URL");
+        Map<String, SocialAccount> targets = new LinkedHashMap<>();
+        Set<UUID> ids = new HashSet<>();
+        Set<String> pageIds = new HashSet<>();
+        for (var entry : new TreeMap<>(request.targets()).entrySet()) {
+            String group = entry.getKey();
+            UUID id = entry.getValue();
+            if (!group.matches("A(0[1-9]|[1-9][0-9])") || id == null || !ids.add(id))
+                throw bad("Each selected group needs a distinct Page: " + group);
+            SocialAccount account = accounts.findById(id).orElseThrow(() -> bad("Missing target " + group));
+            if (!workspaceId.equals(account.getWorkspace().getId()) || !"FACEBOOK_PAGE".equals(account.getPlatform())
+                    || !"CONNECTED".equals(account.getStatus()) || account.getExternalAccountId() == null
+                    || account.getExternalAccountId().isBlank() || !pageIds.add(account.getExternalAccountId())) {
+                throw bad("Invalid, duplicate or disconnected target: " + group);
+            }
+            targets.put(group, account);
+        }
+        Map<String, List<Item>> grouped = new LinkedHashMap<>();
+        targets.keySet().forEach(group -> grouped.put(group, new ArrayList<>()));
+        Set<String> seen = new HashSet<>(), selectedCodes = new HashSet<>();
+        List<String> errors = new ArrayList<>();
+        StringBuilder hash = new StringBuilder("SELECTED_V1|").append(workspaceId).append('|').append(request.spreadsheetUrl()).append('|').append(tab);
+        targets.forEach((g, a) -> hash.append('|').append(g).append(':').append(a.getId()).append(':').append(a.getExternalAccountId()).append(':').append(a.getDisplayName()));
+        int rows = 0, images = 0, videos = 0, reels = 0;
+        boolean ended = false;
+        for (int first = 1; first <= SELECTED_MAX_ROWS; first += PAGE_SIZE) {
+            var response = googleSheets.preview(new GoogleSheetsDto.PreviewRequest(request.spreadsheetUrl(),
+                    "'" + tab + "'!A" + first + ":L" + (first + PAGE_SIZE - 1)));
+            if (first == 1) requireHeaders(response.rows());
+            for (var row : response.rows()) {
+                if (row.rowNumber() == 1 || row.cells().stream().allMatch(String::isBlank)) continue;
+                String content = cell(row.cells(), 1), topic = cell(row.cells(), 2);
+                Matcher m = SELECTED_CODE.matcher(content);
+                if (!m.find()) {
+                    errors.add("Missing SH26 code on row " + row.rowNumber());
+                    continue;
+                }
+                String group = m.group(1).toUpperCase(Locale.ROOT), code = m.group().toUpperCase(Locale.ROOT);
+                int seq = Integer.parseInt(m.group(2).substring(1));
+                if (group.equals("A00") || seq == 0 || m.find() || !seen.add(code)) {
+                    errors.add("Invalid or duplicate SH26 code on row " + row.rowNumber());
+                    continue;
+                }
+                if (!targets.containsKey(group)) continue; // Explicitly skipped: no reassignment.
+                selectedCodes.add(code);
+                rows++;
+                Matcher label = SELECTED_LABEL.matcher(topic);
+                String type = label.find() ? label.group(1).toUpperCase(Locale.ROOT) : "";
+                String m1 = cell(row.cells(), 3), m2 = cell(row.cells(), 4);
+                try {
+                    if (topic.isBlank() || label.find())
+                        throw new IllegalArgumentException("Missing or conflicting Topic labels");
+                    var media = ExcelMediaList.parse(m1, m2, type);
+                    long imageCount = media.stream().filter(a -> "IMAGE".equals(a.mediaType())).count();
+                    long videoCount = media.stream().filter(a -> "VIDEO".equals(a.mediaType()) || "REEL".equals(a.mediaType())).count();
+                    if (type.isEmpty() && media.isEmpty()) type = "TEXT";
+                    boolean good = switch (type) {
+                        case "IMAGE" -> imageCount > 0 && imageCount == media.size();
+                        case "VIDEO", "REEL" -> videoCount == 1 && media.size() == 1;
+                        case "MIXED" -> imageCount > 0 && videoCount > 0;
+                        case "TEXT" -> media.isEmpty();
+                        default -> false;
+                    };
+                    if (!good || media.stream().anyMatch(a -> a.publicUrl() == null || !validMedia(a.sourceUrl(), a.mediaType())))
+                        throw new IllegalArgumentException("Invalid media or Topic; direct Cloudinary URLs required");
+                } catch (IllegalArgumentException ex) {
+                    errors.add(code + ": " + ex.getMessage());
+                }
+                if ("IMAGE".equals(type)) images++;
+                if ("VIDEO".equals(type)) videos++;
+                if ("REEL".equals(type)) reels++;
+                String status = cell(row.cells(), 6), h = cell(row.cells(), 7), i = cell(row.cells(), 8);
+                // Conservative: do not import rows with any existing publishing evidence.
+                if (!"chua dang".equals(norm(status)) || !h.isBlank() || !i.isBlank() || !cell(row.cells(), 11).isBlank())
+                    errors.add(code + ": row already published or status/link needs review");
+                Matcher page = PAGE_NAME.matcher(topic);
+                String name = page.find() ? page.group(1).trim() : "";
+                grouped.get(group).add(new Item(group, seq, code, name, type, content, topic, m1, m2,
+                        cell(row.cells(), 5), status, h, i));
+                hash.append('|').append(row.rowNumber());
+                for (String value : row.cells()) hash.append('|').append(value.length()).append(':').append(value);
+            }
+            if (response.returnedRows() < PAGE_SIZE) {
+                ended = true;
+                break;
+            }
+        }
+        if (!ended) errors.add("Sheet reached the 2000-row safety limit; use a smaller tab");
+        if (rows == 0) errors.add("No source rows selected");
+        List<Sh26BulkDto.Group> groups = new ArrayList<>();
+        for (var entry : grouped.entrySet()) {
+            String group = entry.getKey();
+            var items = entry.getValue();
+            var account = targets.get(group);
+            if (items.isEmpty()) errors.add("No source rows for " + group);
+            groups.add(new Sh26BulkDto.Group(group, items.size(), items.stream().map(Item::pageName).distinct().sorted().collect(java.util.stream.Collectors.joining(" / ")),
+                    account.getDisplayName(), account.getExternalAccountId(), items.stream().map(Item::kind).distinct().sorted().collect(java.util.stream.Collectors.joining(","))));
+        }
+        // Never silently reuse, delete, retarget or duplicate an existing code, even if its Page is dead.
+        int existing = 0;
+        for (String body : db.queryForList("SELECT content FROM posts WHERE workspace_id=? AND content ILIKE '%SH26-%'", String.class, workspaceId)) {
+            if (body == null) continue;
+            Matcher m = SELECTED_CODE.matcher(body);
+            while (m.find()) if (selectedCodes.contains(m.group().toUpperCase(Locale.ROOT))) {
+                existing++;
+                errors.add("Existing post " + m.group() + "; reconcile manually, no reimport");
+                break;
+            }
+        }
+        return new Snapshot(grouped, targets, new Sh26BulkDto.Preview(rows, images, videos, reels, existing,
+                sha256(hash.toString()), errors.isEmpty(), List.copyOf(groups), List.copyOf(errors.stream().limit(60).toList()), false));
+    }
+
+    private static byte[] createSelectedWorkbook(
+            String group,
+            List<Item> items
+    ) {
+        try (
+                Workbook wb = new XSSFWorkbook();
+                ByteArrayOutputStream out = new ByteArrayOutputStream()
+        ) {
+            Sheet sheet = wb.createSheet("SHEET_DRAFT_" + group);
+
+            Row header = sheet.createRow(0);
+
+            for (int c = 0; c < HEADER.length; c++) {
+                header.createCell(c).setCellValue(HEADER[c]);
+            }
+
+            header.createCell(HEADER.length)
+                    .setCellValue("Loại media");
+
+            int index = 1;
+
+            for (Item item : items) {
+
+                // Chỉ nhập bài chưa đăng đã được xác minh.
+                if (!"chua dang".equals(norm(item.status()))
+                        || !item.publishedUrl().isBlank()
+                        || !item.facebookUrl().isBlank()) {
+                    throw bad(
+                            "Published or invalid source row: "
+                                    + item.code()
+                    );
+                }
+
+                Row row = sheet.createRow(index++);
+
+                String[] values = {
+                        String.valueOf(item.seq()),
+                        item.content(),
+                        item.topic(),
+                        item.media1(),
+                        item.media2(),
+                        item.date(),
+                        "Chưa đăng",
+                        item.publishedUrl(),
+                        item.facebookUrl(),
+                        item.kind()
+                };
+
+                for (int c = 0; c < values.length; c++) {
+                    row.createCell(c).setCellValue(values[c]);
+                }
+            }
+
+            wb.write(out);
+
+            return out.toByteArray();
+
+        } catch (IOException ex) {
+            throw new IllegalStateException(
+                    "Cannot prepare selected drafts",
+                    ex
+            );
+        }
     }
 
     private Snapshot snapshot(UUID workspaceId, Sh26BulkDto.Request request) {

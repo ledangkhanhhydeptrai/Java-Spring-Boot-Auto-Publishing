@@ -12,7 +12,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
  * Ordered snapshot of DB text and media references, not remote bytes.
  */
 final class UnipilePilotPayload {
-    static final int MAX_IMAGES = 2;
 
     record MediaRef(String type, String url) {
     }
@@ -51,7 +50,6 @@ final class UnipilePilotPayload {
             if (!approved) return "NOT_APPROVED_OR_POST_STATUS";
             if (text == null || (!hasMedia() && text.isBlank())) return "EMPTY_CONTENT";
             if (!hasMedia()) return "OK";
-            if (media.size() > MAX_IMAGES) return "TOO_MANY_MEDIA";
             if (media.size() > 1 && media.stream().anyMatch(m -> !"IMAGE".equals(m.type())))
                 return "MIXED_OR_MULTIPLE_VIDEO";
             for (var m : media) {

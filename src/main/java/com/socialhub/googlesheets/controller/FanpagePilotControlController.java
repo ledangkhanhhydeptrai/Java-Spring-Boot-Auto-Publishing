@@ -244,8 +244,7 @@ public class FanpagePilotControlController {
         }
         if (!date.atTime(time).atZone(vn).isAfter(now.plusMinutes(5)))
             throw new ApiException(HttpStatus.BAD_REQUEST, "Giờ bắt đầu phải cách hiện tại hơn 5 phút; xem trước lại.");
-        if (time.toSecondOfDay() / 60L + (long) (allocationPerDay - 1) * allocationInterval > 1439)
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Lịch phân bổ vượt nửa đêm; kiểm tra cấu hình khoảng cách và số bài/ngày.");
+        // Fanpage Sheet planner supports a partial first calendar day. Do not delay to tomorrow merely because fewer slots fit tonight.
 
         record Target(UUID importId, String page) {
         }
@@ -380,6 +379,8 @@ public class FanpagePilotControlController {
                   AND g.sync_status='SYNCED' AND g.writeback_enabled
                   AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED' AND a.external_account_id=?
                   AND e.imported_rows=1 AND r.source_row_number=2 AND r.processing_status='IMPORTED'
+                  AND EXISTS (SELECT 1 FROM google_sheet_resolved_rows m WHERE m.connection_id=l.connection_id
+                    AND m.workspace_id=l.workspace_id AND m.import_id=r.import_id AND m.excel_row_id=r.id AND m.sheet_row_number=2)
                   AND r.source_status='Chưa đăng' AND COALESCE(BTRIM(r.source_published_url),'')=''
                   AND p.approval_status='APPROVED' AND p.status IN ('DRAFT','READY') AND p.scheduled_at IS NULL
                   AND r.source_publish_date IS NOT NULL AND e.publish_time IS NOT NULL
@@ -419,21 +420,20 @@ public class FanpagePilotControlController {
             throw bad();
         // Lock existing approved job/post rows while validating. No jobs or dates are created/changed.
         var jobs = db.query("""
-                SELECT j.id,r.source_row_number,p.content,j.scheduled_at,a.id
+                SELECT j.id,m.sheet_row_number,p.content,j.scheduled_at,a.id
                 FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
                 JOIN posts p ON p.id=j.post_id JOIN social_accounts a ON a.id=j.social_account_id
                 JOIN excel_import_rows r ON r.post_id=p.id
                 JOIN google_sheet_import_links l ON l.import_id=r.import_id AND l.workspace_id=p.workspace_id
+                JOIN excel_imports e ON e.id=r.import_id AND e.workspace_id=l.workspace_id AND e.social_account_id=a.id
+                JOIN google_sheet_resolved_rows m ON m.connection_id=l.connection_id AND m.workspace_id=l.workspace_id AND m.import_id=r.import_id AND m.excel_row_id=r.id
                 WHERE b.bulk_run_id=? AND p.workspace_id=? AND a.workspace_id=p.workspace_id
                   AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED' AND p.approval_status='APPROVED'
                   AND p.status IN ('READY','SCHEDULED') AND j.status='PENDING' AND j.attempt_count=0
                   AND j.external_post_id IS NULL AND j.published_at IS NULL AND j.published_url IS NULL
                   AND j.scheduled_at>NOW() AND l.connection_id=? AND l.enabled
                   AND (r.processing_status IS NULL OR r.processing_status NOT LIKE 'SKIPPED_%')
-                  AND (SELECT COUNT(*) FROM google_sheet_import_links x JOIN excel_import_rows y ON y.import_id=x.import_id
-                       WHERE x.connection_id=l.connection_id AND x.workspace_id=p.workspace_id AND x.enabled
-                         AND y.source_row_number=r.source_row_number AND y.post_id IS NOT NULL)=1
-                ORDER BY j.id,r.source_row_number FOR UPDATE OF j,p
+                ORDER BY j.id,m.sheet_row_number FOR UPDATE OF j,p
                 """, (rs, i) -> new Planned(rs.getObject(1, UUID.class), rs.getInt(2), rs.getString(3), rs.getObject(4, OffsetDateTime.class), rs.getObject(5, UUID.class)), run, workspace, connection);
         if (jobs.isEmpty() || jobs.size() > 100 || jobs.size() != count(run, "j.status='PENDING'") || jobs.stream().map(Planned::id).distinct().count() != jobs.size()
                 || jobs.stream().map(Planned::row).distinct().count() != jobs.size())
@@ -468,7 +468,7 @@ public class FanpagePilotControlController {
             var source = cells.get(job.row());
             String date = source != null && source.size() > 5 && source.get(5) != null ? source.get(5).trim() : "";
             boolean allocated = !FanpageStartCheck.dateMatches(date, job.scheduled()) && audit.verifiedAllocation(
-                    connection, workspace, job.row(), job.id(), date, job.scheduled().toInstant(), java.time.Instant.now());
+                    connection, workspace, job.row(), job.id(), date, job.scheduled().toInstant(), Instant.now());
             if (!FanpageStartCheck.matches(source, job.content(), job.scheduled(), refs, allocated))
                 throw blocked("Nội dung, media, link hoặc lịch F không khớp tại dòng " + job.row() + "; không bắt đầu.");
         }

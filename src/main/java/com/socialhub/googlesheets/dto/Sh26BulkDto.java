@@ -18,7 +18,11 @@ public final class Sh26BulkDto {
 
     public record Request(@NotBlank String spreadsheetUrl,
                           @NotBlank String tabName,
-                          @NotNull Map<String, UUID> targets) {
+                          @NotNull Map<String, UUID> targets,
+                          Boolean selectedGroupsOnly) {
+        public Request(String spreadsheetUrl, String tabName, Map<String, UUID> targets) {
+            this(spreadsheetUrl, tabName, targets, false);
+        }
     }
 
     public record Confirm(Request request, @NotBlank String previewToken,

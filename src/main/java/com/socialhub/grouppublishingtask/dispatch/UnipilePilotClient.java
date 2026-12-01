@@ -16,6 +16,7 @@ import java.util.ArrayList;
  * The text and single-media API shape validated by the operator. No application-level POST retry.
  */
 final class UnipilePilotClient {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(UnipilePilotClient.class);
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
             .followRedirects(HttpClient.Redirect.NEVER).build();
     private final ObjectMapper json = new ObjectMapper();
@@ -41,7 +42,7 @@ final class UnipilePilotClient {
 
     static Map<String, Object> payload(String text, UnipileMediaResolver.Attachment media) {
         if (text == null || (text.isBlank() && media == null)) throw new IllegalArgumentException("Empty post");
-        return media == null ? Map.of("text", text) : Map.of("text", text, "attachments", java.util.List.of(media.json()));
+        return media == null ? Map.of("text", text) : Map.of("text", text, "attachments", List.of(media.json()));
     }
 
     GroupProductionPublisher.Result publish(String group, String text, UnipileMediaResolver.Attachment media) {
@@ -49,7 +50,7 @@ final class UnipilePilotClient {
     }
 
     static void validateMedia(List<UnipileMediaResolver.Attachment> media) {
-        if (media.size() > UnipilePilotPayload.MAX_IMAGES || media.stream().mapToLong(UnipileMediaResolver.Attachment::size).sum() > UnipileMediaResolver.MAX_BYTES
+        if (media.stream().mapToLong(UnipileMediaResolver.Attachment::size).sum() > UnipileMediaResolver.MAX_BYTES
                 || (media.size() > 1 && media.stream().anyMatch(a -> !a.contentType().startsWith("image/"))))
             throw new IllegalArgumentException("Unsupported media combination or size");
     }
@@ -69,12 +70,15 @@ final class UnipilePilotClient {
             } else builder.header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(payload(text, media.isEmpty() ? null : media.getFirst())), StandardCharsets.UTF_8));
             var response = http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            log.info("Unipile POST completed: HTTP={}, mediaCount={}", response.statusCode(), media.size());
             onStatus.accept(response.statusCode(), response.headers().firstValue("Retry-After").orElse(""));
             return parse(response.statusCode(), response.body(), group, text);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+            log.warn("Unipile POST interrupted; outcome unknown");
             return unknown;
         } catch (Exception failure) {
+            log.warn("Unipile request exception: {}", failure.getClass().getSimpleName());
             return unknown;
         }
     }
@@ -103,16 +107,23 @@ final class UnipilePilotClient {
     GroupProductionPublisher.Result parse(int status, String body, String group, String text) {
         var unknown = new GroupProductionPublisher.Result(GroupProductionPublisher.Outcome.NEEDS_REVIEW, null);
         // Even non-2xx is conservatively unknown until provider failure semantics are verified.
-        if (status < 200 || status >= 300) return unknown;
+        if (status < 200 || status >= 300) {
+            log.warn("Unipile response not confirmed: HTTP={}", status);
+            return unknown;
+        }
         try {
             var node = json.readTree(body);
             String id = node.path("id").asText(""), link = node.path("share_url").asText("");
+            log.info("Unipile response checks: postObject={}, idFormat={}, groupLink={}, textMatches={}",
+                    "Post".equals(node.path("object").asText()), id.matches("[0-9]+_[0-9]+"),
+                    GroupPublicationLink.matches(group, link), text.equals(node.path("text").asText()));
             if (!"Post".equals(node.path("object").asText()) || !id.matches("[0-9]+_[0-9]+")
                     || !GroupPublicationLink.matches(group, link) || !text.equals(node.path("text").asText())
                     || !URI.create(link).getPath().replaceAll("/$", "").endsWith("/" + id.substring(id.indexOf('_') + 1)))
                 return unknown;
             return new GroupProductionPublisher.Result(GroupProductionPublisher.Outcome.PUBLISHED, link, id);
         } catch (Exception invalid) {
+            log.warn("Unipile response parsing failed: {}", invalid.getClass().getSimpleName());
             return unknown;
         }
     }

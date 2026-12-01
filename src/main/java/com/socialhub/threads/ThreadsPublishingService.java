@@ -128,6 +128,17 @@ public class ThreadsPublishingService {
             throw new IllegalStateException("Sheet mapping or approved snapshot changed; no Threads publish");
     }
 
+    @Value("${app.threads.sheet-auto.enabled:false}")
+    private boolean sheetAutoEnabled;
+
+    // Only the scoped Sheet worker calls this. The SQL claim checks the persisted run,
+    // immutable snapshot, due time and all existing approval/admission gates atomically.
+    ThreadsPublishingController.Result publishScheduledSheet(UUID jobId, SheetSnapshot dependency, UUID runId) {
+        if (!sheetAutoEnabled || dependency == null || runId == null)
+            throw new ApiException(HttpStatus.CONFLICT, "Threads sheet automation is disabled");
+        return publishInternal(jobId, true, dependency, runId);
+    }
+
     private record Claim(UUID jobId, int attempt, UUID accountId, String text) {
     }
 
@@ -169,6 +180,7 @@ public class ThreadsPublishingService {
                     JOIN social_accounts a ON a.id=j.social_account_id
                     JOIN posts p ON p.id=j.post_id
                     WHERE j.status='PENDING'
+                      AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs sj WHERE sj.job_id=j.id)
                       AND a.platform='THREADS' AND a.status='CONNECTED'
                       AND a.workspace_id=p.workspace_id
                       AND p.status IN ('READY','SCHEDULED')
@@ -247,6 +259,10 @@ public class ThreadsPublishingService {
     }
 
     private ThreadsPublishingController.Result publishInternal(UUID jobId, boolean requireAdmin, SheetSnapshot dependency) {
+        return publishInternal(jobId, requireAdmin, dependency, null);
+    }
+
+    private ThreadsPublishingController.Result publishInternal(UUID jobId, boolean requireAdmin, SheetSnapshot dependency, UUID sheetRunId) {
         var info = db.query("""
                 SELECT p.workspace_id, a.platform, a.status AS account_status
                 FROM publishing_jobs j
@@ -314,10 +330,24 @@ public class ThreadsPublishingService {
                     """;
             Object[] args = new Object[]{jobId};
             if (dependency != null) {
-                sql = sql.replace("AND COALESCE(j.scheduled_at,j.created_at)<=NOW()",
-                        "AND j.attempt_count=0 " + SHEET_SNAPSHOT_SQL);
-                sql = sql.replace("FALSE /* sheet carousel mode */", "TRUE /* sheet carousel mode */");
-                args = append(args, dependencyArgs(dependency));
+                if (sheetRunId == null) {
+                    sql = sql.replace("AND COALESCE(j.scheduled_at,j.created_at)<=NOW()",
+                            "AND j.attempt_count=0 " + SHEET_SNAPSHOT_SQL);
+                    sql = sql.replace("FALSE /* sheet carousel mode */", "TRUE /* sheet carousel mode */");
+                    args = append(args, dependencyArgs(dependency));
+                } else {
+                    // Serialize Pause against the claim. Once claimed, an in-flight request may finish.
+                    var active = db.query("SELECT id FROM threads_sheet_auto_runs WHERE id=? AND state='RUNNING' FOR UPDATE",
+                            (rs, n) -> rs.getObject(1, UUID.class), sheetRunId);
+                    if (active.isEmpty()) return null;
+                    sql = sql.replace("AND COALESCE(j.scheduled_at,j.created_at)<=NOW()",
+                            "AND j.scheduled_at<=NOW() " + SHEET_SNAPSHOT_SQL +
+                                    " AND EXISTS (SELECT 1 FROM threads_sheet_auto_jobs sj JOIN threads_sheet_auto_runs sr ON sr.id=sj.run_id WHERE sj.job_id=j.id AND sr.id=? AND sr.state='RUNNING' AND sr.workspace_id=p.workspace_id AND sr.account_id=a.id AND sr.connection_id=CAST(? AS uuid) AND sj.scheduled_at=j.scheduled_at)");
+                    args = append(append(args, dependencyArgs(dependency)), new Object[]{sheetRunId, dependency.connectionId()});
+                }
+            }
+            if (sheetRunId == null) {
+                sql = sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs sj WHERE sj.job_id=j.id)");
             }
             var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4)), args);
             if (rows.isEmpty()) return null;
