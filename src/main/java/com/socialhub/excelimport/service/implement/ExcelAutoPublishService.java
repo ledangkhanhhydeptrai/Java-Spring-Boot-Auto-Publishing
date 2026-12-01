@@ -304,7 +304,7 @@ public class ExcelAutoPublishService {
     }
 
     /**
-     * Sheet LIVE scope permits only text and images; leave other media untouched.
+     * Sheet LIVE scope permits text, images, or one verified VIDEO/REEL. Mixed AV remains invalid.
      */
     public BatchPlanResult planFanpageSheetBatch(UUID workspaceId, UUID importId, BatchPlanRequest request) {
         return planBatchInternal(workspaceId, importId, request, true);
@@ -340,7 +340,7 @@ public class ExcelAutoPublishService {
                     && !"RESCHEDULED".equals(row.action())) {
                 if (fanpageSheetOnly && "SKIPPED".equals(row.action())
                         && row.message() != null && row.message().startsWith("Fanpage Sheet:")) {
-                    log.info("[FANPAGE SHEET] skipped non-image media import={} row={}", importId, row.sourceRowNumber());
+                    log.info("[FANPAGE SHEET] skipped invalid media import={} row={}", importId, row.sourceRowNumber());
                 }
                 actual.add(row);
                 continue;
@@ -362,8 +362,8 @@ public class ExcelAutoPublishService {
                         throw new IllegalStateException("Post is no longer in this workspace");
                     }
                     validatePostAndMedia(post, batch);
-                    if (fanpageSheetOnly && hasNonImageMedia(post)) {
-                        throw new IllegalStateException("Fanpage Sheet only permits TEXT/IMAGE; media changed after preview");
+                    if (fanpageSheetOnly && hasInvalidSheetMedia(post)) {
+                        throw new IllegalStateException("Fanpage Sheet requires TEXT/IMAGE or exactly one VIDEO/REEL; media changed after preview");
                     }
                 });
                 String outcome = scheduleRow(workspaceId,
@@ -485,7 +485,7 @@ public class ExcelAutoPublishService {
         StringBuilder signature = new StringBuilder();
         signature.append(workspaceId).append('|').append(importId).append('|')
                 .append(accountId).append('|').append(cfg).append('|');
-        if (fanpageSheetOnly) signature.append("FANPAGE_SHEET_TEXT_IMAGE_V1|");
+        if (fanpageSheetOnly) signature.append("FANPAGE_SHEET_MEDIA_V2|");
         for (Instant taken : reserved) signature.append("busy:").append(taken).append(';');
 
         for (ExcelImportRow source : sources) {
@@ -522,11 +522,11 @@ public class ExcelAutoPublishService {
                         "Publishing Job already exists for this Post and account"));
                 continue;
             }
-            if (fanpageSheetOnly && hasNonImageMedia(post)) {
+            if (fanpageSheetOnly && hasInvalidSheetMedia(post)) {
                 skipped++;
                 planned.put(source.getId(), new BatchPlanRow(source.getId(), source.getSourceRowNumber(),
                         post.getId(), "SKIPPED", null, false, false,
-                        "Fanpage Sheet: bỏ qua media không phải IMAGE; giữ nguyên dữ liệu gốc"));
+                        "Fanpage Sheet: media hỗn hợp hoặc không hỗ trợ; giữ nguyên dữ liệu gốc"));
                 continue;
             }
             if (selected >= cfg.maxRows()) {
@@ -669,9 +669,10 @@ public class ExcelAutoPublishService {
                 0, List.copyOf(resultRows), List.of()), accountId);
     }
 
-    private boolean hasNonImageMedia(Post post) {
-        return media.findByPostId(post.getId()).stream()
-                .anyMatch(m -> !"IMAGE".equals(m.getMediaType()));
+    private boolean hasInvalidSheetMedia(Post post) {
+        var attached = media.findByPostId(post.getId());
+        if (attached.stream().allMatch(m -> "IMAGE".equals(m.getMediaType()))) return false;
+        return attached.size() != 1 || !Set.of("VIDEO", "REEL").contains(Objects.toString(attached.getFirst().getMediaType(), ""));
     }
 
     private boolean isMediaReady(Post post) {

@@ -54,6 +54,9 @@ public class FacebookReelVerificationWorker {
     @Value("${app.facebook.reels-auto-verify-enabled:false}")
     private boolean enabled;
 
+    @Value("${app.facebook.sheet-run.enabled:false}")
+    private boolean sheetEnabled;
+
     @Value("${app.publisher-enabled:false}")
     private boolean publisherEnabled;
 
@@ -94,7 +97,7 @@ public class FacebookReelVerificationWorker {
                 publishingMode
         );
 
-        if (!enabled) {
+        if (!enabled && !sheetEnabled) {
             log.debug("[REEL VERIFY] Disabled by configuration");
             return;
         }
@@ -138,6 +141,8 @@ public class FacebookReelVerificationWorker {
                     WHERE r.phase = 'FINISH_ACCEPTED'
                       AND j.status = 'NEEDS_REVIEW'
                       AND j.attempt_count = r.attempt_number
+                      AND j.facebook_connection_id IS NOT NULL
+                      AND j.published_at IS NULL AND j.published_url IS NULL AND j.external_post_id IS NULL
                       AND a.platform = 'FACEBOOK_PAGE'
                       AND a.status = 'CONNECTED'
                       AND (
@@ -145,11 +150,13 @@ public class FacebookReelVerificationWorker {
                           OR r.last_checked_at <
                              NOW() - INTERVAL '1 minute'
                       )
-                    AND (CAST(? AS uuid) IS NULL OR EXISTS (SELECT 1 FROM facebook_bulk_run_jobs bj
-                         WHERE bj.publishing_job_id=j.id AND bj.bulk_run_id=?))
+                    AND ((CAST(? AS boolean) AND EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b
+                          JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id AND g.workspace_id=a.workspace_id
+                          WHERE b.publishing_job_id=j.id)) OR (CAST(? AS boolean) AND (CAST(? AS uuid) IS NULL OR EXISTS (SELECT 1 FROM facebook_bulk_run_jobs bj
+                         WHERE bj.publishing_job_id=j.id AND bj.bulk_run_id=?))))
                     ORDER BY r.updated_at ASC
                     LIMIT 5
-                    """, FacebookBulkPilotRules.runId(pilotRunId), FacebookBulkPilotRules.runId(pilotRunId));
+                    """, sheetEnabled, enabled, FacebookBulkPilotRules.runId(pilotRunId), FacebookBulkPilotRules.runId(pilotRunId));
 
         } catch (Exception e) {
 
@@ -467,6 +474,7 @@ public class FacebookReelVerificationWorker {
             // Register only after the existing guarded PUBLISHED transition
             // and its related database updates succeed. A rollback must never
             // emit a link, and a Sheets error must never retry a Meta upload.
+            completeBulkRunIfAllPublished(jobId);
             requestImmediateWritebackAfterCommit(jobId);
         });
     }
@@ -562,4 +570,48 @@ public class FacebookReelVerificationWorker {
 
         return json.readTree(response.body());
     }
+    private void completeBulkRunIfAllPublished(UUID publishedJobId) {
+        List<UUID> runIds = db.query("""
+                        SELECT br.id
+                        FROM facebook_bulk_runs br
+                        JOIN facebook_bulk_run_jobs bj
+                          ON bj.bulk_run_id = br.id
+                        WHERE bj.publishing_job_id = ?
+                          AND br.status = 'RUNNING'
+                        ORDER BY br.id
+                        FOR UPDATE OF br
+                        """,
+                (rs, rowNum) -> rs.getObject("id", UUID.class),
+                publishedJobId
+        );
+
+        for (UUID runId : runIds) {
+            int completed = db.update("""
+                    UPDATE facebook_bulk_runs br
+                    SET status = 'COMPLETED',
+                        finished_at = NOW()
+                    WHERE br.id = ?
+                      AND br.status = 'RUNNING'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM facebook_bulk_run_jobs bj
+                          WHERE bj.bulk_run_id = br.id
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM facebook_bulk_run_jobs bj
+                          JOIN publishing_jobs j
+                            ON j.id = bj.publishing_job_id
+                          WHERE bj.bulk_run_id = br.id
+                            AND j.status IS DISTINCT FROM 'PUBLISHED'
+                      )
+                    """, runId);
+
+            if (completed == 1) {
+                log.info("[FACEBOOK BULK] Completed run={} after published job={}",
+                        runId, publishedJobId);
+            }
+        }
+    }
+
 }

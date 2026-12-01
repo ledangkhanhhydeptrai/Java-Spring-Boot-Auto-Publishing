@@ -19,7 +19,7 @@ import java.util.*;
 @Service
 public class FanpagePendingJobRecoveryService {
     private static final ZoneId VN = ZoneId.of("Asia/Ho_Chi_Minh");
-    private static final int LIMIT = 100;
+    private static final int LIMIT = 10000;
     private final JdbcTemplate db;
     private final AccessService access;
     private final LocalTime dailyStart;
@@ -85,8 +85,6 @@ public class FanpagePendingJobRecoveryService {
         if (!enabled)
             throw blocked("Cấu hình khôi phục Fanpage không hợp lệ.");
         FanpageSheetRunScope.lock(db);
-        if (FanpageSheetRunScope.otherEnabled(db, null))
-            throw blocked("Đang có đợt Fanpage hoạt động; không khôi phục lịch.");
 
         var connections = db.query("""
                 SELECT g.id FROM google_sheet_connections g
@@ -102,6 +100,9 @@ public class FanpagePendingJobRecoveryService {
         if (connections.size()!=1) throw blocked("Ánh xạ tab Sheet không duy nhất.");
         UUID connection = connections.getFirst();
         var policy = FanpageSchedulePolicy.read(db, workspace, connection);
+        var targetScope = FanpageSheetRunScope.forConnection(db, scopeWorkspace, scopePage, workspace, connection);
+        if (FanpageSheetRunScope.conflicts(db,workspace,connection,pausedRun,targetScope))
+            throw blocked("Tab hoặc Fanpage đang thuộc đợt LIVE khác.");
 
         if (pausedRun != null) {
             var locked = db.query("""
@@ -149,7 +150,7 @@ public class FanpagePendingJobRecoveryService {
             if (pausedRun != null) throw blocked("Đợt không còn job PENDING để xếp lại.");
             return new Result(connection, 0, 0, 0);
         }
-        if (ids.size()>LIMIT) throw blocked("Có hơn 100 job cũ; cần đối soát trước khi mở đợt.");
+        if (ids.size()>LIMIT) throw blocked("Có hơn 10000 job cũ; cần đối soát trước khi mở đợt.");
         if (!Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM google_sheet_connections
                     WHERE id=? AND workspace_id=? AND sync_status='SYNCED' AND writeback_enabled)
@@ -201,7 +202,7 @@ public class FanpagePendingJobRecoveryService {
                   AND NOT EXISTS (SELECT 1 FROM facebook_feed_publish_progress x WHERE x.publishing_job_id=j.id)
                   AND NOT EXISTS (SELECT 1 FROM facebook_reel_publications x WHERE x.publishing_job_id=j.id)
                   AND NOT EXISTS (SELECT 1 FROM post_media m WHERE m.post_id=p.id
-                      AND (m.media_type IS DISTINCT FROM 'IMAGE' OR NULLIF(BTRIM(m.public_url),'') IS NULL))
+                      AND (m.media_type IS NULL OR m.media_type NOT IN ('IMAGE','VIDEO','REEL') OR NULLIF(BTRIM(m.public_url),'') IS NULL))
                 ORDER BY j.id FOR UPDATE OF j,p,r,e,l
                 """, (r,n) -> new Job(r.getObject("id",UUID.class), r.getObject("post_id",UUID.class),
                 r.getObject("row_id",UUID.class), r.getObject("account_id",UUID.class), r.getString("external_account_id"),

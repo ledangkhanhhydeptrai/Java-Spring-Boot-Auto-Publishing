@@ -4,11 +4,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.UUID;
+import java.util.List;
 import java.util.Set;
 import java.util.HashSet;
 
 /**
- * Opt-in single authorized Page scope. A persisted approved run is required.
+ * Opt-in authorized Page scope per Sheet and Run. A persisted approved run is required.
  */
 public final class FanpageSheetRunScope {
     private FanpageSheetRunScope() {
@@ -111,7 +112,9 @@ public final class FanpageSheetRunScope {
                 JOIN social_accounts a ON a.id=j.social_account_id
                 WHERE j.id=? AND p.workspace_id=? AND a.workspace_id=p.workspace_id
                   AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED' AND a.external_account_id=ANY(string_to_array(?, ','))
-                  AND NOT EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=p.id AND m.media_type IS DISTINCT FROM 'IMAGE'))
+                  AND NOT (EXISTS (SELECT 1 FROM post_media m WHERE m.post_id=p.id AND m.media_type IS DISTINCT FROM 'IMAGE')
+                      AND ((SELECT COUNT(*) FROM post_media m WHERE m.post_id=p.id) <> 1
+                        OR EXISTS (SELECT 1 FROM post_media m WHERE m.post_id=p.id AND m.media_type IS DISTINCT FROM 'VIDEO' AND m.media_type IS DISTINCT FROM 'REEL'))))
                 """, Boolean.class, job, scope.workspace(), scope.csv()));
     }
 
@@ -119,14 +122,15 @@ public final class FanpageSheetRunScope {
         if (scope == null || run == null) return false;
         return Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM facebook_bulk_runs br WHERE br.id=? AND br.workspace_id=?
-                  AND (SELECT COUNT(*) FROM facebook_bulk_run_jobs b WHERE b.bulk_run_id=br.id) BETWEEN 1 AND 100
+                  AND (SELECT COUNT(*) FROM facebook_bulk_run_jobs b WHERE b.bulk_run_id=br.id) BETWEEN 1 AND 10000
                   AND NOT EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b
                     LEFT JOIN publishing_jobs j ON j.id=b.publishing_job_id LEFT JOIN posts p ON p.id=j.post_id
                     LEFT JOIN social_accounts a ON a.id=j.social_account_id
                     WHERE b.bulk_run_id=br.id AND (p.workspace_id IS DISTINCT FROM br.workspace_id
                       OR a.workspace_id IS DISTINCT FROM br.workspace_id OR a.platform IS DISTINCT FROM 'FACEBOOK_PAGE' OR a.status IS DISTINCT FROM 'CONNECTED'
-                      OR a.external_account_id IS NULL OR NOT (a.external_account_id=ANY(string_to_array(?, ','))) OR EXISTS(SELECT 1 FROM post_media m
-                         WHERE m.post_id=p.id AND m.media_type IS DISTINCT FROM 'IMAGE'))))
+                      OR a.external_account_id IS NULL OR NOT (a.external_account_id=ANY(string_to_array(?, ','))) OR (EXISTS (SELECT 1 FROM post_media m WHERE m.post_id=p.id AND m.media_type IS DISTINCT FROM 'IMAGE')
+                      AND ((SELECT COUNT(*) FROM post_media m WHERE m.post_id=p.id) <> 1
+                        OR EXISTS (SELECT 1 FROM post_media m WHERE m.post_id=p.id AND m.media_type IS DISTINCT FROM 'VIDEO' AND m.media_type IS DISTINCT FROM 'REEL'))))))
                 """, Boolean.class, run, scope.workspace(), scope.csv()));
     }
 
@@ -141,5 +145,43 @@ public final class FanpageSheetRunScope {
         return Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM fanpage_pilot_control WHERE enabled AND (CAST(? AS uuid) IS NULL OR run_id<>?))
                 """, Boolean.class, run, run));
+    }
+
+    /** Exact run ownership, including a run paused after a claim. Never derive a tenant from a global active run. */
+    public static Scope forRun(JdbcTemplate db, String workspace, String page, UUID run) {
+        if (run == null) return null;
+        var rows = db.query("""
+            SELECT g.workspace_id,g.connection_id FROM fanpage_pilot_control g
+            JOIN facebook_bulk_runs b ON b.id=g.run_id AND b.workspace_id=g.workspace_id
+            WHERE g.run_id=?
+            """, (r,n) -> new UUID[]{r.getObject(1,UUID.class),r.getObject(2,UUID.class)},run);
+        return rows.size()==1 ? forConnection(db,workspace,page,rows.getFirst()[0],rows.getFirst()[1]) : null;
+    }
+
+    /** Different tabs may run concurrently, but never share the same external Page or physical Sheet. */
+    public static boolean conflicts(JdbcTemplate db, UUID workspace, UUID connection, UUID exceptRun, Scope scope) {
+        if (scope == null || connection == null || !workspace.equals(scope.workspace())) return true;
+        return Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM fanpage_pilot_control g
+              JOIN google_sheet_connections existing ON existing.id=g.connection_id
+              JOIN google_sheet_connections target ON target.id=? AND target.workspace_id=?
+              WHERE (g.enabled OR EXISTS(SELECT 1 FROM facebook_bulk_runs br JOIN facebook_bulk_run_jobs b ON b.bulk_run_id=br.id
+                  JOIN publishing_jobs j ON j.id=b.publishing_job_id WHERE br.id=g.run_id AND br.status='RUNNING'
+                  AND j.status NOT IN ('PUBLISHED','CANCELLED')))
+              AND (CAST(? AS uuid) IS NULL OR g.run_id<>?)
+              AND (g.connection_id=target.id OR (existing.spreadsheet_id=target.spreadsheet_id AND existing.tab_name=target.tab_name)
+                OR EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
+                  JOIN social_accounts a ON a.id=j.social_account_id
+                  WHERE b.bulk_run_id=g.run_id AND a.external_account_id=ANY(string_to_array(?, ',')))))
+            """,Boolean.class,connection,workspace,exceptRun,exceptRun,scope.csv()));
+    }
+
+    public static List<UUID> dueRuns(JdbcTemplate db) {
+        return db.query("""
+            SELECT g.run_id FROM fanpage_pilot_control g JOIN facebook_bulk_runs br ON br.id=g.run_id
+            JOIN facebook_bulk_run_jobs b ON b.bulk_run_id=g.run_id JOIN publishing_jobs j ON j.id=b.publishing_job_id
+            WHERE g.enabled AND br.status='RUNNING' AND j.status='PENDING' AND j.scheduled_at<=NOW()
+            GROUP BY g.run_id ORDER BY MIN(j.scheduled_at),g.run_id
+            """, (r,n)->r.getObject(1,UUID.class));
     }
 }

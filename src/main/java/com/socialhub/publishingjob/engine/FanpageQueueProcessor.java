@@ -120,8 +120,8 @@ public class FanpageQueueProcessor {
     @Value("${app.facebook.sheet-run.workspace-id:}")
     private String sheetRunWorkspace;
 
-    private FanpageSheetRunScope.Scope sheetScope() {
-        return FanpageSheetRunScope.forActiveRun(db, sheetRunWorkspace, liveAllowedPageId);
+    private FanpageSheetRunScope.Scope sheetScope(UUID run) {
+        return FanpageSheetRunScope.forRun(db, sheetRunWorkspace, liveAllowedPageId,run);
     }
 
     @Value("${app.facebook.bulk-av-enabled:false}")
@@ -138,11 +138,11 @@ public class FanpageQueueProcessor {
     }
 
     private boolean bulkVideoAllowed() {
-        return isBulkLive() && bulkAvEnabled && pilotRun() != null && videoPublishingEnabled && videoAutoVerify;
+        return isBulkLive() && (sheetRunEnabled || (bulkAvEnabled && pilotRun() != null && videoPublishingEnabled && videoAutoVerify));
     }
 
     private boolean bulkReelAllowed() {
-        return isBulkLive() && bulkAvEnabled && pilotRun() != null && reelsPublishingEnabled && reelAutoVerify;
+        return isBulkLive() && (sheetRunEnabled || (bulkAvEnabled && pilotRun() != null && reelsPublishingEnabled && reelAutoVerify));
     }
 
     private record ClaimedJob(UUID id, int attempt, UUID run) {
@@ -223,7 +223,7 @@ public class FanpageQueueProcessor {
 
     private void validateConfiguration(boolean exactQueuedJob) {
         if (sheetRunEnabled && (!isBulkLive() || pilotRun() != null || bulkAvEnabled || (!FanpageSheetRunScope.automatic(sheetRunWorkspace, liveAllowedPageId) && FanpageSheetRunScope.parse(sheetRunWorkspace, liveAllowedPageId) == null) || exactQueuedJob)) {
-            throw new IllegalStateException("Sheet run requires scoped TEXT/IMAGE LIVE bulk mode, without a static pilot or exact queue mode");
+            throw new IllegalStateException("Sheet run requires scoped LIVE bulk mode, without a static pilot or exact queue mode");
         }
 
         if (pilotRun() != null && !isBulkLive()) {
@@ -640,9 +640,19 @@ public class FanpageQueueProcessor {
 
         // Existing TEXT/IMAGE LIVE remains compatible when no pilot is configured.
         // AV is opt-in and requires an exact run. MOCK remains confined to its own run.
+        if (sheetRunEnabled) {
+            for (UUID run : FanpageSheetRunScope.dueRuns(db)) {
+                var claimed=claimBulkRun(run);
+                if (claimed!=null) return claimed;
+            }
+            return null;
+        }
+        return claimBulkRun(isMock() ? targetMockBulkRunId() : pilotRun());
+    }
+
+    private ClaimedJob claimBulkRun(UUID targetRunId) {
         return transactions.execute(status -> {
-            if (sheetRunEnabled) FanpageSheetRunScope.lock(db);
-            UUID targetRunId = sheetRunEnabled ? FanpageSheetRunScope.active(db, sheetScope()) : isMock() ? targetMockBulkRunId() : pilotRun();
+            if (sheetRunEnabled && !FanpageSheetRunScope.runInScope(db,sheetScope(targetRunId),targetRunId)) return null;
             if (sheetRunEnabled && targetRunId == null) return null;
             if (isLive() && bulkAvEnabled && targetRunId == null)
                 throw new IllegalStateException("Bulk AV requires an exact pilot run");
@@ -991,7 +1001,7 @@ public class FanpageQueueProcessor {
             // Defensive check after claiming the job, before processing its payload.
             requireApprovedForPublish(job);
             UUID exactRun = sheetRunEnabled ? job.run() : pilotRun();
-            var resolvedSheetScope = sheetRunEnabled ? sheetScope() : null;
+            var resolvedSheetScope = sheetRunEnabled ? sheetScope(exactRun) : null;
             if (sheetRunEnabled && (exactRun == null || !FanpageSheetRunScope.runInScope(db, resolvedSheetScope, exactRun)))
                 throw new IllegalStateException("Job is outside the approved Sheet Page scope");
             if (exactRun != null && !Boolean.TRUE.equals(db.queryForObject("""
@@ -1056,10 +1066,10 @@ public class FanpageQueueProcessor {
                     throw new IllegalStateException("Unsupported media type: " + type);
                 }
             }
-            if (videoUrl != null && ((isBulkProcessing() && !bulkVideoAllowed()) || !videoPublishingEnabled || !isLive())) {
+            if (videoUrl != null && ((isBulkProcessing() && !bulkVideoAllowed()) || (!sheetRunEnabled && !videoPublishingEnabled) || !isLive())) {
                 throw new IllegalStateException("Page VIDEO requires enabled LIVE video publishing and, for bulk, an enabled scoped AV pilot with verification");
             }
-            if (reelUrl != null && ((isBulkProcessing() && !bulkReelAllowed()) || !reelsPublishingEnabled || !isLive())) {
+            if (reelUrl != null && ((isBulkProcessing() && !bulkReelAllowed()) || (!sheetRunEnabled && !reelsPublishingEnabled) || !isLive())) {
                 throw new IllegalStateException("Page REEL requires enabled LIVE reel publishing and, for bulk, an enabled scoped AV pilot with verification");
             }
             // MOCK photo publishing is permitted only against the fixed localhost
@@ -1157,7 +1167,7 @@ public class FanpageQueueProcessor {
                 RestClient videoClient = RestClient.builder().baseUrl(VIDEO_LIVE_URL)
                         .requestFactory(videoFactory).build();
                 String body = "file_url=" + formEncode(videoUrl)
-                        + "&description=" + formEncode(content) + accessToken;
+                        + "&description=" + formEncode(content) + "&published=true" + accessToken;
                 JsonNode response = sendMetaPost(videoClient, pageId, "/videos", body);
                 String videoId = response.path("id").asText("");
                 if (!videoId.matches("[0-9]+")) {
@@ -1260,9 +1270,7 @@ public class FanpageQueueProcessor {
     private void reconcileAbandonedJobs() {
         if (!isLive()) return;
         transactions.executeWithoutResult(tx -> {
-            if (sheetRunEnabled) FanpageSheetRunScope.lock(db);
-            UUID exactRun = sheetRunEnabled ? FanpageSheetRunScope.active(db, sheetScope()) : pilotRun();
-            if (sheetRunEnabled && exactRun == null) return;
+            UUID exactRun = pilotRun();
             List<Map<String, Object>> abandoned = db.queryForList("""
                     SELECT j.id, j.attempt_count FROM publishing_jobs j
                     JOIN social_accounts a ON a.id=j.social_account_id
@@ -1272,8 +1280,11 @@ public class FanpageQueueProcessor {
                       AND (CAST(? AS uuid) IS NULL OR EXISTS (
                         SELECT 1 FROM facebook_bulk_run_jobs bj
                         WHERE bj.publishing_job_id=j.id AND bj.bulk_run_id=?))
+                      AND (NOT CAST(? AS boolean) OR EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b
+                        JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id AND g.workspace_id=a.workspace_id
+                        WHERE b.publishing_job_id=j.id))
                     FOR UPDATE OF j SKIP LOCKED
-                    """, exactRun, exactRun);
+                    """, exactRun, exactRun, sheetRunEnabled);
             for (Map<String, Object> row : abandoned) {
                 UUID id = (UUID) row.get("id");
                 int attempt = ((Number) row.get("attempt_count")).intValue();

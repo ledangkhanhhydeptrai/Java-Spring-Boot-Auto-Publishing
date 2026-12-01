@@ -18,15 +18,26 @@ public final class FanpagePilotGate {
                     JOIN posts p ON p.id=j.post_id JOIN social_accounts a ON a.id=j.social_account_id
                     WHERE b.bulk_run_id=br.id AND (p.workspace_id<>br.workspace_id OR a.workspace_id<>br.workspace_id
                     OR a.platform<>'FACEBOOK_PAGE' OR NOT EXISTS (
-                        SELECT 1 FROM google_sheet_import_links l JOIN excel_import_rows r ON r.import_id=l.import_id
-                        WHERE l.connection_id=c.id AND l.workspace_id=br.workspace_id AND l.enabled AND r.post_id=p.id))))
+                        SELECT 1 FROM google_sheet_resolved_rows m JOIN excel_imports e ON e.id=m.import_id AND e.workspace_id=m.workspace_id
+                        WHERE m.connection_id=c.id AND m.workspace_id=br.workspace_id AND m.post_id=p.id AND e.social_account_id=a.id))))
             """,Boolean.class,run,workspace,connection));
     }
     public static boolean clear(JdbcTemplate db, UUID run) {
         return Boolean.TRUE.equals(db.queryForObject("""
             SELECT EXISTS(SELECT 1 FROM facebook_bulk_runs br WHERE br.id=? AND br.status='RUNNING'
                 AND NOT EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
-                    WHERE b.bulk_run_id=br.id AND (j.status IN ('NEEDS_REVIEW','FAILED','PROCESSING')
+                    WHERE b.bulk_run_id=br.id AND (j.status IN ('FAILED','PROCESSING')
+                    OR (j.status='NEEDS_REVIEW' AND NOT EXISTS (
+                        SELECT 1 FROM fanpage_pilot_control g JOIN publishing_attempts pa ON pa.publishing_job_id=j.id
+                        WHERE g.run_id=br.id AND pa.attempt_number=j.attempt_count AND pa.status='UNKNOWN'
+                          AND pa.error_message=j.last_error AND pa.finished_at>NOW()-INTERVAL '30 minutes'
+                          AND j.external_post_id IS NULL AND j.published_url IS NULL AND j.published_at IS NULL
+                          AND ((pa.error_message ~ '^Video uploaded to Meta [(]id=[0-9]+[)]; check processing and public permalink before confirming publication$'
+                               AND (SELECT COUNT(*) FROM post_media m WHERE m.post_id=j.post_id)=1
+                               AND EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=j.post_id AND m.media_type='VIDEO'))
+                            OR (pa.error_message ~ '^Facebook Reel FINISH accepted [(]video_id=[0-9]+[)]; verify status/permalink before completing publication$'
+                               AND EXISTS(SELECT 1 FROM facebook_reel_publications r WHERE r.publishing_job_id=j.id
+                                    AND r.attempt_number=j.attempt_count AND r.phase='FINISH_ACCEPTED')))))
                     OR (j.status='PENDING' AND (j.attempt_count<>0 OR j.scheduled_at IS NULL
                         OR j.scheduled_at<NOW()-INTERVAL '5 minutes')))))
             """,Boolean.class,run));

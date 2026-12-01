@@ -31,7 +31,7 @@ import java.util.regex.Pattern;
  */
 @Service
 public class FanpageAutoStartService {
-    private static final int LIMIT = 100;
+    private static final int LIMIT = 10000;
     private static final ZoneId VN = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
@@ -215,9 +215,9 @@ public class FanpageAutoStartService {
                 var tasks = db.query("""
                         SELECT workspace_id,sheet_url,actor_id,state,connection_id,run_id FROM fanpage_auto_start
                         WHERE state IN ('QUEUED','PREPARING','RUNNING')
-                        ORDER BY CASE WHEN state='RUNNING' THEN 0 ELSE 1 END,updated_at LIMIT 1
+                        ORDER BY CASE WHEN state='RUNNING' THEN 1 ELSE 0 END,updated_at
                         """, FanpageAutoStartService::task);
-                if (!tasks.isEmpty()) process(tasks.getFirst());
+                for (var task : tasks) process(task);
             } finally {
                 try (var q = lock.prepareStatement("SELECT pg_advisory_unlock(830154372)")) {
                     q.execute();
@@ -271,11 +271,6 @@ public class FanpageAutoStartService {
                 activate(t, req);
                 return;
             }
-            // Do not import while a different LIVE run is active.
-            if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM fanpage_pilot_control WHERE enabled)", Boolean.class))) {
-                defer(t, "Đang có đợt Fanpage khác hoạt động.");
-                return;
-            }
             // Preserve the existing recovery workflow before importing new Posts.
             boolean recoveryAllowed = Boolean.TRUE.equals(tx.execute(s -> {
                 Task current = load(t.workspace(), t.url(), true);
@@ -316,46 +311,73 @@ public class FanpageAutoStartService {
             }
             if (pendingUnlinked(t, imported.connectionId()) > 0)
                 throw blocked("Có job cũ chưa đủ điều kiện audit: " + report.counts() + "; không tạo thêm job trước khi đối soát.");
-            // Only fill one new run (100 jobs across all imports). Never pre-create many future runs.
+            // One bounded run per tab, with a separate budget for each linked Page.
             // Keep the imported date-only clock unchanged; only expired allocation uses a fresh start.
-            ZonedDateTime allocationStart = ZonedDateTime.now(VN).plusMinutes(11).truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
-            int remaining = LIMIT;
+            int pageLimit = FanpageSchedulePolicy.read(db,t.workspace(),imported.connectionId()).maxPostsPerDay();
+            long pageCount = Objects.requireNonNull(db.queryForObject("""
+                    SELECT COUNT(DISTINCT e.social_account_id) FROM google_sheet_import_links l
+                    JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
+                    JOIN social_accounts a ON a.id=e.social_account_id AND a.workspace_id=e.workspace_id
+                    WHERE l.workspace_id=? AND l.connection_id=? AND l.enabled AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED'
+                    """,Long.class,t.workspace(),imported.connectionId()));
+            int runLimit=(int)Math.min(LIMIT,pageCount*pageLimit);
+            int remaining=runLimit;
+            Map<UUID,Integer> accountCreated=new HashMap<>();
             Set<UUID> attempted = new HashSet<>();
             while (remaining > 0 && preparing(t)) {
-                var preview = runs.prepareJobs(t.workspace(), new FanpagePilotControlController.PrepareJobsRequest(t.url(), allocationStart.toLocalDate(), allocationStart.toLocalTime(), remaining, false, Map.of()));
-                var candidate = preview.imports().stream().filter(x -> !attempted.contains(x.importId()) && x.result() != null && x.result().keepOriginal() + x.result().rescheduled() > 0).findFirst().orElse(null);
+                ZonedDateTime allocationStart = ZonedDateTime.now(VN).plusMinutes(21).truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
+                var preview = runs.prepareJobs(t.workspace(), new FanpagePilotControlController.PrepareJobsRequest(t.url(), allocationStart.toLocalDate(), allocationStart.toLocalTime(), Math.min(pageLimit,remaining), false, Map.of()));
+                var candidate = preview.imports().stream().filter(x -> !attempted.contains(x.importId()) && x.result() != null && accountCreated.getOrDefault(x.result().socialAccountId(),0)<pageLimit && x.result().keepOriginal() + x.result().rescheduled() > 0).findFirst().orElse(null);
                 if (candidate == null) {
                     var problem = preview.imports().stream().filter(x -> x.error() != null || (x.result() != null && x.result().blocked() > 0)).findFirst().orElse(null);
                     if (problem != null)
                         throw blocked("Lập lịch bị chặn cho import " + problem.importId() + ": " + Objects.toString(problem.error(), "có dòng BLOCKED"));
                     break;
                 }
+                int budget=Math.min(remaining,pageLimit-accountCreated.getOrDefault(candidate.result().socialAccountId(),0));
+                if (budget != preview.maxRows()) {
+                    UUID id=candidate.importId();
+                    preview=runs.prepareJobs(t.workspace(),new FanpagePilotControlController.PrepareJobsRequest(t.url(),allocationStart.toLocalDate(),allocationStart.toLocalTime(),budget,false,Map.of()));
+                    candidate=preview.imports().stream().filter(x->id.equals(x.importId()) && x.result()!=null).findFirst().orElseThrow(()->blocked("Import thay đổi khi chia quota Page."));
+                }
                 if (candidate.result().blocked() > 0)
                     throw blocked("Import có dòng BLOCKED: " + candidate.importId() + "; chưa xác nhận.");
                 attempted.add(candidate.importId());
                 boolean repaired = verifySource(t, imported.connectionId(), candidate.result());
                 if (repaired) {
-                    preview = runs.prepareJobs(t.workspace(), new FanpagePilotControlController.PrepareJobsRequest(t.url(), allocationStart.toLocalDate(), allocationStart.toLocalTime(), remaining, false, Map.of()));
+                    preview = runs.prepareJobs(t.workspace(), new FanpagePilotControlController.PrepareJobsRequest(t.url(), allocationStart.toLocalDate(), allocationStart.toLocalTime(), budget, false, Map.of()));
                     UUID id = candidate.importId();
                     candidate = preview.imports().stream().filter(x -> id.equals(x.importId()) && x.result() != null).findFirst().orElseThrow(() -> blocked("Import thay đổi sau đối soát ngày F."));
                     if (candidate.result().blocked() > 0 || verifySource(t, imported.connectionId(), candidate.result()))
                         throw blocked("Dữ liệu import thay đổi; xem lại Sheet.");
                 }
                 if (!preparing(t)) return;
-                var confirmed = runs.prepareJobs(t.workspace(), new FanpagePilotControlController.PrepareJobsRequest(t.url(), preview.startDate(), preview.startTime(), remaining, true, Map.of(candidate.importId(), candidate.result().previewToken())));
+                var confirmed = runs.prepareJobs(t.workspace(), new FanpagePilotControlController.PrepareJobsRequest(t.url(), preview.startDate(), preview.startTime(), budget, true, Map.of(candidate.importId(), candidate.result().previewToken())));
                 if (confirmed.imports().stream().anyMatch(x -> x.error() != null || x.result() == null || x.result().blocked() > 0) || confirmed.createdJobs() == 0)
                     throw blocked("Tạo job chưa hoàn tất cho import " + candidate.importId() + "; xem log và đối soát. Không tự tạo lại job đã lưu.");
                 remaining -= confirmed.createdJobs();
-                progress(t, new Progress("PLANNING", imported.totalRows(), imported.totalRows(), imported.eligibleRows(), importedCount, LIMIT - remaining, LIMIT));
-                if (remaining < 0) throw blocked("Vượt giới hạn 100 job; cần đối soát.");
+                accountCreated.merge(candidate.result().socialAccountId(),confirmed.createdJobs(),Integer::sum);
+                progress(t, new Progress("PLANNING", imported.totalRows(), imported.totalRows(), imported.eligibleRows(), importedCount, runLimit - remaining, runLimit));
+                if (remaining < 0) throw blocked("Vượt giới hạn đợt; cần đối soát.");
             }
             if (!preparing(t)) return;
+            // Preparation of many media assets can consume the original lead time.
+            // Reuse the existing guarded recovery; it never touches attempted/published jobs.
+            if (remaining != runLimit) {
+                boolean stillPreparing=Boolean.TRUE.equals(tx.execute(s -> {
+                    Task current=load(t.workspace(),t.url(),true);
+                    if(current==null||!"PREPARING".equals(current.state()))return false;
+                    recovery.recover(t.workspace(),sheetId(t.url()),gid(t.url()));
+                    return true;
+                }));
+                if(!stillPreparing)return;
+            }
             report = audit.preview(t.workspace(), new FanpageSheetAuditController.Request(t.url()));
             if (report.draft() != null && !report.draft().rows().isEmpty()) {
                 activate(t, req);
                 return;
             }
-            if (remaining != LIMIT || pendingUnlinked(t, imported.connectionId()) > 0)
+            if (remaining != runLimit || pendingUnlinked(t, imported.connectionId()) > 0)
                 throw blocked("Job đã lưu nhưng audit chưa cho phép chạy: " + report.counts() + ". Kiểm tra ngày F, token, media và đích đăng.");
             if (report.counts().getOrDefault("PUBLISHED_NO_I", 0) > 0)
                 throw blocked("Có bài đã đăng nhưng thiếu link I; cần đối soát writeback.");
@@ -423,7 +445,7 @@ public class FanpageAutoStartService {
                     """, (r, n) -> new UUID[]{r.getObject(1, UUID.class), r.getObject(2, UUID.class)}, t.workspace(), sheetId(t.url()), gid(t.url()));
             if (ids.size() != 1) throw blocked("Không xác định được đợt LIVE của đúng tab.");
             db.update("UPDATE fanpage_auto_start SET connection_id=?,run_id=? WHERE workspace_id=? AND sheet_url=?", ids.getFirst()[0], ids.getFirst()[1], t.workspace(), t.url());
-            state(t, "RUNNING", "Đã bật đợt LIVE; worker đăng khi tới lịch. Tối đa 100 job/đợt.");
+            state(t, "RUNNING", "Đã bật đợt LIVE; worker đăng khi tới lịch. Theo hạn mức riêng của từng Fanpage.");
         });
     }
 
@@ -475,7 +497,7 @@ public class FanpageAutoStartService {
             blocks.add(1 + ((sheetRow - 1) / 200) * 200);
         }
         for (int first : blocks) {
-            var page = sheets.preview(new GoogleSheetsDto.PreviewRequest(t.url(), "'" + tab + "'!A" + first + ":L" + (first + 199)));
+            var page = sheets.preview(new GoogleSheetsDto.PreviewRequest(t.url(), "'" + tab + "'!A" + first + ":M" + (first + 199)));
             for (var row : page.rows()) cells.put(row.rowNumber(), row.cells());
         }
         if (!FanpageSheetBatchRows.header(cells.get(1))) throw blocked("Header Sheet không đúng mẫu.");
@@ -507,11 +529,8 @@ public class FanpageAutoStartService {
                     || !Objects.toString(a.sourceUrl(), "").isBlank() || !Set.of("IMPORTED", "AUTO_BLOCKED").contains(a.processingStatus()))
                 throw blocked("Dòng " + sheetRow + " đã thay đổi nội dung, Topic, trạng thái hoặc link.");
             var refs = db.query("SELECT source_url,public_url,media_type FROM post_media WHERE post_id=? ORDER BY display_order,id", (r, n) -> new String[]{r.getString(1), r.getString(2), r.getString(3)}, a.postId());
-            var urls = FanpageSheetAuditController.mediaUrls(FanpageSheetBatchRows.cell(v, 3), FanpageSheetBatchRows.cell(v, 4));
-            if (refs.size() != urls.size()) throw blocked("Media không khớp dòng " + sheetRow);
-            for (int i = 0; i < refs.size(); i++)
-                if (!"IMAGE".equals(refs.get(i)[2]) || (!urls.get(i).equals(refs.get(i)[0]) && !urls.get(i).equals(refs.get(i)[1])))
-                    throw blocked("Media không khớp dòng " + sheetRow);
+            if (!FanpageSheetBatchRows.matchesMedia(cells.get(1),v,refs))
+                throw blocked("Media không khớp dòng " + sheetRow);
             LocalDate date = parseDate(FanpageSheetBatchRows.cell(v, 5));
             if (a.date() == null) repairs.put(a.rowId(), date);
             else if (!a.date().equals(date))

@@ -159,12 +159,12 @@ public class FanpagePilotControlController {
 
     private Status read(UUID w, UUID c, UUID run) {
         if (!belongs(w, run)) {
-            boolean ready = dynamic && configured && inWorkspace(w, c) && !FanpageSheetRunScope.otherEnabled(db, null);
+            boolean ready = dynamic && configured && inWorkspace(w, c) && !FanpageSheetRunScope.conflicts(db, w, c, null, scope(w, c));
             return new Status(false, ready, false, ready ? "READY_TO_CHECK_SHEET" : dynamic ? "WORKER_OR_SCOPE_DISABLED" : "NO_CONFIGURED_RUN", 0, 0);
         }
         boolean on = enabled(w, c, run);
         boolean linked = FanpagePilotGate.linked(db, run, w, c);
-        boolean scoped = !dynamic || (inWorkspace(w, c) && FanpageSheetRunScope.runInScope(db, scope(w, c), run) && !FanpageSheetRunScope.otherEnabled(db, run));
+        boolean scoped = !dynamic || (inWorkspace(w, c) && FanpageSheetRunScope.runInScope(db, scope(w, c), run) && !FanpageSheetRunScope.conflicts(db, w, c, run, scope(w, c)));
         if (!on && !linked) return new Status(false, false, false, "SHEET_NOT_LINKED_TO_RUN", 0, 0);
         long processing = count(run, "j.status='PROCESSING'");
         long future = count(run, "j.status='PENDING' AND j.scheduled_at>NOW()");
@@ -256,7 +256,7 @@ public class FanpagePilotControlController {
         if (allowed == null || !allowed.workspace().equals(workspaceId))
             throw blocked("Chưa xác định được phạm vi Fanpage của tab này.");
         boolean confirm = Boolean.TRUE.equals(request.confirmSchedule());
-        if (confirm && FanpageSheetRunScope.otherEnabled(db, null))
+        if (confirm && FanpageSheetRunScope.conflicts(db, workspaceId, c, null, scope(workspaceId, c)))
             throw blocked("Đang có đợt Fanpage hoạt động; dừng đợt trước khi chuẩn bị lịch mới.");
         Map<UUID, String> tokens = request.previewTokens() == null ? Map.of() : request.previewTokens();
         if (confirm && (tokens.isEmpty() || tokens.values().stream().anyMatch(t -> t == null || t.isBlank())))
@@ -304,7 +304,7 @@ public class FanpagePilotControlController {
             UUID id = target.importId();
             if (confirm && !tokens.containsKey(id)) continue;
             try {
-                if (confirm && (!Objects.equals(allowed, scope(workspaceId, c)) || FanpageSheetRunScope.otherEnabled(db, null)))
+                if (confirm && (!Objects.equals(allowed, scope(workspaceId, c)) || FanpageSheetRunScope.conflicts(db, workspaceId, c, null, scope(workspaceId, c))))
                     throw blocked("Phạm vi Fanpage hoặc trạng thái đợt đăng đã thay đổi; xem trước lại.");
                 var result = planner.planFanpageSheetBatch(workspaceId, id, new BatchPlanRequest(
                         "KEEP_FUTURE_RESCHEDULE_EXPIRED", date, time, allocationInterval, allocationPerDay,
@@ -338,13 +338,13 @@ public class FanpagePilotControlController {
         }
         final FanpageSheetRunScope.Scope startScope = scope;
         if (!Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM google_sheet_import_links WHERE workspace_id=? AND connection_id=? AND enabled)", Boolean.class, workspaceId, c))) {
-            if (!dynamic || !testAllocation || !configured || startScope == null || startScope.page() == null || FanpageSheetRunScope.otherEnabled(db, null))
+            if (!dynamic || !testAllocation || !configured || startScope == null || startScope.page() == null || FanpageSheetRunScope.conflicts(db, workspaceId, c, null, scope(workspaceId, c)))
                 throw blocked("Chưa có import liên kết; chế độ nghiệm thu một bài chưa sẵn sàng.");
             freshImport.prepare(workspaceId, c, startScope.page(), request.spreadsheetUrl().trim());
         }
         UUID run = selected(workspaceId, c);
-        if (dynamic && FanpageSheetRunScope.otherEnabled(db, run))
-            throw blocked("Có đợt xuất bản khác đang bật; không mở thêm.");
+        if (dynamic && FanpageSheetRunScope.conflicts(db, workspaceId, c, run, startScope))
+            throw blocked("Tab hoặc Fanpage đang thuộc đợt khác; không mở lịch trùng.");
         if (!belongs(workspaceId, run)) {
             if (!dynamic) throw blocked("Không có pilot đã cấu hình cho workspace.");
             var report = audit.preview(workspaceId, new FanpageSheetAuditController.Request(request.spreadsheetUrl()));
@@ -359,12 +359,12 @@ public class FanpagePilotControlController {
             if (plan == null || plan.rows().isEmpty())
                 throw blocked("Không có job đủ điều kiện. Kết quả audit: " + report.counts()
                         + ". Nếu NO_JOB, dùng /fanpage/pilot-control/prepare-jobs để lập lịch cho import đã lưu (preview rồi xác nhận). Xem /fanpage/sheet-audit/preview để đối soát; không gửi bài.");
-            if (!c.equals(plan.connectionId()) || plan.rows().size() > 100 || plan.rows().stream().anyMatch(r -> !FanpageSheetRunScope.jobInScope(db, startScope, r.jobId())))
-                throw blocked("Đợt không thuộc Fanpage được cấp quyền hoặc có media ngoài phạm vi TEXT/IMAGE.");
+            if (!c.equals(plan.connectionId()) || plan.rows().size() > 10000 || plan.rows().stream().anyMatch(r -> !FanpageSheetRunScope.jobInScope(db, startScope, r.jobId())))
+                throw blocked("Đợt không thuộc Fanpage được cấp quyền hoặc có media không hợp lệ.");
             var created = audit.createApprovedDraft(workspaceId, plan);
             run = created.bulkRunId();
             if (!FanpageSheetRunScope.runInScope(db, startScope, run)) throw blocked("Phạm vi Fanpage thay đổi.");
-            bulkRuns.start(access.userId(), run);
+            bulkRuns.startSheet(access.userId(), run, c);
         }
         db.queryForObject("SELECT id FROM facebook_bulk_runs WHERE id=? FOR UPDATE", UUID.class, run);
         Status before = read(workspaceId, c, run);
@@ -470,7 +470,7 @@ public class FanpagePilotControlController {
                   AND (r.processing_status IS NULL OR r.processing_status NOT LIKE 'SKIPPED_%')
                 ORDER BY j.id,m.sheet_row_number FOR UPDATE OF j,p
                 """, (rs, i) -> new Planned(rs.getObject(1, UUID.class), rs.getInt(2), rs.getString(3), rs.getObject(4, OffsetDateTime.class), rs.getObject(5, UUID.class)), run, workspace, connection);
-        if (jobs.isEmpty() || jobs.size() > 100 || jobs.size() != count(run, "j.status='PENDING'") || jobs.stream().map(Planned::id).distinct().count() != jobs.size()
+        if (jobs.isEmpty() || jobs.size() > 10000 || jobs.size() != count(run, "j.status='PENDING'") || jobs.stream().map(Planned::id).distinct().count() != jobs.size()
                 || jobs.stream().map(Planned::row).distinct().count() != jobs.size())
             throw blocked("Đợt có job chưa đủ điều kiện hoặc ánh xạ trùng.");
         // Read only the 200-row blocks which contain a pending run job, plus the header block.
@@ -485,7 +485,7 @@ public class FanpagePilotControlController {
         for (int first : blocks) {
             if (System.nanoTime() - started > java.util.concurrent.TimeUnit.SECONDS.toNanos(90))
                 throw blocked("Đọc Sheet quá thời gian kiểm tra; chưa bắt đầu.");
-            var page = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A" + first + ":I" + (first + 199)));
+            var page = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A" + first + ":M" + (first + 199)));
             for (var row : page.rows())
                 if (cells.putIfAbsent(row.rowNumber(), row.cells()) != null) throw blocked("Dòng Sheet trùng.");
         }
@@ -495,6 +495,11 @@ public class FanpagePilotControlController {
         for (var job : jobs) {
             var sourceRow = cells.get(job.row());
             String topic = FanpageSheetBatchRows.topic(FanpageSheetBatchRows.cell(sourceRow, 2));
+            if (!FanpageSheetBatchRows.cell(sourceRow,7).isEmpty() || !FanpageSheetBatchRows.cell(sourceRow,8).isEmpty()
+                || !FanpageSheetBatchRows.cell(sourceRow,11).isEmpty()) throw blocked("Dòng đã có link; cần đối soát.");
+            var typedRefs=db.query("SELECT source_url,public_url,media_type FROM post_media WHERE post_id=(SELECT post_id FROM publishing_jobs WHERE id=?) ORDER BY display_order,id",
+                (rs,i)->new String[]{rs.getString(1),rs.getString(2),rs.getString(3)},job.id());
+            if (!FanpageSheetBatchRows.matchesMedia(cells.get(1), sourceRow, typedRefs)) throw blocked("Loại media không khớp tại dòng "+job.row());
             var targets = pages.stream().filter(p -> FanpageSheetBatchRows.norm(p.name()).equals(topic)).toList();
             if (targets.size() != 1 || !targets.getFirst().id().equals(job.accountId()) || !"chua dang".equals(FanpageSheetBatchRows.norm(FanpageSheetBatchRows.cell(sourceRow, 6))))
                 throw blocked("Topic hoặc trạng thái G không khớp tại dòng " + job.row() + "; không bắt đầu.");
@@ -504,8 +509,13 @@ public class FanpagePilotControlController {
             String date = source != null && source.size() > 5 && source.get(5) != null ? source.get(5).trim() : "";
             boolean allocated = !FanpageStartCheck.dateMatches(date, job.scheduled()) && audit.verifiedAllocation(
                     connection, workspace, job.row(), job.id(), date, job.scheduled().toInstant(), Instant.now());
-            if (!FanpageStartCheck.matches(source, job.content(), job.scheduled(), refs, allocated))
-                throw blocked("Nội dung, media, link hoặc lịch F không khớp tại dòng " + job.row() + "; không bắt đầu.");
+            boolean av=typedRefs.size()==1 && Set.of("VIDEO","REEL").contains(Objects.toString(typedRefs.getFirst()[2],""));
+            // AV uses the same explicit provenance and link checks above, plus the exact media type and public video URL.
+            boolean valid=av ? source!=null && Objects.equals(FanpageSheetBatchRows.cell(source,1),job.content())
+                    && (allocated || FanpageStartCheck.dateMatches(date,job.scheduled()))
+                    && FanpageSheetBatchRows.publicVideo(typedRefs.getFirst()[1])
+                    : FanpageStartCheck.matches(source, job.content(), job.scheduled(), refs, allocated);
+            if (!valid) throw blocked("Nội dung, media, link hoặc lịch F không khớp tại dòng " + job.row() + "; không bắt đầu.");
         }
     }
 

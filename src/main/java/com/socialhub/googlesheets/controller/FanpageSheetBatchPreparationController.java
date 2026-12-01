@@ -111,12 +111,14 @@ public class FanpageSheetBatchPreparationController {
         List<FanpageSheetBatchRows.Row> all = new ArrayList<>();
         progress.accept(new Progress("SCANNING", 0, null, null, 0));
         boolean header = false;
+        int typeColumn=-1;
         for (int first = 1; first <= 10002; first += 200) {
             int last = Math.min(10002, first + 199);
-            var response = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A" + first + ":L" + last));
+            var response = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A" + first + ":M" + last));
             for (var row : response.rows()) {
                 if (row.rowNumber() == 1) {
                     header = FanpageSheetBatchRows.header(row.cells());
+                    typeColumn=FanpageSheetBatchRows.mediaColumn(row.cells());
                     continue;
                 }
                 if (row.cells().stream().allMatch(c -> c == null || c.isBlank())) continue;
@@ -129,7 +131,7 @@ public class FanpageSheetBatchPreparationController {
         if (!header) throw bad("Header Sheet A:I không đúng mẫu hiện tại");
         var pages = db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='FACEBOOK_PAGE' AND status='CONNECTED' ORDER BY id", (rs, n) -> new FanpageSheetBatchRows.Page(rs.getObject(1, UUID.class), rs.getString(2)), workspaceId);
         var existing = new HashSet<>(db.queryForList("SELECT content FROM posts WHERE workspace_id=? AND content IS NOT NULL", String.class, workspaceId));
-        var selected = FanpageSheetBatchRows.select(all, pages, existing);
+        var selected = FanpageSheetBatchRows.select(all, pages, existing,typeColumn);
         int eligible = selected.groups().values().stream().mapToInt(List::size).sum();
         List<Imported> results = new ArrayList<>();
         int preparedRows = 0;
@@ -155,7 +157,7 @@ public class FanpageSheetBatchPreparationController {
                     }
             }
             for (var item : selected.groups().entrySet()) {
-                var out = importer.importExcel(workspaceId, new Xlsx(workbook(item.getValue())), item.getKey(), req.startTime());
+                var out = importer.importExcel(workspaceId, new Xlsx(workbook(item.getValue(),typeColumn)), item.getKey(), req.startTime());
                 if (!Objects.equals(out.importedRows(), item.getValue().size()) || !Objects.equals(out.skippedRows(), 0)) {
                     var details = db.query("""
                             SELECT source_row_number, processing_status, reason
@@ -190,8 +192,9 @@ public class FanpageSheetBatchPreparationController {
                 "KEEP_FUTURE_RESCHEDULE_EXPIRED", req.startDate(), req.startTime(), req.intervalMinutes(), req.maxPostsPerDay(), "Asia/Ho_Chi_Minh", req.maxRows(), true, false, null));
     }
 
-    static byte[] workbook(List<FanpageSheetBatchRows.Row> rows) {
-        String[] headers = {"STT", "Nội dung", "Topic", "Ảnh 1", "Ảnh 2", "Ngày đăng", "Trạng thái", "Link bài đã đăng", "Link Facebook"};
+    static byte[] workbook(List<FanpageSheetBatchRows.Row> rows) { return workbook(rows,-1); }
+    static byte[] workbook(List<FanpageSheetBatchRows.Row> rows,int typeColumn) {
+        String[] headers = {"STT", "Nội dung", "Topic", "Ảnh 1", "Ảnh 2", "Ngày đăng", "Trạng thái", "Link bài đã đăng", "Link Facebook", "Loại media"};
         try (var wb = new XSSFWorkbook(); var out = new ByteArrayOutputStream()) {
             var sheet = wb.createSheet("FanpageSource");
             var h = sheet.createRow(0);
@@ -200,7 +203,8 @@ public class FanpageSheetBatchPreparationController {
             for (var source : rows) {
                 var r = sheet.createRow(source.number() - 1);
                 for (int i = 0; i < headers.length; i++) {
-                    String value = FanpageSheetBatchRows.cell(source.cells(), i);
+                    String value = i==9 ? FanpageSheetBatchRows.explicitType(source.cells(),typeColumn) : FanpageSheetBatchRows.cell(source.cells(), i);
+                    if (i==9 && "TEXT".equals(value)) value="";
                     // Canonicalize only the temporary XLSX status after selection.
                     if (i == 6 && "chua dang".equals(FanpageSheetBatchRows.norm(value))) value = "Chưa đăng";
                     r.createCell(i).setCellValue(value);

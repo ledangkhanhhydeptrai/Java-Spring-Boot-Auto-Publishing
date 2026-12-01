@@ -1,4 +1,3 @@
-
 package com.socialhub.publishingjob.bulk.service;
 
 import com.socialhub.publishingjob.bulk.dto.CreateFacebookBulkRunRequest;
@@ -72,6 +71,14 @@ public class FacebookBulkRunService {
     @Value("${FACEBOOK_MAX_IMAGES_PER_POST:10}")
     private int maxImagesPerPost;
 
+    @Value("${app.facebook.sheet-run.enabled:false}")
+    private boolean sheetEnabled;
+
+    private boolean sheetManaged(UUID run) {
+        return sheetEnabled && Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM fanpage_pilot_control g JOIN facebook_bulk_runs b ON b.id=g.run_id AND b.workspace_id=g.workspace_id WHERE g.run_id=?)
+            """,Boolean.class,run));
+    }
     private boolean allowVideo() {
         return bulkAvEnabled && FacebookBulkPilotRules.runId(pilotRunId) != null && videoEnabled && videoAutoVerify;
     }
@@ -110,7 +117,7 @@ public class FacebookBulkRunService {
                         rs.getString("external_account_id"), rs.getObject("facebook_connection_id", UUID.class),
                         rs.getString("facebook_user_id"), rs.getObject("scheduled_at", OffsetDateTime.class),
                         rs.getString("status"), rs.getString("media_type"), rs.getInt("media_count"), rs.getBoolean("media_eligible")),
-                maxImagesPerPost, allowVideo(), allowReel(), runId, run.workspaceId(), run.workspaceId());
+                maxImagesPerPost, sheetManaged(runId) || allowVideo(), sheetManaged(runId) || allowReel(), runId, run.workspaceId(), run.workspaceId());
     }
 
     public record RescheduleResult(UUID bulkRunId, String status, int updatedJobs,
@@ -289,9 +296,21 @@ public class FacebookBulkRunService {
 
     @Transactional
     public FacebookBulkRunResponse create(
-            UUID userId,
-            CreateFacebookBulkRunRequest request
-    ) {
+            UUID userId, CreateFacebookBulkRunRequest request) {
+        return createInternal(userId,request,MAX_BULK_SIZE);
+    }
+
+    @Transactional
+    public FacebookBulkRunResponse createSheet(UUID userId, CreateFacebookBulkRunRequest request, UUID connection) {
+        if (!sheetEnabled || request == null || connection == null)
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"Sheet publishing disabled or missing connection");
+        var created=createInternal(userId,request,10000);
+        if (!FanpagePilotGate.linked(db,created.bulkRunId(),request.workspaceId(),connection))
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"Bulk Run not uniquely linked to Sheet");
+        return created;
+    }
+
+    private FacebookBulkRunResponse createInternal(UUID userId, CreateFacebookBulkRunRequest request, int maxJobs) {
         log.info("[BULK CREATE] ===== START ===== userId={}", userId);
 
         try {
@@ -326,7 +345,7 @@ public class FacebookBulkRunService {
             log.info("[BULK CREATE] Workspace permission OK");
 
             // 3. Validate job IDs
-            if (ids.size() > MAX_BULK_SIZE
+            if (ids.size() > maxJobs
                     || ids.contains(null)
                     || new HashSet<>(ids).size() != ids.size()) {
 
@@ -535,10 +554,18 @@ public class FacebookBulkRunService {
 
 
     @Transactional
-    public FacebookBulkRunResponse start(
-            UUID userId,
-            UUID runId
-    ) {
+    public FacebookBulkRunResponse start(UUID userId, UUID runId) {
+        return startInternal(userId,runId,null);
+    }
+
+    @Transactional
+    public FacebookBulkRunResponse startSheet(UUID userId, UUID runId, UUID connection) {
+        if (!sheetEnabled || connection == null)
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"Sheet publishing disabled or missing connection");
+        return startInternal(userId,runId,connection);
+    }
+
+    private FacebookBulkRunResponse startInternal(UUID userId, UUID runId, UUID sheetConnection) {
         log.info(
                 "[BULK START] ===== START ===== userId={} | runId={}",
                 userId,
@@ -571,6 +598,9 @@ public class FacebookBulkRunService {
 
             // The direct /api/facebook/bulk-runs/{runId}/start endpoint must NOT bypass LIVE flags.
             requireExplicitLiveConfiguration(runId);
+            boolean sheet = sheetConnection != null;
+            if (sheet && !FanpagePilotGate.linked(db,runId,run.workspaceId(),sheetConnection))
+                throw new ResponseStatusException(HttpStatus.CONFLICT,"Sheet Run linkage changed");
 
             // 3. Chỉ cho phép start DRAFT
             if (!"DRAFT".equals(run.status())) {
@@ -682,7 +712,7 @@ public class FacebookBulkRunService {
                     runId,
                     run.workspaceId(),
                     run.workspaceId(),
-                    maxImagesPerPost, allowVideo(), allowReel()
+                    maxImagesPerPost, sheet || allowVideo(), sheet || allowReel()
             );
 
             log.info(

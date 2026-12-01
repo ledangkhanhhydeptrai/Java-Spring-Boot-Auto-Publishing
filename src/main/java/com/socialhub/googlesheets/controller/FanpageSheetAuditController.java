@@ -185,7 +185,7 @@ public class FanpageSheetAuditController {
                             fingerprint(workspaceId, c.id(), r.row(), j.id(), r.content(), r.date(), oldTime, newTime));
                 }
             }
-            if ("FUTURE_MATCH".equals(reason) && j.scheduleEditable() && draftRows.size() < 100
+            if ("FUTURE_MATCH".equals(reason) && j.scheduleEditable() && draftRows.size() < 10000
                     && j.scheduled().isAfter(now.plusSeconds(300)) && j.scheduled().isBefore(now.plus(Duration.ofDays(30)))
                     && exactSource(c.id(), workspaceId, r.row(), j.id()) && mediaMatches(j.id(), r.media())) {
                 draftRows.add(new DraftRow(r.row(), j.id(), r.content(), j.scheduled().atOffset(ZoneOffset.UTC).toString(), r.media()));
@@ -275,7 +275,7 @@ public class FanpageSheetAuditController {
     @Transactional
     public FacebookBulkRunResponse createApprovedDraft(UUID workspaceId, DraftPlan plan) {
         access.admin(workspaceId);
-        if (plan == null || plan.rows() == null || plan.rows().isEmpty() || plan.rows().size() > 100)
+        if (plan == null || plan.rows() == null || plan.rows().isEmpty() || plan.rows().size() > 10000)
             throw conflict("Không có đợt đủ điều kiện.");
         // Fixed order matches the existing bulk service. Hold jobs and their posts until DRAFT creation commits.
         for (var r : plan.rows().stream().sorted(Comparator.comparing(DraftRow::jobId)).toList()) {
@@ -294,7 +294,7 @@ public class FanpageSheetAuditController {
                 throw conflict("Job hoặc media đã thay đổi; không tạo nháp.");
         }
         // Existing manager, media and membership checks; this method creates DRAFT only.
-        return bulkRuns.create(access.userId(), new CreateFacebookBulkRunRequest(workspaceId, plan.rows().stream().map(DraftRow::jobId).toList()));
+        return bulkRuns.createSheet(access.userId(), new CreateFacebookBulkRunRequest(workspaceId, plan.rows().stream().map(DraftRow::jobId).toList()), plan.connectionId());
     }
 
     @PostMapping("/reconcile-one")
