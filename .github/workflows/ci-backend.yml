@@ -1,0 +1,48 @@
+name: Backend CI (build only)
+
+on:
+  push:
+    branches: [main, staging, ci/setup]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Verify deployed V54 migration checksum
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import zlib
+          files = list(Path('src/main/resources/db/migration').glob('V54__*.sql'))
+          if len(files) != 1:
+              raise SystemExit('Expected exactly one V54 migration')
+          crc = 0
+          for line in files[0].read_text(encoding='utf-8-sig').splitlines():
+              crc = zlib.crc32(line.encode('utf-8'), crc)
+          print(f'{files[0].name}: {crc}')
+          if crc != 1958206416:
+              raise SystemExit('V54 differs from the deployed staging migration; restore the original SQL')
+          PY
+      - name: Package Backend (existing staging build command)
+        run: mvn -B clean package -Dmaven.test.skip=true
+      - name: Upload JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: socialhub-backend
+          path: target/socialhub-backend-1.0.0.jar
+          if-no-files-found: error
+          retention-days: 7
