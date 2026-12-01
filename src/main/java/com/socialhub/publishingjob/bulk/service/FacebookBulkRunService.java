@@ -76,9 +76,10 @@ public class FacebookBulkRunService {
 
     private boolean sheetManaged(UUID run) {
         return sheetEnabled && Boolean.TRUE.equals(db.queryForObject("""
-            SELECT EXISTS(SELECT 1 FROM fanpage_pilot_control g JOIN facebook_bulk_runs b ON b.id=g.run_id AND b.workspace_id=g.workspace_id WHERE g.run_id=?)
-            """,Boolean.class,run));
+                SELECT EXISTS(SELECT 1 FROM fanpage_pilot_control g JOIN facebook_bulk_runs b ON b.id=g.run_id AND b.workspace_id=g.workspace_id WHERE g.run_id=?)
+                """, Boolean.class, run));
     }
+
     private boolean allowVideo() {
         return bulkAvEnabled && FacebookBulkPilotRules.runId(pilotRunId) != null && videoEnabled && videoAutoVerify;
     }
@@ -297,17 +298,121 @@ public class FacebookBulkRunService {
     @Transactional
     public FacebookBulkRunResponse create(
             UUID userId, CreateFacebookBulkRunRequest request) {
-        return createInternal(userId,request,MAX_BULK_SIZE);
+        return createInternal(userId, request, MAX_BULK_SIZE);
     }
 
     @Transactional
     public FacebookBulkRunResponse createSheet(UUID userId, CreateFacebookBulkRunRequest request, UUID connection) {
         if (!sheetEnabled || request == null || connection == null)
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"Sheet publishing disabled or missing connection");
-        var created=createInternal(userId,request,10000);
-        if (!FanpagePilotGate.linked(db,created.bulkRunId(),request.workspaceId(),connection))
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"Bulk Run not uniquely linked to Sheet");
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Sheet publishing disabled or missing connection");
+        var created = createInternal(userId, request, 10000);
+        if (!FanpagePilotGate.linked(db, created.bulkRunId(), request.workspaceId(), connection))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Bulk Run not uniquely linked to Sheet");
         return created;
+    }
+
+    // Only called by the approved Sheet audit inside the paused-run activation transaction.
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void appendPausedSheet(UUID userId, UUID workspace, UUID runId, UUID connection, List<UUID> ids) {
+        if (!sheetEnabled || runId == null || connection == null || ids == null || ids.isEmpty()
+                || ids.size() > 10000 || ids.contains(null) || new HashSet<>(ids).size() != ids.size())
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Invalid Sheet extension");
+        FanpageSheetRunScope.lock(db);
+        BulkRun run = findForUpdate(runId);
+        permissions.requireManager(workspace, userId);
+        if (!workspace.equals(run.workspaceId()) || !"RUNNING".equals(run.status()))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Run is not a paused Sheet run");
+        var gates = db.query("""
+                SELECT run_id FROM fanpage_pilot_control WHERE run_id=? AND workspace_id=? AND connection_id=? AND NOT enabled FOR UPDATE
+                """, (r, n) -> r.getObject(1, UUID.class), runId, workspace, connection);
+        if (gates.size() != 1 || !FanpagePilotGate.linked(db, runId, workspace, connection)
+                || !FanpagePilotGate.clear(db, runId))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Run must be paused and eligible before adding jobs");
+        Long current = db.queryForObject("SELECT COUNT(*) FROM facebook_bulk_run_jobs WHERE bulk_run_id=?", Long.class, runId);
+        if (current == null || current + ids.size() > 10000)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Sheet Run exceeds 10000 jobs");
+        var sorted = ids.stream().sorted().toList();
+        requireUnlinkedEligible(workspace, sorted);
+        for (UUID job : sorted) {
+            if (db.update("INSERT INTO facebook_bulk_run_jobs(bulk_run_id,publishing_job_id) VALUES (?,?)", runId, job) != 1)
+                throw new IllegalStateException("Cannot append Sheet job");
+        }
+        if (!FanpagePilotGate.linked(db, runId, workspace, connection) || !FanpagePilotGate.clear(db, runId))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Extended run failed Sheet gate");
+        // The caller still has to validate the whole live Sheet and enable its gate.
+    }
+
+    private void requireUnlinkedEligible(UUID workspaceId, List<UUID> sortedIds) {
+        // 4. Check eligibility for each job
+        for (UUID jobId : sortedIds) {
+            log.info("[BULK CREATE] Checking eligibility | jobId={}", jobId);
+
+            List<UUID> eligible = db.query("""
+                            SELECT j.id
+                            FROM publishing_jobs j
+                            JOIN posts p
+                                ON p.id = j.post_id
+                            JOIN social_accounts a
+                                ON a.id = j.social_account_id
+                            WHERE j.id = ?
+                              AND p.workspace_id = ?
+                              AND a.workspace_id = ?
+                              AND a.platform = 'FACEBOOK_PAGE'
+                              AND a.status = 'CONNECTED'
+                              AND p.status IN ('READY', 'SCHEDULED')
+                              AND p.approval_status = 'APPROVED'
+                              AND j.status = 'PENDING'
+                              AND j.attempt_count = 0
+                              AND j.external_post_id IS NULL
+                            
+                              -- DRAFT may contain AV while pilot disabled, but not malformed/mixed media.
+                              AND (
+                            """ + FacebookBulkPilotRules.MEDIA_ELIGIBLE + """
+                              )
+                            
+                              -- Prevent putting the same job into multiple bulk runs.
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM facebook_bulk_run_jobs bj
+                                  WHERE bj.publishing_job_id = j.id
+                              )
+                            
+                              -- Prevent conflicts with campaign jobs.
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM campaign_jobs cj
+                                  WHERE cj.publishing_job_id = j.id
+                              )
+                            
+                            FOR UPDATE OF j
+                            """,
+                    (rs, rowNum) ->
+                            rs.getObject("id", UUID.class),
+                    jobId,
+                    workspaceId,
+                    workspaceId,
+                    maxImagesPerPost, true, true
+            );
+
+            log.info(
+                    "[BULK CREATE] Eligibility result | jobId={} | eligibleCount={}",
+                    jobId,
+                    eligible.size()
+            );
+
+            if (eligible.size() != 1) {
+                log.warn(
+                        "[BULK CREATE] Job not eligible | jobId={}",
+                        jobId
+                );
+
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Job is not eligible: " + jobId
+                );
+            }
+        }
+
     }
 
     private FacebookBulkRunResponse createInternal(UUID userId, CreateFacebookBulkRunRequest request, int maxJobs) {
@@ -367,75 +472,7 @@ public class FacebookBulkRunService {
 
             log.info("[BULK CREATE] Sorted jobs={}", sortedIds);
 
-            // 4. Check eligibility for each job
-            for (UUID jobId : sortedIds) {
-                log.info("[BULK CREATE] Checking eligibility | jobId={}", jobId);
-
-                List<UUID> eligible = db.query("""
-                                SELECT j.id
-                                FROM publishing_jobs j
-                                JOIN posts p
-                                    ON p.id = j.post_id
-                                JOIN social_accounts a
-                                    ON a.id = j.social_account_id
-                                WHERE j.id = ?
-                                  AND p.workspace_id = ?
-                                  AND a.workspace_id = ?
-                                  AND a.platform = 'FACEBOOK_PAGE'
-                                  AND a.status = 'CONNECTED'
-                                  AND p.status IN ('READY', 'SCHEDULED')
-                                  AND p.approval_status = 'APPROVED'
-                                  AND j.status = 'PENDING'
-                                  AND j.attempt_count = 0
-                                  AND j.external_post_id IS NULL
-                                
-                                  -- DRAFT may contain AV while pilot disabled, but not malformed/mixed media.
-                                  AND (
-                                """ + FacebookBulkPilotRules.MEDIA_ELIGIBLE + """
-                                  )
-                                
-                                  -- Prevent putting the same job into multiple bulk runs.
-                                  AND NOT EXISTS (
-                                      SELECT 1
-                                      FROM facebook_bulk_run_jobs bj
-                                      WHERE bj.publishing_job_id = j.id
-                                  )
-                                
-                                  -- Prevent conflicts with campaign jobs.
-                                  AND NOT EXISTS (
-                                      SELECT 1
-                                      FROM campaign_jobs cj
-                                      WHERE cj.publishing_job_id = j.id
-                                  )
-                                
-                                FOR UPDATE OF j
-                                """,
-                        (rs, rowNum) ->
-                                rs.getObject("id", UUID.class),
-                        jobId,
-                        workspaceId,
-                        workspaceId,
-                        maxImagesPerPost, true, true
-                );
-
-                log.info(
-                        "[BULK CREATE] Eligibility result | jobId={} | eligibleCount={}",
-                        jobId,
-                        eligible.size()
-                );
-
-                if (eligible.size() != 1) {
-                    log.warn(
-                            "[BULK CREATE] Job not eligible | jobId={}",
-                            jobId
-                    );
-
-                    throw new ResponseStatusException(
-                            HttpStatus.CONFLICT,
-                            "Job is not eligible: " + jobId
-                    );
-                }
-            }
+            requireUnlinkedEligible(workspaceId, sortedIds);
 
             log.info("[BULK CREATE] All {} jobs are eligible", sortedIds.size());
 
@@ -555,14 +592,14 @@ public class FacebookBulkRunService {
 
     @Transactional
     public FacebookBulkRunResponse start(UUID userId, UUID runId) {
-        return startInternal(userId,runId,null);
+        return startInternal(userId, runId, null);
     }
 
     @Transactional
     public FacebookBulkRunResponse startSheet(UUID userId, UUID runId, UUID connection) {
         if (!sheetEnabled || connection == null)
-            throw new ResponseStatusException(HttpStatus.CONFLICT,"Sheet publishing disabled or missing connection");
-        return startInternal(userId,runId,connection);
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Sheet publishing disabled or missing connection");
+        return startInternal(userId, runId, connection);
     }
 
     private FacebookBulkRunResponse startInternal(UUID userId, UUID runId, UUID sheetConnection) {
@@ -599,8 +636,8 @@ public class FacebookBulkRunService {
             // The direct /api/facebook/bulk-runs/{runId}/start endpoint must NOT bypass LIVE flags.
             requireExplicitLiveConfiguration(runId);
             boolean sheet = sheetConnection != null;
-            if (sheet && !FanpagePilotGate.linked(db,runId,run.workspaceId(),sheetConnection))
-                throw new ResponseStatusException(HttpStatus.CONFLICT,"Sheet Run linkage changed");
+            if (sheet && !FanpagePilotGate.linked(db, runId, run.workspaceId(), sheetConnection))
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Sheet Run linkage changed");
 
             // 3. Chỉ cho phép start DRAFT
             if (!"DRAFT".equals(run.status())) {

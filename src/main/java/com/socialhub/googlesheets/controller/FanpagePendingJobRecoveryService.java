@@ -133,19 +133,23 @@ public class FanpagePendingJobRecoveryService {
 
         // Count all pending jobs from this tab, including ones that may fail eligibility.
         // Never silently drop an ineligible pending job and create replacements.
-        var ids = pausedRun != null ? db.query("""
-                SELECT j.id FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
-                WHERE b.bulk_run_id=? AND j.status='PENDING' ORDER BY j.id
-                """, (r,n) -> r.getObject(1, UUID.class), pausedRun) : db.query("""
+        var ids = db.query("""
                 SELECT DISTINCT j.id FROM google_sheet_import_links l
-                JOIN excel_import_rows r ON r.import_id=l.import_id
-                JOIN publishing_jobs j ON j.post_id=r.post_id
-                JOIN social_accounts a ON a.id=j.social_account_id
+                JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
+                JOIN excel_import_rows r ON r.import_id=e.id
+                JOIN publishing_jobs j ON j.post_id=r.post_id AND j.social_account_id=e.social_account_id
+                JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=l.workspace_id
                 WHERE l.workspace_id=? AND l.connection_id=? AND l.enabled
                   AND a.platform='FACEBOOK_PAGE' AND j.status='PENDING'
-                  AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id)
+                  AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id
+                      AND b.bulk_run_id IS DISTINCT FROM CAST(? AS uuid))
                 ORDER BY j.id
-                """, (r,n) -> r.getObject(1, UUID.class), workspace, connection);
+                """, (r,n) -> r.getObject(1, UUID.class), workspace, connection, pausedRun);
+        if (pausedRun != null && !ids.containsAll(db.query("""
+                SELECT j.id FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
+                WHERE b.bulk_run_id=? AND j.status='PENDING'
+                """, (r,n)->r.getObject(1,UUID.class),pausedRun)))
+            throw blocked("Đợt cũ có job mất ánh xạ Sheet; không bổ sung.");
         if (ids.isEmpty()) {
             if (pausedRun != null) throw blocked("Đợt không còn job PENDING để xếp lại.");
             return new Result(connection, 0, 0, 0);
@@ -193,9 +197,8 @@ public class FanpagePendingJobRecoveryService {
                   AND r.source_status='Chưa đăng' AND COALESCE(BTRIM(r.source_published_url),'')=''
                   AND r.source_publish_date IS NOT NULL AND e.publish_time IS NOT NULL
                   AND m.sheet_row_number BETWEEN 2 AND 10001
-                  AND ((CAST(? AS uuid) IS NULL AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id))
-                    OR (CAST(? AS uuid) IS NOT NULL AND EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id AND b.bulk_run_id=CAST(? AS uuid))
-                      AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id AND b.bulk_run_id<>CAST(? AS uuid))))
+                  AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id
+                      AND b.bulk_run_id IS DISTINCT FROM CAST(? AS uuid))
                   AND NOT EXISTS (SELECT 1 FROM campaign_jobs c WHERE c.publishing_job_id=j.id)
                   AND NOT EXISTS (SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id)
                   AND NOT EXISTS (SELECT 1 FROM facebook_photo_upload_progress x WHERE x.publishing_job_id=j.id)
@@ -209,7 +212,7 @@ public class FanpagePendingJobRecoveryService {
                 r.getInt("source_row_number"), r.getObject("facebook_connection_id",UUID.class),
                 r.getObject("scheduled_at",OffsetDateTime.class).toInstant(),
                 r.getObject("source_publish_date",LocalDate.class), r.getObject("publish_time",LocalTime.class),
-                r.getString("reason")), workspace, connection, pausedRun, pausedRun, pausedRun, pausedRun);
+                r.getString("reason")), workspace, connection, pausedRun);
         if (jobs.size()!=ids.size() || !new HashSet<>(ids).equals(new HashSet<>(jobs.stream().map(Job::id).toList()))
                 || jobs.stream().map(Job::id).distinct().count()!=jobs.size()
                 || jobs.stream().map(Job::post).distinct().count()!=jobs.size()

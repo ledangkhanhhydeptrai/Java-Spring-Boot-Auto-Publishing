@@ -274,6 +274,16 @@ public class FanpageSheetAuditController {
 
     @Transactional
     public FacebookBulkRunResponse createApprovedDraft(UUID workspaceId, DraftPlan plan) {
+        validateApprovedDraft(workspaceId, plan);
+        return bulkRuns.createSheet(access.userId(), new CreateFacebookBulkRunRequest(workspaceId, plan.rows().stream().map(DraftRow::jobId).toList()), plan.connectionId());
+    }
+
+    void appendApprovedJobs(UUID workspaceId, UUID run, DraftPlan plan) {
+        validateApprovedDraft(workspaceId, plan);
+        bulkRuns.appendPausedSheet(access.userId(), workspaceId, run, plan.connectionId(), plan.rows().stream().map(DraftRow::jobId).toList());
+    }
+
+    private void validateApprovedDraft(UUID workspaceId, DraftPlan plan) {
         access.admin(workspaceId);
         if (plan == null || plan.rows() == null || plan.rows().isEmpty() || plan.rows().size() > 10000)
             throw conflict("Không có đợt đủ điều kiện.");
@@ -293,8 +303,7 @@ public class FanpageSheetAuditController {
             if (locked.size() != 1 || !exactSource(plan.connectionId(), workspaceId, r.row(), r.jobId()) || !mediaMatches(r.jobId(), r.media()))
                 throw conflict("Job hoặc media đã thay đổi; không tạo nháp.");
         }
-        // Existing manager, media and membership checks; this method creates DRAFT only.
-        return bulkRuns.createSheet(access.userId(), new CreateFacebookBulkRunRequest(workspaceId, plan.rows().stream().map(DraftRow::jobId).toList()), plan.connectionId());
+        // The bulk service rechecks job eligibility and membership before linking.
     }
 
     @PostMapping("/reconcile-one")

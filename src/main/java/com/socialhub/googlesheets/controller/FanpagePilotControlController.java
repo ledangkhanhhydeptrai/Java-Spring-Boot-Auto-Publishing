@@ -248,6 +248,11 @@ public class FanpagePilotControlController {
     @PostMapping("/prepare-jobs")
     public PrepareJobsResult prepareJobs(@PathVariable UUID workspaceId,
                                          @RequestBody PrepareJobsRequest request) {
+        return prepareJobsForAutoStart(workspaceId, null, request);
+    }
+
+    // Internal entry point only. The public endpoint cannot supply a paused-run exception.
+    PrepareJobsResult prepareJobsForAutoStart(UUID workspaceId, UUID pausedRun, PrepareJobsRequest request) {
         if (request == null) throw bad();
         UUID c = connection(workspaceId, new Request(request.spreadsheetUrl()), false);
         if (c == null) throw blocked("Tab chưa có kết nối import; không tự import lại.");
@@ -256,7 +261,9 @@ public class FanpagePilotControlController {
         if (allowed == null || !allowed.workspace().equals(workspaceId))
             throw blocked("Chưa xác định được phạm vi Fanpage của tab này.");
         boolean confirm = Boolean.TRUE.equals(request.confirmSchedule());
-        if (confirm && FanpageSheetRunScope.conflicts(db, workspaceId, c, null, scope(workspaceId, c)))
+        if (pausedRun != null && !pausedPlanningAllowed(workspaceId,c,pausedRun))
+            throw blocked("Đợt cần bổ sung phải thuộc đúng tab và đang tạm dừng.");
+        if (confirm && FanpageSheetRunScope.conflicts(db, workspaceId, c, pausedRun, scope(workspaceId, c)))
             throw blocked("Đang có đợt Fanpage hoạt động; dừng đợt trước khi chuẩn bị lịch mới.");
         Map<UUID, String> tokens = request.previewTokens() == null ? Map.of() : request.previewTokens();
         if (confirm && (tokens.isEmpty() || tokens.values().stream().anyMatch(t -> t == null || t.isBlank())))
@@ -304,7 +311,9 @@ public class FanpagePilotControlController {
             UUID id = target.importId();
             if (confirm && !tokens.containsKey(id)) continue;
             try {
-                if (confirm && (!Objects.equals(allowed, scope(workspaceId, c)) || FanpageSheetRunScope.conflicts(db, workspaceId, c, null, scope(workspaceId, c))))
+                if (confirm && (!Objects.equals(allowed, scope(workspaceId, c))
+                        || (pausedRun != null && !pausedPlanningAllowed(workspaceId,c,pausedRun))
+                        || FanpageSheetRunScope.conflicts(db, workspaceId, c, pausedRun, scope(workspaceId, c))))
                     throw blocked("Phạm vi Fanpage hoặc trạng thái đợt đăng đã thay đổi; xem trước lại.");
                 var result = planner.planFanpageSheetBatch(workspaceId, id, new BatchPlanRequest(
                         "KEEP_FUTURE_RESCHEDULE_EXPIRED", date, time, allocationInterval, allocationPerDay,
@@ -321,6 +330,16 @@ public class FanpagePilotControlController {
         }
         return new PrepareJobsResult(c, date, time, allocationInterval, allocationPerDay, max,
                 confirm, created, List.copyOf(results));
+    }
+
+    private boolean pausedPlanningAllowed(UUID w, UUID c, UUID run) {
+        return Objects.equals(selected(w,c),run) && Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM fanpage_pilot_control g JOIN facebook_bulk_runs br ON br.id=g.run_id
+                  WHERE g.workspace_id=? AND g.connection_id=? AND g.run_id=? AND br.workspace_id=g.workspace_id
+                    AND NOT g.enabled AND br.status='RUNNING'
+                    AND NOT EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
+                      WHERE b.bulk_run_id=br.id AND j.status NOT IN ('PENDING','PUBLISHED','CANCELLED')))
+                """,Boolean.class,w,c,run));
     }
 
     @PostMapping({"/resume", "/start"})
