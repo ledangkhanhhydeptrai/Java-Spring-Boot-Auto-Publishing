@@ -1,4 +1,4 @@
-name: Backend CI (build only)
+name: Backend CI/CD (preflight only)
 
 on:
   push:
@@ -46,3 +46,41 @@ jobs:
           path: target/socialhub-backend-1.0.0.jar
           if-no-files-found: error
           retention-days: 7
+
+  preflight:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: socialhub-staging-backend-preflight
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: socialhub-backend
+          path: candidate
+      - name: Upload candidate JAR without deploying
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$tmp/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$tmp/known_hosts"
+          test "$VPS_USER" = socialhub-ci-backend
+          jar=candidate/socialhub-backend-1.0.0.jar
+          test -s "$jar"
+          expected=$(sha256sum "$jar" | cut -d ' ' -f 1)
+          opts=(-T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known_hosts" -o ConnectTimeout=15 -i "$tmp/key")
+          ssh "${opts[@]}" "$VPS_USER@$VPS_HOST" 'umask 077; set -eu; tmp=$(mktemp "$HOME/incoming/candidate.XXXXXX"); trap '\''rm -f "$tmp"'\'' EXIT; cat > "$tmp"; test -s "$tmp"; mv -fT "$tmp" "$HOME/incoming/candidate.jar"' < "$jar"
+          actual=$(ssh "${opts[@]}" "$VPS_USER@$VPS_HOST" 'sha256sum "$HOME/incoming/candidate.jar"' | cut -d ' ' -f 1)
+          test "$actual" = "$expected"
+          echo "SHA256: $actual"
+          echo "BACKEND PREFLIGHT UPLOAD SUCCESS - NO DEPLOY"
