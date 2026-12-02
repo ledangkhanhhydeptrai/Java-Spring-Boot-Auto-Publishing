@@ -1,0 +1,41 @@
+name: Backend CD (approved deploy)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha256:
+        description: 'SHA256 of the staged JAR approved on VPS'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: socialhub-staging-backend-release
+      cancel-in-progress: false
+    steps:
+      - name: Deploy approved candidate via SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          EXPECTED_SHA: ${{ inputs.sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$VPS_USER" = socialhub-ci-backend
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$tmp/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$tmp/known_hosts"
+          opts=(-T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known_hosts" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -i "$tmp/key")
+          printf '%s\n' "$EXPECTED_SHA" | ssh "${opts[@]}" "$VPS_USER@$VPS_HOST" 'sudo -n /usr/local/sbin/socialhub-deploy-backend-approved'
