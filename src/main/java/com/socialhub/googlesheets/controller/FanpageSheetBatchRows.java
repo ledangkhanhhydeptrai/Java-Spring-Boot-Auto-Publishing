@@ -1,6 +1,7 @@
 package com.socialhub.googlesheets.controller;
 
 import com.socialhub.excelimport.service.implement.ExcelMediaList;
+import com.socialhub.googlesheets.service.SheetPlatformStatus;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.ResolverStyle;
@@ -89,7 +90,7 @@ public final class FanpageSheetBatchRows {
         for(Row r:all){
             var c=r.cells();String content=cell(c,1),reason=null;var matches=names.getOrDefault(topic(cell(c,2)),List.of());
             if(content.isEmpty())reason="Thiếu nội dung";
-            else if(!"chua dang".equals(norm(cell(c,6)))||!cell(c,7).isEmpty()||!cell(c,8).isEmpty()||!cell(c,11).isEmpty())reason="Đã đăng hoặc chưa rõ lịch sử";
+            else if(!SheetPlatformStatus.fanpageEligible(cell(c,6),cell(c,7),cell(c,8),cell(c,11)))reason="Đã đăng hoặc chưa rõ lịch sử";
             else if(count.getOrDefault(content,0)!=1||existing.contains(content))reason="Nội dung đã tồn tại hoặc trùng nguồn";
             else if(matches.size()!=1)reason="Topic không khớp duy nhất một Fanpage CONNECTED";
             else if(!dateValid(cell(c,5)))reason="Ngày F không hợp lệ";

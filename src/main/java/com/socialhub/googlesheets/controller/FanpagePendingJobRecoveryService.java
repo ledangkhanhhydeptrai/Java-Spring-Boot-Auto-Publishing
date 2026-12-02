@@ -194,7 +194,8 @@ public class FanpagePendingJobRecoveryService {
                   AND j.external_post_id IS NULL AND j.published_at IS NULL AND j.published_url IS NULL
                   AND j.processing_started_at IS NULL AND j.locked_until IS NULL AND j.next_retry_at IS NULL
                   AND r.processing_status='AUTO_SCHEDULED'
-                  AND r.source_status='Chưa đăng' AND COALESCE(BTRIM(r.source_published_url),'')=''
+                  AND ((r.source_status='Chưa đăng' AND COALESCE(BTRIM(r.source_published_url),'')='')
+                    OR (r.source_status IN ('Chưa đăng','Đã đăng') AND BTRIM(r.source_published_url) ~ '^https://(www[.])?threads[.](com|net)/[^[:space:]]+$'))
                   AND r.source_publish_date IS NOT NULL AND e.publish_time IS NOT NULL
                   AND m.sheet_row_number BETWEEN 2 AND 10001
                   AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id

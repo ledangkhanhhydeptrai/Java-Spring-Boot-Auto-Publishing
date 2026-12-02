@@ -205,11 +205,15 @@ public class GoogleSheetsWritebackService {
     }
 
     /**
-     * Only existing PUBLISHED results, no changes to F/G, no publishing calls.
+     * Only existing PUBLISHED results; F preserved, G reconciled, no publishing calls.
      */
     public ConfirmedLinkBatch syncConfirmedLinks(UUID workspace, UUID id, int cursor) {
         Connection c = connection(workspace, id);
         List<Candidate> pending = pendingCandidates(c);
+        // Older link audits predate G synchronization. Revisit existing confirmed
+        // results in bounded batches when there are no unprocessed links.
+        boolean statusOnly = pending.isEmpty();
+        if (statusOnly) pending = candidates(c, null, 2, 10001);
         if (pending.isEmpty()) return new ConfirmedLinkBatch(1,
                 new Report(id, false, 0, 0, 0, 0, List.of(), List.of()));
         int start = 0;
@@ -218,7 +222,39 @@ public class GoogleSheetsWritebackService {
         List<Candidate> batch = new ArrayList<>(count);
         for (int n = 0; n < count; n++) batch.add(pending.get((start + n) % pending.size()));
         synchronized (writeLock) {
-            return new ConfirmedLinkBatch(batch.getLast().row(), executeBatch(c, batch, count, "ALL", false, true));
+            return new ConfirmedLinkBatch(batch.getLast().row(), statusOnly
+                    ? reconcileExistingStatus(c, batch)
+                    : executeBatch(c, batch, count, "ALL", false, true));
+        }
+    }
+
+    /** Backfill G only when live content and an already-written URL match DB evidence.
+     * Never alter H/I/F/L or block new writeback because an old row was edited. */
+    private Report reconcileExistingStatus(Connection c, List<Candidate> batch) {
+        final String token = oauthToken();
+        try {
+            var live = readBatch(c, batch, token);
+            validateHeaders(live.getOrDefault(1, List.of()));
+            var updates = new ArrayList<Map<String,Object>>();
+            for (Candidate item : batch) {
+                var existing = live.getOrDefault(item.row(), List.of());
+                if (!cell(existing, 1).equals(item.content())) continue;
+                String fb = facebookUrl(item), th = item.threadsPublishedUrl();
+                boolean confirmed = (fb != null && fb.equals(cell(existing, 8)))
+                        || (looksLikeThreadsLink(th) && th.equals(cell(existing, 7)));
+                String g = cell(existing, 6);
+                String next = SheetPlatformStatus.confirmedStatus(g, confirmed);
+                if (!next.equals(g)) updates.add(valueRange(c, "G" + item.row(), next));
+            }
+            if (!updates.isEmpty()) {
+                Boolean enabled = db.queryForObject("SELECT writeback_enabled FROM google_sheet_connections WHERE id=? AND workspace_id=? AND sync_status='SYNCED'", Boolean.class, c.id(), c.workspaceId());
+                if (!Boolean.TRUE.equals(enabled)) throw new IllegalStateException("Writeback disabled");
+                sendUpdates(c, updates, token);
+            }
+            log.info("[SHEETS STATUS RECONCILE] connection={} checked={} written={}", c.id(), batch.size(), updates.size());
+            return new Report(c.id(), false, batch.size(), updates.size(), batch.size()-updates.size(), 0, List.of(), List.of());
+        } catch (Exception e) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "Status reconciliation failed: " + shortMessage(e));
         }
     }
 
@@ -242,13 +278,13 @@ public class GoogleSheetsWritebackService {
                 return new Report(id, false, 0, 0, 0, 1, List.of(),
                         List.of("Confirmed Facebook row changed or is ambiguous"));
             }
-            // linksOnly=true preserves F/G. FACEBOOK_PAGE preserves H, and L is
+            // linksOnly=true preserves F. G reflects confirmed publication. FACEBOOK_PAGE preserves H, and L is
             // untouched. Existing conflicting I is never overwritten.
             return executeBatch(c, exact, 1, "FACEBOOK_PAGE", false, true);
         }
     }
 
-    /** Exact H-only writeback, with the connection's confirmed-link row locked. */
+    /** Exact H and shared G writeback, with the connection's confirmed-link row locked. */
     public Report syncConfirmedThreadsRow(UUID workspace, UUID id, UUID importId,
                                           int sheetRow, String externalId, String publishedUrl) {
         Connection c = connection(workspace,id);
@@ -582,20 +618,13 @@ public class GoogleSheetsWritebackService {
                 // COLUMN G: COMMON PUBLISHED STATUS
                 // =========================================
 
-                boolean hasFacebookEvidence =
-                        (doFb && fbPublished && fbUrl != null)
-                                || looksLikeFacebookLink(newI);
-
-                boolean hasThreadsEvidence =
-                        looksLikeThreadsLink(newH);
-
-                String newG =
-                        (!linksOnly && (hasFacebookEvidence || hasThreadsEvidence))
-                                ? "Đã đăng"
-                                : currentG;
+                boolean hasFacebookEvidence = fbPublished && fbUrl != null && fbUrl.equals(newI);
+                boolean hasThreadsEvidence = threadsPublished && threadsUrl != null && threadsUrl.equals(newH);
+                String newG = SheetPlatformStatus.confirmedStatus(currentG,
+                        hasFacebookEvidence || hasThreadsEvidence);
 
                 String note =
-                        linksOnly ? "Confirmed links only; F/G preserved" : "Single status G (any platform); Threads H; Facebook I";
+                        linksOnly ? "Confirmed links + G; F preserved" : "Single status G (any platform); Threads H; Facebook I";
 
                 if (!newF.equals(currentF)) {
                     note += "; overdue date F -> " + newF;

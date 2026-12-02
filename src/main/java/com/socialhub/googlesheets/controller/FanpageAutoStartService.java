@@ -554,9 +554,8 @@ public class FanpageAutoStartService {
             var targets = accounts.stream().filter(x -> FanpageSheetBatchRows.norm(x.name()).equals(topic)).toList();
             if (!a.postId().equals(row.postId()) || !a.account().equals(plan.socialAccountId()) || targets.size() != 1 || !targets.getFirst().id().equals(a.account())
                     || !Objects.equals(a.content(), FanpageSheetBatchRows.cell(v, 1)) || !FanpageSheetBatchRows.topic(Objects.toString(a.topic(), "")).equals(topic)
-                    || !"chua dang".equals(FanpageSheetBatchRows.norm(FanpageSheetBatchRows.cell(v, 6))) || !"chua dang".equals(FanpageSheetBatchRows.norm(a.sourceStatus()))
-                    || !FanpageSheetBatchRows.cell(v, 7).isEmpty() || !FanpageSheetBatchRows.cell(v, 8).isEmpty() || !FanpageSheetBatchRows.cell(v, 11).isEmpty()
-                    || !Objects.toString(a.sourceUrl(), "").isBlank() || !Set.of("IMPORTED", "AUTO_BLOCKED").contains(a.processingStatus()))
+                    || !com.socialhub.googlesheets.service.SheetPlatformStatus.fanpageEligible(FanpageSheetBatchRows.cell(v,6), FanpageSheetBatchRows.cell(v,7), FanpageSheetBatchRows.cell(v,8), FanpageSheetBatchRows.cell(v,11))
+                    || !com.socialhub.googlesheets.service.SheetPlatformStatus.fanpageEligible(a.sourceStatus(), a.sourceUrl(), "", "") || !Set.of("IMPORTED", "AUTO_BLOCKED").contains(a.processingStatus()))
                 throw blocked("Dòng " + sheetRow + " đã thay đổi nội dung, Topic, trạng thái hoặc link.");
             var refs = db.query("SELECT source_url,public_url,media_type FROM post_media WHERE post_id=? ORDER BY display_order,id", (r, n) -> new String[]{r.getString(1), r.getString(2), r.getString(3)}, a.postId());
             if (!FanpageSheetBatchRows.matchesMedia(cells.get(1),v,refs))

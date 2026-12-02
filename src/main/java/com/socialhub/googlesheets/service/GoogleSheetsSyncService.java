@@ -162,9 +162,10 @@ public class GoogleSheetsSyncService {
                                     source_status=?,source_published_url=?,row_hash=?,publish_eligible=?,
                                     present_in_sheet=true,last_seen_at=now(),updated_at=now()
                                 WHERE connection_id=? AND source_row_number=?
-                                  AND (row_hash IS DISTINCT FROM ? OR present_in_sheet=false)
+                                  AND (row_hash IS DISTINCT FROM ? OR source_status IS DISTINCT FROM ?
+                                       OR publish_eligible IS DISTINCT FROM ? OR present_in_sheet=false)
                                 """, r.content(), r.topic(), r.image1(), r.image2(), r.date(), r.status(), r.publishedUrl(),
-                        r.hash(), r.eligible(), cfg.id(), r.number(), r.hash());
+                        r.hash(), r.eligible(), cfg.id(), r.number(), r.hash(), r.status(), r.eligible());
                 if (changed == 1) updated++;
                 else unchanged++;
             }
@@ -212,9 +213,10 @@ public class GoogleSheetsSyncService {
                 if (c.stream().allMatch(String::isBlank)) continue;
                 String content = cell(c, 1), topic = cell(c, 2), im1 = cell(c, 3), im2 = cell(c, 4);
                 String date = cell(c, 5), state = cell(c, 6), published = cell(c, 7);
-                String statusNorm = normalize(state);
-                boolean eligible = statusNorm.equals("chua dang") && published.isBlank() && !content.isBlank();
-                String hash = sha(String.join("\u001F", content, topic, im1, im2, date, state, published));
+                String facebook = cell(c, 8);
+                boolean eligible = SheetPlatformStatus.threadsEligible(state, published, facebook) && !content.isBlank();
+                String hash = sha(String.join("\u001F", content, topic, im1, im2, date,
+                        SheetPlatformStatus.threadsHashStatus(state, published, facebook), published));
                 data.add(new Entry(row.rowNumber(), content, topic, im1, im2, date, state, published, hash, eligible));
             }
             // The values API may trim trailing blank rows but preserves leading positions within the range.
@@ -224,6 +226,9 @@ public class GoogleSheetsSyncService {
     }
 
     private static void assertHeaders(List<String> cells) {
+        String facebook = normalize(cell(cells, 8));
+        if (!facebook.isBlank() && !"link facebook".equals(facebook))
+            throw bad("Unexpected Google Sheets column I; verify header");
         String[] needed = {"noi dung", "topic", "anh 1", "anh 2", "ngay dang", "trang thai", "link bai da dang"};
         for (int i = 0; i < needed.length; i++) {
             if (!normalize(cell(cells, i + 1)).equals(needed[i])) {
@@ -258,7 +263,7 @@ public class GoogleSheetsSyncService {
     }
 
     private static String range(String tab, int start, int end) {
-        return (tab == null ? "" : "'" + tab + "'!") + "A" + start + ":H" + end;
+        return (tab == null ? "" : "'" + tab + "'!") + "A" + start + ":I" + end;
     }
 
     private static String cell(List<String> c, int idx) {
