@@ -1,0 +1,24 @@
+name: Fanpage Multi Media Planner (no deploy)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feature/fanpage-multi-media']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Verify grouping
+        run: bash verification/fanpage-media/verify.sh
+      - name: Full backend build (no deploy)
+        run: mvn -B clean package -Dmaven.test.skip=true
