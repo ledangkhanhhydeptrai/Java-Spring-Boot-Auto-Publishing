@@ -40,7 +40,7 @@ for i in $(seq 1 60); do
     sleep 1
 done
 docker exec socialhub-postgres pg_isready -h 127.0.0.1 -U socialhub -d socialhub_test
-sql "CREATE TABLE flyway_schema_history(installed_rank int,version text,script text,checksum int,success boolean); INSERT INTO flyway_schema_history VALUES(1,'1','V1__fixture.sql',$CRC,true); CREATE TABLE fanpage_auto_start(state text); INSERT INTO fanpage_auto_start VALUES('COMPLETED'); CREATE TABLE fanpage_pilot_control(enabled boolean); INSERT INTO fanpage_pilot_control VALUES(false); CREATE TABLE publishing_jobs(status text); INSERT INTO publishing_jobs VALUES('PUBLISHED'); CREATE TABLE fixture_data(value text); INSERT INTO fixture_data VALUES('preserve-me');"
+sql "CREATE TABLE flyway_schema_history(installed_rank int,version text,script text,checksum int,success boolean); INSERT INTO flyway_schema_history VALUES(1,'1','V1__fixture.sql',$CRC,true); CREATE TABLE fanpage_auto_start(state text); INSERT INTO fanpage_auto_start VALUES('COMPLETED'); CREATE TABLE fanpage_pilot_control(enabled boolean); INSERT INTO fanpage_pilot_control VALUES(false); CREATE TABLE social_accounts(id int PRIMARY KEY,platform text,workspace_id int); INSERT INTO social_accounts VALUES(1,'THREADS',1); CREATE TABLE posts(id int PRIMARY KEY,workspace_id int); INSERT INTO posts VALUES(1,1); CREATE TABLE threads_sheet_auto_runs(id int PRIMARY KEY,account_id int,workspace_id int,state text); INSERT INTO threads_sheet_auto_runs VALUES(1,1,1,'RUNNING'); CREATE TABLE publishing_jobs(id int PRIMARY KEY,status text,post_id int,social_account_id int,attempt_count int,scheduled_at timestamptz,locked_until timestamptz,external_post_id text,published_url text,published_at timestamptz,next_retry_at timestamptz); INSERT INTO publishing_jobs(id,status) VALUES(1,'PUBLISHED'); INSERT INTO publishing_jobs(id,status,post_id,social_account_id,attempt_count,scheduled_at) VALUES(2,'PENDING',1,1,0,'2099-01-01 00:00:00+00'); CREATE TABLE threads_sheet_auto_jobs(job_id int PRIMARY KEY,run_id int,scheduled_at timestamptz,source_row int); INSERT INTO threads_sheet_auto_jobs VALUES(2,1,'2099-01-01 00:00:00+00',2); CREATE TABLE publishing_attempts(publishing_job_id int); CREATE TABLE fixture_data(value text); INSERT INTO fixture_data VALUES('preserve-me');"
 # No secrets, no remote hosts. Only localhost HTTP is published.
 docker run -d --name socialhub-backend -p 127.0.0.1:10000:10000 \
     -v "$LIVE:/app/app.jar:ro" -v "$ROOT/backend_fixture.py:/fixture.py:ro" python:3.12-slim python /fixture.py
@@ -56,20 +56,35 @@ old=$(hash "$LIVE")
 stage bad.jar
 bad=$(hash "$CAND")
 # Check the existing fail-closed guard before exercising failure recovery.
-sql "INSERT INTO publishing_jobs VALUES('PENDING');"
+snapshot() { sql "SELECT md5((SELECT jsonb_agg(to_jsonb(j) ORDER BY id)::text FROM publishing_jobs j)||(SELECT jsonb_agg(to_jsonb(m) ORDER BY job_id)::text FROM threads_sheet_auto_jobs m)||(SELECT jsonb_agg(to_jsonb(r) ORDER BY id)::text FROM threads_sheet_auto_runs r));"; }
+baseline=$(snapshot)
+# An unmapped pending job must remain blocked.
+sql "INSERT INTO publishing_jobs(id,status) VALUES(3,'PENDING');"
 if python3 "$ROOT/deployer.py" --deploy --expected-sha256 "$bad" > /tmp/socialhub-busy-test.log 2>&1; then echo 'Busy deployment unexpectedly succeeded'; exit 1; fi
 cat /tmp/socialhub-busy-test.log
 grep -F 'DEPLOY BLOCKED: active Fanpage' /tmp/socialhub-busy-test.log
 [[ $(hash "$LIVE") == "$old" && $(http /) == 200 ]]
 [[ -z $(ls -A "$BACKUP") ]]
-sql "DELETE FROM publishing_jobs WHERE status='PENDING';"
+sql "DELETE FROM publishing_jobs WHERE id=3;"
+for state in PROCESSING NEEDS_REVIEW FAILED; do
+    sql "UPDATE publishing_jobs SET status='$state' WHERE id=2;"
+    if python3 "$ROOT/deployer.py" --expected-sha256 "$bad" > /tmp/socialhub-guard-test.log 2>&1; then echo "Unsafe $state allowed"; exit 1; fi
+    grep -F 'DEPLOY BLOCKED:' /tmp/socialhub-guard-test.log
+done
+sql "UPDATE publishing_jobs SET status='PENDING' WHERE id=2;"
+sql "UPDATE threads_sheet_auto_runs SET state='PREPARING' WHERE id=1;"
+if python3 "$ROOT/deployer.py" --expected-sha256 "$bad"; then echo 'Preparing run allowed'; exit 1; fi
+sql "UPDATE threads_sheet_auto_runs SET state='RUNNING' WHERE id=1;"
+[[ $(snapshot) == "$baseline" ]]
+python3 "$ROOT/deployer.py" --expected-sha256 "$bad"
+echo 'MAPPED THREADS PENDING PREFLIGHT PASS'
 echo 'BUSY GUARD PASS'
-# Use the unchanged deployer, including its actual health timeout and rollback.
+# Exercise the updated deployer, including its actual health timeout and rollback.
 if python3 "$ROOT/deployer.py" --deploy --expected-sha256 "$bad" > /tmp/socialhub-rollback-test.log 2>&1; then echo 'Bad candidate unexpectedly succeeded'; exit 1; fi
 cat /tmp/socialhub-rollback-test.log
 grep -F 'ROLLBACK JAR OK (database untouched; maintenance remains enabled)' /tmp/socialhub-rollback-test.log
 [[ $(hash "$LIVE") == "$old" && $(http /actuator/health) == 200 && $(http /) == 503 ]]
-[[ $(sql 'SELECT value FROM fixture_data;') == preserve-me && $(sql 'SELECT count(*) FROM publishing_jobs;') == 1 ]]
+[[ $(sql 'SELECT value FROM fixture_data;') == preserve-me && $(sql 'SELECT count(*) FROM publishing_jobs;') == 2 && $(snapshot) == "$baseline" ]]
 [[ $(sql 'SELECT checksum FROM flyway_schema_history;') == "$CRC" ]]
 saved=$(find "$BACKUP" -mindepth 1 -maxdepth 1 -type d -print)
 [[ -n $saved && $(hash "$saved/socialhub-backend.jar") == "$old" ]]
@@ -82,6 +97,7 @@ stage good.jar
 good=$(hash "$CAND")
 python3 "$ROOT/deployer.py" --deploy --expected-sha256 "$good"
 [[ $(hash "$LIVE") == "$good" && $(http /actuator/health) == 200 && $(http /) == 200 ]]
-[[ $(sql 'SELECT value FROM fixture_data;') == preserve-me ]]
+[[ $(sql 'SELECT value FROM fixture_data;') == preserve-me && $(snapshot) == "$baseline" ]]
 echo 'SUCCESSFUL DEPLOY AFTER RECOVERY PASS'
+echo 'PENDING JOBS AND SCHEDULES PRESERVED PASS'
 echo 'ISOLATED ROLLBACK VERIFICATION PASS'

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Approved idle-window deployment with persistent maintenance marker. No unattended deployment authorization."""
+"""Maintenance deployment; only pristine mapped Threads PENDING jobs may remain."""
 import argparse
 import fcntl
 import hashlib
@@ -34,7 +34,7 @@ def cmd(*args, timeout=30, **kw):
 
 
 def sql(query):
-    r = cmd('/usr/bin/docker', 'exec', '-e', 'PGOPTIONS=-c statement_timeout=10000 -c lock_timeout=3000', PG,
+    r = cmd('/usr/bin/docker', 'exec', '-e', 'PGOPTIONS=-c statement_timeout=10000 -c lock_timeout=3000 -c default_transaction_read_only=on', PG,
             'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'socialhub', '-d', 'socialhub_test', '-At', '-F', '\t', '-c', query,
             stdout=subprocess.PIPE, text=True)
     return r.stdout.strip()
@@ -94,13 +94,51 @@ def sha(path):
 
 
 def idle():
-    # Deliberately stricter than PROCESSING=0. This is not a global worker lock.
-    a = sql("SELECT COUNT(*) FROM fanpage_auto_start WHERE state IS NULL OR state NOT IN ('COMPLETED','PAUSED');")
-    b = sql('SELECT COUNT(*) FROM fanpage_pilot_control WHERE enabled IS DISTINCT FROM FALSE;')
-    c = sql("SELECT COUNT(*) FROM publishing_jobs WHERE status IS DISTINCT FROM 'PUBLISHED';")
-    if (a,b,c) != ('0','0','0'):
-        raise RuntimeError(f'DEPLOY BLOCKED: active Fanpage states={a}, enabled gates={b}, non-PUBLISHED jobs={c}')
-    print('Idle guard PASS (Fanpage states/gates and publishing_jobs)', flush=True)
+    # Narrow exception: only never-attempted, consistently mapped Threads sheet jobs.
+    # A PENDING job is durable state, not an in-flight network operation.
+    result = json.loads(sql("""
+        WITH pending AS (
+            SELECT j.id, to_jsonb(j) AS job_data, to_jsonb(m) AS mapping_data,
+                   r.id AS run_id, r.state AS run_state,
+                   (j.status = 'PENDING' AND a.platform = 'THREADS'
+                    AND j.attempt_count = 0 AND j.scheduled_at IS NOT NULL
+                    AND j.locked_until IS NULL AND j.external_post_id IS NULL
+                    AND j.published_url IS NULL AND j.published_at IS NULL
+                    AND j.next_retry_at IS NULL
+                    AND m.job_id IS NOT NULL AND r.id IS NOT NULL
+                    AND r.account_id = j.social_account_id
+                    AND r.workspace_id = a.workspace_id AND p.workspace_id = r.workspace_id
+                    AND j.scheduled_at = m.scheduled_at
+                    AND r.state IN ('RUNNING','PAUSED')
+                    AND NOT EXISTS (SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id)) IS TRUE AS safe
+            FROM publishing_jobs j
+            LEFT JOIN social_accounts a ON a.id=j.social_account_id
+            LEFT JOIN posts p ON p.id=j.post_id
+            LEFT JOIN threads_sheet_auto_jobs m ON m.job_id=j.id
+            LEFT JOIN threads_sheet_auto_runs r ON r.id=m.run_id
+            WHERE j.status IS DISTINCT FROM 'PUBLISHED'
+        )
+        SELECT json_build_object(
+            'fanpage', (SELECT count(*) FROM fanpage_auto_start WHERE state IS NULL OR state NOT IN ('COMPLETED','PAUSED')),
+            'gates', (SELECT count(*) FROM fanpage_pilot_control WHERE enabled IS DISTINCT FROM FALSE),
+            'preparing', (SELECT count(*) FROM threads_sheet_auto_runs WHERE state IS NULL OR state IN ('QUEUED','PREPARING')),
+            'unsafe', count(*) FILTER (WHERE NOT safe) + count(*) - count(DISTINCT id),
+            'pending', count(*) FILTER (WHERE safe),
+            'fingerprint', md5(coalesce(jsonb_agg(jsonb_build_array(id,job_data,mapping_data,run_id,run_state) ORDER BY id)::text,'[]'))
+        ) FROM pending;
+    """))
+    if any(result[k] != 0 for k in ('fanpage','gates','preparing','unsafe')):
+        raise RuntimeError('DEPLOY BLOCKED: active Fanpage states={fanpage}, enabled gates={gates}, Threads preparing={preparing}, unsafe jobs={unsafe}'.format(**result))
+    if not isinstance(result['pending'], int) or not re.fullmatch(r'[0-9a-f]{32}', result['fingerprint']):
+        raise RuntimeError('Unexpected pending snapshot')
+    print(f"Idle guard PASS (safe Threads PENDING={result['pending']}; no unsafe jobs)", flush=True)
+    return result['pending'], result['fingerprint']
+
+
+def verify_preserved(expected_pending):
+    if idle() != expected_pending:
+        raise RuntimeError('Pending job or mapping snapshot changed while maintenance was active; operator check required')
+    print(f'PENDING SNAPSHOT VERIFIED ({expected_pending[0]} jobs)', flush=True)
 
 
 def inspect():
@@ -271,14 +309,16 @@ def main():
             # The global deploy lock is held until success or failure.
             try:
                 check_closed(token, since)
-                idle()  # Keep the original conservative idle policy.
+                expected_pending = idle()  # Snapshot only after the admission gate is drained.
                 if args.maintenance_test:
+                    check_closed(token, since)
+                    verify_preserved(expected_pending)
                     release_marker(token)
                     print('BACKEND MAINTENANCE INTEGRATION TEST PASS - NO DEPLOY', flush=True)
                     return
                 saved = backup(expected)
                 check_closed(token, since)
-                idle()
+                verify_preserved(expected_pending)
                 if history() != expected:
                     raise RuntimeError('Flyway history changed before stop')
                 replaced = False
@@ -286,7 +326,7 @@ def main():
                 try:
                     stop_attempted = True
                     stop()
-                    idle()
+                    verify_preserved(expected_pending)
                     if history() != expected:
                         raise RuntimeError('Flyway history changed')
                     staged.chmod(stat.S_IMODE(LIVE.stat().st_mode))
@@ -297,7 +337,7 @@ def main():
                     check_closed(token, restart_time)
                     if history() != expected:
                         raise RuntimeError('Unexpected Flyway change after startup')
-                    idle()
+                    verify_preserved(expected_pending)
                 except BaseException:
                     print(f'RECOVERY: original JAR and DB backup at {saved}', file=sys.stderr, flush=True)
                     if stop_attempted and not replaced:
@@ -311,9 +351,9 @@ def main():
                             raise RuntimeError('Rollback blocked: migration history changed')
                         if inspect()['State']['Running']:
                             marker_matches(token)
-                            idle()
+                            verify_preserved(expected_pending)
                             stop()
-                        idle()
+                        verify_preserved(expected_pending)
                         if history() != expected:
                             raise RuntimeError('Rollback blocked: migration history changed')
                         restore = Path(tmp)/'restore.jar'
@@ -324,6 +364,7 @@ def main():
                         check_closed(token, recovery_time)
                         if history() != expected:
                             raise RuntimeError('Rollback history mismatch')
+                        verify_preserved(expected_pending)
                         print('ROLLBACK JAR OK (database untouched; maintenance remains enabled)', file=sys.stderr, flush=True)
                     raise
                 release_marker(token)
