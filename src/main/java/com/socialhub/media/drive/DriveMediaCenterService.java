@@ -109,6 +109,19 @@ public class DriveMediaCenterService {
         } catch(IllegalArgumentException e) { throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid Drive media batch cursor"); }
         finally {lock.unlock();}
     }
+    /** Internal entry for the Fanpage preparation ledger. The caller re-resolves a live, authorized Sheet plan. */
+    public String convertPreparedAsset(UUID workspace,DriveMediaPlan.Asset asset) {
+        authorize(workspace);
+        if(asset==null||asset.driveId()==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required");
+        var root=DriveMediaPlan.parse(asset.sourceUrl());
+        if(root.id()==null||Arrays.stream(allowedRoots.split(",")).map(String::strip).noneMatch(root.id()::equals))
+            throw new ApiException(HttpStatus.FORBIDDEN,"Drive root not authorized");
+        if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
+        try(var lease=MaintenanceGate.tryEnter()) {
+            if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
+            return toItem(workspace,asset,true).publicUrl();
+        } finally {lock.unlock();}
+    }
     private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert) {
         String url=a.publicUrl(); String status=url!=null?"DIRECT":"PLANNED";
         if(convert&&url==null) {

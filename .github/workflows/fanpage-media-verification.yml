@@ -9,6 +9,15 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16.16
+        env:
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: fixture
+        options: >-
+          --health-cmd "pg_isready -U postgres -d fixture"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@v6
         with:
@@ -20,5 +29,16 @@ jobs:
           cache: maven
       - name: Verify grouping
         run: bash verification/fanpage-media/verify.sh
+      - name: Verify preparation rules
+        run: bash verification/fanpage-media/verify-preparation.sh
+      - name: Verify additive ledger on isolated PostgreSQL
+        env:
+          FIXTURE_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          cat verification/fanpage-media/preparation-fixture.sql \
+              src/main/resources/db/migration/V58__fanpage_multi_media_preparation.sql \
+              verification/fanpage-media/preparation-assertions.sql \
+          | docker exec -i "$FIXTURE_CONTAINER" psql -U postgres -d fixture -v ON_ERROR_STOP=1
       - name: Full backend build (no deploy)
         run: mvn -B clean package -Dmaven.test.skip=true

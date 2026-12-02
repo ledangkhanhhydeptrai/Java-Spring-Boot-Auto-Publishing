@@ -1,0 +1,16 @@
+-- Synthetic fixture only; minimal existing keys referenced by the additive migration.
+CREATE TABLE workspaces(id uuid PRIMARY KEY);
+CREATE TABLE users(id uuid PRIMARY KEY);
+CREATE TABLE social_accounts(id uuid PRIMARY KEY);
+CREATE TABLE posts(id uuid PRIMARY KEY);
+CREATE TABLE publishing_jobs(id uuid PRIMARY KEY);
+CREATE TABLE google_sheet_connections(id uuid PRIMARY KEY,workspace_id uuid NOT NULL REFERENCES workspaces(id),UNIQUE(id,workspace_id));
+CREATE TABLE excel_imports(id uuid PRIMARY KEY,workspace_id uuid NOT NULL REFERENCES workspaces(id),UNIQUE(id,workspace_id));
+CREATE TABLE excel_import_rows(id uuid PRIMARY KEY);
+INSERT INTO workspaces VALUES ('00000000-0000-0000-0000-000000000001'),('00000000-0000-0000-0000-000000000002');
+INSERT INTO users VALUES ('00000000-0000-0000-0000-000000000003');
+INSERT INTO social_accounts VALUES ('00000000-0000-0000-0000-000000000004');
+INSERT INTO posts VALUES ('00000000-0000-0000-0000-000000000005');
+INSERT INTO google_sheet_connections VALUES ('00000000-0000-0000-0000-000000000006','00000000-0000-0000-0000-000000000001');
+INSERT INTO excel_imports VALUES ('00000000-0000-0000-0000-000000000007','00000000-0000-0000-0000-000000000001');
+INSERT INTO excel_import_rows VALUES ('00000000-0000-0000-0000-000000000008');

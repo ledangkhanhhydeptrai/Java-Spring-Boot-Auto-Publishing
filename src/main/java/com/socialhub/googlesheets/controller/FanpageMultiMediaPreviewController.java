@@ -23,6 +23,7 @@ public class FanpageMultiMediaPreviewController {
     private final JdbcTemplate db;
     private final GoogleSheetsPreviewService sheets;
     private final GoogleDriveMediaClient drive;
+    private final FanpageMediaPreparationService preparation;
     private final ReentrantLock lock = new ReentrantLock();
     @Value("${app.facebook.sheet-run.multi-media-preview-enabled:false}") private boolean enabled;
     @Value("${app.media.drive-center.enabled:false}") private boolean driveEnabled;
@@ -35,15 +36,36 @@ public class FanpageMultiMediaPreviewController {
     @Value("${app.media.drive-center.max-video-mb:50}") private int maxVideo;
     @Value("${app.media.drive-center.max-total-mb:250}") private int maxTotal;
     @Value("${FACEBOOK_MAX_IMAGES_PER_POST:10}") private int maxImages;
-    public FanpageMultiMediaPreviewController(AccessService access, JdbcTemplate db, GoogleSheetsPreviewService sheets, GoogleDriveMediaClient drive) {
-        this.access=access; this.db=db; this.sheets=sheets; this.drive=drive;
+    public FanpageMultiMediaPreviewController(AccessService access, JdbcTemplate db, GoogleSheetsPreviewService sheets, GoogleDriveMediaClient drive, FanpageMediaPreparationService preparation) {
+        this.access=access; this.db=db; this.sheets=sheets; this.drive=drive; this.preparation=preparation;
     }
     private record Sheet(String url, String tab) {}
     public record PartPreview(int number, String type, int mediaCount, String key) {}
     public record Preview(int row, UUID accountId, int images, int videos, int actualPosts, long driveBytes,
                           int ignoredFiles, String fingerprint, List<PartPreview> parts, boolean previewOnly) {}
+    record Resolved(UUID workspace, UUID connection, int row, UUID account, String content, String date,
+                    FanpageMediaPartPlan.Plan plan, long bytes, int ignored) {}
+    public record PrepareRequest(String fingerprint, Boolean confirmUpload) {}
     @PostMapping("/connections/{connectionId}/rows/{row}/preview")
     public Preview preview(@PathVariable UUID workspaceId, @PathVariable UUID connectionId, @PathVariable int row) {
+        var resolved=resolve(workspaceId,connectionId,row);
+        var plan=resolved.plan();
+        var parts=plan.parts().stream().map(p->new PartPreview(p.number(),p.type(),p.assets().size(),p.key())).toList();
+        return new Preview(row,resolved.account(),plan.images(),plan.videos(),parts.size(),resolved.bytes(),resolved.ignored(),plan.fingerprint(),parts,true);
+    }
+    @PostMapping("/connections/{connectionId}/rows/{row}/prepare-batch")
+    public FanpageMediaPreparationService.Progress prepare(@PathVariable UUID workspaceId,@PathVariable UUID connectionId,@PathVariable int row,@RequestBody PrepareRequest request) {
+        access.admin(workspaceId);
+        preparation.requireEnabled();
+        if(request==null||!Boolean.TRUE.equals(request.confirmUpload())||request.fingerprint()==null) throw bad("Preview and confirm Cloudinary upload first");
+        try(var lease=MaintenanceGate.tryEnter()) {
+            if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
+            var resolved=resolve(workspaceId,connectionId,row);
+            if(!resolved.plan().fingerprint().equals(request.fingerprint())) throw new ApiException(HttpStatus.CONFLICT,"Source plan changed; do not replace saved mapping");
+            return preparation.prepare(resolved);
+        }
+    }
+    private Resolved resolve(UUID workspaceId,UUID connectionId,int row) {
         access.admin(workspaceId);
         if (!enabled) throw new ApiException(HttpStatus.FORBIDDEN, "Multi-media preview disabled");
         if (row<2 || row>10001) throw bad("Invalid Sheet row");
@@ -82,8 +104,7 @@ public class FanpageMultiMediaPreviewController {
             UUID account=matching.getFirst().id();
             var plan=FanpageMediaPartPlan.plan(workspaceId,connectionId,row,content,FanpageSheetBatchRows.explicitType(cells,FanpageSheetBatchRows.mediaColumn(header)),
                     DriveMediaPlan.sha256(sourceHash+"|"+account+"|"+f),assets,Math.min(maxImages,10));
-            var parts=plan.parts().stream().map(p->new PartPreview(p.number(),p.type(),p.assets().size(),p.key())).toList();
-            return new Preview(row,account,plan.images(),plan.videos(),parts.size(),bytes,ignored,plan.fingerprint(),parts,true);
+            return new Resolved(workspaceId,connectionId,row,account,content,f,plan,bytes,ignored);
         } catch(IllegalArgumentException e) { throw bad("Invalid media plan; check source format, media limits and authorized Drive roots"); }
         finally { lock.unlock(); }
     }
