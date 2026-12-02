@@ -12,6 +12,8 @@ public class DriveMediaCenterController {
     public DriveMediaCenterService.Result preview(@PathVariable UUID workspaceId,@RequestBody DriveMediaCenterService.Request request){return service.direct(workspaceId,request,false);}
     @PostMapping("/convert")
     public DriveMediaCenterService.Result convert(@PathVariable UUID workspaceId,@RequestBody DriveMediaCenterService.Request request){return service.direct(workspaceId,request,true);}
+    @PostMapping("/convert-batch")
+    public DriveMediaCenterService.BatchResult convertBatch(@PathVariable UUID workspaceId,@RequestBody DriveMediaCenterService.BatchRequest request){return service.convertBatch(workspaceId,request);}
     @PostMapping("/sheet/{connectionId}/rows/{row}/preview")
     public DriveMediaCenterService.Result previewRow(@PathVariable UUID workspaceId,@PathVariable UUID connectionId,@PathVariable int row,@RequestBody DriveMediaCenterService.RowRequest request){return service.sheetRow(workspaceId,connectionId,row,request,false);}
     @PostMapping("/sheet/{connectionId}/rows/{row}/convert")

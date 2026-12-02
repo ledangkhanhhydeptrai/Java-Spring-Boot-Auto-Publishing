@@ -61,6 +61,33 @@ public class DriveMediaPlanCheck {
         reject(()->f.plan(ROOT_URL,null),"unsupported image not silently lost");
         f.kids.put(ROOT,List.of(new FileInfo(IMG,null,"a.jpg","image/jpeg",4,"1",md5(JPG),false,false,null)));
         reject(()->f.plan(ROOT_URL,null),"no download permission");
+        Fake large=new Fake();
+        List<FileInfo> many=new ArrayList<>();
+        for(int i=0;i<1558;i++) many.add(media("image_large_"+i,String.format("a%04d.jpg",i),"image/jpeg",JPG,"1"));
+        for(int i=0;i<7;i++) many.add(media("video_large_"+i,String.format("v%04d.mp4",i),"video/mp4",MP4,"1"));
+        many.add(new FileInfo("sidecar_123456",null,"clip.mp4 44100.pek","application/octet-stream",100,"1",null,true,false,null));
+        large.kids.put(ROOT,many);
+        Limits big=new Limits(5000,5000,10,10*1024*1024,50*1024*1024,2048L*1024*1024);
+        Plan lp=DriveMediaPlan.plan(ROOT_URL,null,Set.of(ROOT),large,big);
+        check(lp.assets().size()==1565&&lp.ignored().size()==1,"large folder: 1558 images + 7 videos + reported peak sidecar");
+        Set<String> processed=new HashSet<>(); int cursor=0, batches=0, videos=0;
+        while(cursor<lp.assets().size()) {
+            int end=batchEnd(lp,cursor,5,30L*1024*1024);
+            if(end<=cursor||end-cursor>5) throw new AssertionError("batch size");
+            for(Asset a:lp.assets().subList(cursor,end)) {
+                if(!processed.add(a.driveId()))throw new AssertionError("duplicate");
+                if(a.type().equals("VIDEO")){if(end-cursor!=1)throw new AssertionError("video not isolated");videos++;}
+            }
+            cursor=end;batches++;
+        }
+        check(processed.size()==1565&&videos==7&&batches==319,"all 1565 assets visited exactly once in bounded batches");
+        reject(()->batchEnd(lp,1565,5,30L*1024*1024),"invalid cursor rejected");
+        reject(()->batchEnd(lp,-1,5,30L*1024*1024),"negative cursor rejected");
+        check(batchEnd(lp,0,5,5)==1,"batch byte budget");
+        Collections.reverse(many);
+        check(lp.fingerprint().equals(DriveMediaPlan.plan(ROOT_URL,null,Set.of(ROOT),large,big).fingerprint()),"large plan stable ordering");
+        many.add(new FileInfo("unknown_123456",null,"unknown.bin","application/octet-stream",100,"1",null,true,false,null));
+        reject(()->DriveMediaPlan.plan(ROOT_URL,null,Set.of(ROOT),large,big),"unknown binary remains blocked");
         System.out.println("DRIVE MEDIA PLAN PASS: "+passed+" checks");
     }
 }

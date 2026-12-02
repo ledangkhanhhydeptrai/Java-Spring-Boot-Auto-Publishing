@@ -26,9 +26,9 @@ public final class DriveMediaPlan {
     }
     public record Limits(int maxFiles, int maxEntries, int maxDepth, long maxImage, long maxVideo, long maxTotal) {
         public Limits {
-            if (maxFiles<1 || maxFiles>200 || maxEntries<maxFiles || maxEntries>5000 || maxDepth<0 || maxDepth>20
+            if (maxFiles<1 || maxFiles>5000 || maxEntries<maxFiles || maxEntries>5000 || maxDepth<0 || maxDepth>20
                 || maxImage<1 || maxImage>10L*1024*1024 || maxVideo<1 || maxVideo>95L*1024*1024
-                || maxTotal<1 || maxTotal>1024L*1024*1024) throw new IllegalArgumentException("Invalid Drive media limits");
+                || maxTotal<1 || maxTotal>4096L*1024*1024) throw new IllegalArgumentException("Invalid Drive media limits");
         }
     }
     public static String sha256(String value) {
@@ -97,6 +97,19 @@ public final class DriveMediaPlan {
         for(String x:s.ignored) append(signature,x);
         return new Plan(List.copyOf(s.assets),List.copyOf(s.ignored),s.bytes,sha256(signature.toString()));
     }
+    public static int batchEnd(Plan plan,int cursor,int maxCount,long byteBudget) {
+        if(cursor<0 || cursor>=plan.assets().size() || maxCount<1 || maxCount>10 || byteBudget<1)
+            throw new IllegalArgumentException("Invalid batch range");
+        int end=cursor; long bytes=0;
+        while(end<plan.assets().size() && end-cursor<maxCount) {
+            Asset a=plan.assets().get(end);
+            // A video gets its own request; one eligible file can exceed the soft batch budget.
+            if(end>cursor && ("VIDEO".equals(a.type()) || bytes+a.size()>byteBudget)) break;
+            bytes+=a.size(); end++;
+            if("VIDEO".equals(a.type())) break;
+        }
+        return end;
+    }
     private static void append(StringBuilder b,Object... values) {
         for(Object v:values) {String x=Objects.toString(v,""); b.append(x.length()).append(':').append(x).append(';');}
     }
@@ -134,6 +147,10 @@ public final class DriveMediaPlan {
                 default -> null;
             };
             if(type==null) {
+                // A known audio peak sidecar is not a publishable media file. Report it, never upload it.
+                if(!root && "application/octet-stream".equals(f.mime()) && f.name().toLowerCase(Locale.ROOT).endsWith(".pek")) {
+                    ignored.add(f.id()+" | "+f.name()+" | audio peak sidecar"); return;
+                }
                 if(root||f.mime().startsWith("image/")||f.mime().startsWith("video/")||f.mime().equals("application/octet-stream"))
                     throw new IllegalArgumentException("Unsupported or unknown Drive media MIME: "+f.mime());
                 ignored.add(f.id()+" | "+f.name()+" | "+f.mime()); return;

@@ -19,7 +19,7 @@ public class DriveMediaCenterService {
     private final AccessService access; private final JdbcTemplate db;
     private final ReentrantLock lock=new ReentrantLock();
     // Cache process-local only. Stable Cloudinary public_id + overwrite=false protects retries across restarts.
-    private final Map<String,String> cache=new LinkedHashMap<>(128,.75f,true){protected boolean removeEldestEntry(Map.Entry<String,String> e){return size()>512;}};
+    private final Map<String,String> cache=new LinkedHashMap<>(128,.75f,true){protected boolean removeEldestEntry(Map.Entry<String,String> e){return size()>5000;}};
     @Value("${app.media.drive-center.enabled:false}") private boolean enabled;
     @Value("${app.media.drive-center.workspace-id:}") private String allowedWorkspace;
     @Value("${app.media.drive-center.allowed-root-ids:}") private String allowedRoots;
@@ -34,6 +34,11 @@ public class DriveMediaCenterService {
     public record RowRequest(String fingerprint,boolean confirmUpload){}
     public record Item(String driveFileId,String name,String type,long size,String revision,String publicUrl,String status){}
     public record Result(boolean preview,String fingerprint,long driveBytes,List<Item> items,List<String> ignored){}
+    public record BatchRequest(String fingerprint,int cursor,boolean confirmUpload){}
+    public record BatchResult(String fingerprint,int cursor,int nextCursor,int total,boolean done,List<Item> items){}
+    // Single authorized workspace pilot; in-memory preview only. Restart requires re-preview.
+    private DriveMediaPlan.Plan batchPlan;
+    private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(DriveMediaCenterService.class);
     private record Cells(String first,String second){}
     public Result direct(UUID workspace,Request req,boolean convert) {
         authorize(workspace); if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
@@ -64,27 +69,66 @@ public class DriveMediaCenterService {
             for(String root:allowedRoots.split(",")){if(root.isBlank())continue;root=root.strip();if(!DriveMediaPlan.validId(root))throw new IllegalArgumentException("Invalid configured Drive root ID");roots.add(root);}
             var plan=DriveMediaPlan.plan(cells.first(),cells.second(),roots,drive,new DriveMediaPlan.Limits(maxFiles,maxEntries,maxDepth,maxImage*1024L*1024,maxVideo*1024L*1024,maxTotal*1024L*1024));
             if(convert&&!plan.fingerprint().equals(expected)) throw new ApiException(HttpStatus.CONFLICT,"Source media changed; preview again");
+            if(!convert) batchPlan=plan;
+            if(convert && plan.assets().size()>10) throw new ApiException(HttpStatus.BAD_REQUEST,"Use convert-batch for a large plan");
             List<Item> items=new ArrayList<>();
             for(var a:plan.assets()) {
-                String url=a.publicUrl(); String status=url!=null?"DIRECT":"PLANNED";
-                if(convert&&url==null) {
-                    String key=DriveMediaPlan.assetKey(workspace,a); url=cache.get(key);
-                    if(url!=null) status="REUSED_CACHE";
-                    else {
-                        byte[] bytes=drive.download(a);
-                        url="IMAGE".equals(a.type())?cloudinary.uploadImage(bytes,key):cloudinary.uploadVideo(bytes,key);
-                        if(!validUrl(a.type(),url)) throw new IllegalStateException("Cloudinary returned invalid delivery URL");
-                        cache.put(key,url); status="READY";
-                    }
-                }
-                items.add(new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),url,status));
+                items.add(toItem(workspace,a,convert));
             }
             return new Result(!convert,plan.fingerprint(),plan.bytes(),List.copyOf(items),plan.ignored());
-        } catch(ApiException e){throw e;} catch(IllegalArgumentException e){throw new ApiException(HttpStatus.BAD_REQUEST,"Drive media plan rejected: "+e.getMessage());}
+        } catch(ApiException e){throw e;} catch(IllegalArgumentException e){ log.warn("[DRIVE CENTER] Plan rejected: {}", safeReason(e)); throw new ApiException(HttpStatus.BAD_REQUEST,"Drive media plan rejected: "+e.getMessage());}
           catch(RuntimeException e){
               // Provider errors may include credentials or URLs: do not expose raw exception chains.
+              log.warn("[DRIVE CENTER] Operation failed: {}",e.getClass().getSimpleName());
               throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Drive media operation not completed; check Drive access, limits and Cloudinary; retry with fresh preview. Existing uploads are not deleted.");
           } finally {lock.unlock();}
+    }
+    public BatchResult convertBatch(UUID workspace,BatchRequest req) {
+        authorize(workspace);
+        if(req==null||!req.confirmUpload()||req.fingerprint()==null||!req.fingerprint().matches("[a-f0-9]{64}"))
+            throw new ApiException(HttpStatus.BAD_REQUEST,"Preview first and confirm upload with fingerprint");
+        if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
+        try(var lease=MaintenanceGate.tryEnter()) {
+            if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
+            var plan=batchPlan;
+            if(plan==null||!plan.fingerprint().equals(req.fingerprint()))
+                throw new ApiException(HttpStatus.CONFLICT,"Preview missing or changed; preview again");
+            int start=req.cursor();
+            int end=DriveMediaPlan.batchEnd(plan,start,5,30L*1024*1024);
+            List<Item> items=new ArrayList<>();
+            for(int i=start;i<end;i++) {
+                try { items.add(toItem(workspace,plan.assets().get(i),true)); }
+                catch(RuntimeException e) {
+                    log.warn("[DRIVE CENTER] Batch stopped at cursor={} type={}",i,e.getClass().getSimpleName());
+                    // Previous successful files remain cached; repeat same cursor, never skip a failure.
+                    throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Drive media batch failed; retry same cursor after checking provider logs");
+                }
+            }
+            log.info("[DRIVE CENTER] Batch complete {}/{}",end,plan.assets().size());
+            return new BatchResult(plan.fingerprint(),start,end,plan.assets().size(),end==plan.assets().size(),List.copyOf(items));
+        } catch(IllegalArgumentException e) { throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid Drive media batch cursor"); }
+        finally {lock.unlock();}
+    }
+    private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert) {
+        String url=a.publicUrl(); String status=url!=null?"DIRECT":"PLANNED";
+        if(convert&&url==null) {
+            String key=DriveMediaPlan.assetKey(workspace,a); url=cache.get(key);
+            if(url!=null) status="REUSED_CACHE";
+            else {
+                byte[] bytes=drive.download(a);
+                url="IMAGE".equals(a.type())?cloudinary.uploadImage(bytes,key):cloudinary.uploadVideo(bytes,key);
+                if(!validUrl(a.type(),url)) throw new IllegalStateException("Cloudinary returned invalid delivery URL");
+                cache.put(key,url); status="READY";
+            }
+        }
+        return new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),url,status);
+    }
+    private static String safeReason(IllegalArgumentException e) {
+        // Only log a known static category, not untrusted URLs, file names or credentials.
+        String reason=Objects.toString(e.getMessage(),"");
+        for(String prefix:List.of("Media file count exceeds", "Drive scan exceeds", "Total Drive bytes exceeds", "Total Drive bytes exceed", "Drive file exceeds configured", "Drive file lacks download permission", "Unsupported or unknown Drive media MIME", "Drive shortcuts are not supported", "Invalid Drive media limits", "Drive folder depth exceeds", "No supported media found"))
+            if(reason.startsWith(prefix)) return prefix;
+        return "invalid input or metadata";
     }
     private static boolean validUrl(String type,String url){return "IMAGE".equals(type)?CloudinaryImageUrl.isDirectImageUrl(url):DriveMediaPlan.videoUrl(url);}
 }
