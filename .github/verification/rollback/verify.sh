@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Never execute on a self-hosted runner or the production VPS.
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $(id -u) == 0 ]]
+ROOT=$(cd "$(dirname "$0")" && pwd)
+BASE=/opt/socialhub
+CAND=/home/socialhub-ci-backend/incoming/candidate.jar
+LIVE=$BASE/backend/socialhub-backend.jar
+BACKUP=$BASE/backups/backend-cd
+for name in socialhub-backend socialhub-postgres; do
+    if docker inspect "$name" >/dev/null 2>&1; then echo "Existing container; refusing test"; exit 1; fi
+done
+[[ ! -e $BASE && ! -e /home/socialhub-ci-backend ]]
+if id socialhub-ci-backend >/dev/null 2>&1; then echo "Existing deploy user; refusing test"; exit 1; fi
+umask 077
+cleanup() { docker rm -f socialhub-backend socialhub-postgres >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+install -d -m 700 "$BASE/deploy" "$BACKUP"
+install -d -m 755 "$BASE/backend"
+useradd -m socialhub-ci-backend
+install -d -m 700 -o socialhub-ci-backend -g socialhub-ci-backend /home/socialhub-ci-backend/incoming
+python3 - "$LIVE" "$ROOT" <<'PY'
+import sys, zipfile
+from pathlib import Path
+live, root = map(Path, sys.argv[1:])
+for path, flag, version in [(live, 'good', 'old'), (root/'bad.jar', 'bad', 'bad'), (root/'good.jar', 'good', 'new')]:
+    with zipfile.ZipFile(path, 'w') as z:
+        z.writestr('BOOT-INF/classes/db/migration/V1__fixture.sql', 'SELECT 1;\n')
+        for name in ['MaintenanceGate','MaintenanceStatus','MaintenanceHttpFilter','MaintenanceRabbitGuard']:
+            z.writestr(f'BOOT-INF/classes/com/socialhub/maintenance/{name}.class', 'fixture only')
+        z.writestr('fixture-health.txt', flag)
+        z.writestr('fixture-version.txt', version)
+PY
+chmod 644 "$LIVE"
+CRC=$(python3 -c 'import zlib; n=zlib.crc32(b"SELECT 1;"); print(n if n<2**31 else n-2**32)')
+docker run -d --name socialhub-postgres --network none -e POSTGRES_USER=socialhub -e POSTGRES_DB=socialhub_test -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16.16
+sql() { docker exec socialhub-postgres psql -X -v ON_ERROR_STOP=1 -U socialhub -d socialhub_test -Atc "$1"; }
+for i in $(seq 1 60); do
+    if docker exec socialhub-postgres pg_isready -h 127.0.0.1 -U socialhub -d socialhub_test >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+docker exec socialhub-postgres pg_isready -h 127.0.0.1 -U socialhub -d socialhub_test
+sql "CREATE TABLE flyway_schema_history(installed_rank int,version text,script text,checksum int,success boolean); INSERT INTO flyway_schema_history VALUES(1,'1','V1__fixture.sql',$CRC,true); CREATE TABLE fanpage_auto_start(state text); INSERT INTO fanpage_auto_start VALUES('COMPLETED'); CREATE TABLE fanpage_pilot_control(enabled boolean); INSERT INTO fanpage_pilot_control VALUES(false); CREATE TABLE publishing_jobs(status text); INSERT INTO publishing_jobs VALUES('PUBLISHED'); CREATE TABLE fixture_data(value text); INSERT INTO fixture_data VALUES('preserve-me');"
+# No secrets, no remote hosts. Only localhost HTTP is published.
+docker run -d --name socialhub-backend -p 127.0.0.1:10000:10000 \
+    -v "$LIVE:/app/app.jar:ro" -v "$ROOT/backend_fixture.py:/fixture.py:ro" python:3.12-slim python /fixture.py
+http() { curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:10000$1"; }
+for i in $(seq 1 60); do
+    if [[ $(http /actuator/health 2>/dev/null || true) == 200 ]]; then break; fi
+    sleep 1
+done
+[[ $(http /actuator/health) == 200 ]]
+hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+stage() { install -m 600 -o socialhub-ci-backend -g socialhub-ci-backend "$ROOT/$1" "$CAND"; }
+old=$(hash "$LIVE")
+stage bad.jar
+bad=$(hash "$CAND")
+# Check the existing fail-closed guard before exercising failure recovery.
+sql "INSERT INTO publishing_jobs VALUES('PENDING');"
+if python3 "$ROOT/deployer.py" --deploy --expected-sha256 "$bad" > /tmp/socialhub-busy-test.log 2>&1; then echo 'Busy deployment unexpectedly succeeded'; exit 1; fi
+cat /tmp/socialhub-busy-test.log
+grep -F 'DEPLOY BLOCKED: active Fanpage' /tmp/socialhub-busy-test.log
+[[ $(hash "$LIVE") == "$old" && $(http /) == 200 ]]
+[[ -z $(ls -A "$BACKUP") ]]
+sql "DELETE FROM publishing_jobs WHERE status='PENDING';"
+echo 'BUSY GUARD PASS'
+# Use the unchanged deployer, including its actual health timeout and rollback.
+if python3 "$ROOT/deployer.py" --deploy --expected-sha256 "$bad" > /tmp/socialhub-rollback-test.log 2>&1; then echo 'Bad candidate unexpectedly succeeded'; exit 1; fi
+cat /tmp/socialhub-rollback-test.log
+grep -F 'ROLLBACK JAR OK (database untouched; maintenance remains enabled)' /tmp/socialhub-rollback-test.log
+[[ $(hash "$LIVE") == "$old" && $(http /actuator/health) == 200 && $(http /) == 503 ]]
+[[ $(sql 'SELECT value FROM fixture_data;') == preserve-me && $(sql 'SELECT count(*) FROM publishing_jobs;') == 1 ]]
+[[ $(sql 'SELECT checksum FROM flyway_schema_history;') == "$CRC" ]]
+saved=$(find "$BACKUP" -mindepth 1 -maxdepth 1 -type d -print)
+[[ -n $saved && $(hash "$saved/socialhub-backend.jar") == "$old" ]]
+docker exec -i socialhub-postgres pg_restore -l < "$saved/database.dump" >/dev/null
+echo 'ROLLBACK JAR PASS; MAINTENANCE RETAINED; DATABASE UNCHANGED'
+# Operator recovery in the isolated fixture only, after health and digest checks.
+docker exec socialhub-backend rm /tmp/socialhub-maintenance.request
+[[ $(http /) == 200 ]]
+stage good.jar
+good=$(hash "$CAND")
+python3 "$ROOT/deployer.py" --deploy --expected-sha256 "$good"
+[[ $(hash "$LIVE") == "$good" && $(http /actuator/health) == 200 && $(http /) == 200 ]]
+[[ $(sql 'SELECT value FROM fixture_data;') == preserve-me ]]
+echo 'SUCCESSFUL DEPLOY AFTER RECOVERY PASS'
+echo 'ISOLATED ROLLBACK VERIFICATION PASS'
