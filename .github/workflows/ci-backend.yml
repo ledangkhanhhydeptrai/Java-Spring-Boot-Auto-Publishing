@@ -1,4 +1,4 @@
-name: Backend CI/CD (preflight only)
+name: Backend CI/CD (build and stage)
 
 on:
   push:
@@ -49,11 +49,11 @@ jobs:
 
   preflight:
     needs: build
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
-      group: socialhub-staging-backend-preflight
+      group: socialhub-staging-backend-release
       cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v5
