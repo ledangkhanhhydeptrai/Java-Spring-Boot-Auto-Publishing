@@ -2,6 +2,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import os
+import signal
 import threading
 import time
 import zipfile
@@ -31,5 +32,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+# Docker's PID 1 must explicitly handle SIGTERM. Do not change the deployer
+# stop guard: a SIGKILL (exit 137) must still abort replacement.
+def terminate(signum, frame):
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, terminate)
 threading.Thread(target=tick, daemon=True).start()
-ThreadingHTTPServer(('0.0.0.0', 10000), Handler).serve_forever()
+with ThreadingHTTPServer(('0.0.0.0', 10000), Handler) as server:
+    server.serve_forever()
