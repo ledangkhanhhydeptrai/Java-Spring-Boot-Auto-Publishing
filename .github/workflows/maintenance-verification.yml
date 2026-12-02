@@ -89,7 +89,7 @@ jobs:
                   var template = new RabbitTemplate(cf);
                   var listener = new SimpleMessageListenerContainer(cf);
                   try {
-                      admin.declareQueue(new Queue(queue, false, false, false, java.util.Map.of("x-queue-type", "classic")));
+                      admin.declareQueue(new Queue(queue, true, false, false, java.util.Map.of("x-queue-type", "classic")));
                       listener.setQueueNames(queue);
                       listener.setConcurrentConsumers(1);
                       listener.setPrefetchCount(1);
