@@ -1,0 +1,162 @@
+name: Backend maintenance verification (isolated)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      rabbitmq:
+        image: rabbitmq:4.4.1
+        env:
+          RABBITMQ_DEFAULT_USER: maintenance_test
+          RABBITMQ_DEFAULT_PASS: isolated_test_only
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Build actual Backend JAR
+        run: mvn -B clean package -Dmaven.test.skip=true
+      - name: Test actual Maintenance classes with isolated RabbitMQ
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          mkdir -p "$work/marker" "$work/classes"
+          unzip -q target/socialhub-backend-1.0.0.jar 'BOOT-INF/classes/com/socialhub/maintenance/*' 'BOOT-INF/lib/*' -d "$work"
+          cat > "$work/MaintenanceBrokerVerification.java" <<'JAVA'
+          package com.socialhub.maintenance;
+
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.StandardCopyOption;
+          import java.util.UUID;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.atomic.AtomicInteger;
+          import java.util.concurrent.atomic.AtomicReference;
+          import org.springframework.amqp.ImmediateRequeueAmqpException;
+          import org.springframework.amqp.core.AcknowledgeMode;
+          import org.springframework.amqp.core.MessageListener;
+          import org.springframework.amqp.core.Queue;
+          import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
+          import org.springframework.amqp.rabbit.core.RabbitAdmin;
+          import org.springframework.amqp.rabbit.core.RabbitTemplate;
+          import org.springframework.amqp.rabbit.listener.SimpleMessageListenerContainer;
+
+          public final class MaintenanceBrokerVerification {
+              static void check(boolean ok, String message) {
+                  if (!ok) throw new AssertionError(message);
+              }
+              static void await(CountDownLatch latch, String message) {
+                  try { check(latch.await(30, TimeUnit.SECONDS), message); }
+                  catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
+              }
+              public static void main(String[] args) throws Exception {
+                  String token = UUID.randomUUID().toString().replace("-", "");
+                  String queue = "maintenance.verify." + token;
+                  var firstEntered = new CountDownLatch(1);
+                  var finishFirst = new CountDownLatch(1);
+                  var firstDone = new CountDownLatch(1);
+                  var refused = new CountDownLatch(1);
+                  var secondDone = new CountDownLatch(1);
+                  var firstCount = new AtomicInteger();
+                  var secondCount = new AtomicInteger();
+                  var failure = new AtomicReference<Throwable>();
+                  var cf = new CachingConnectionFactory("127.0.0.1", 5672);
+                  cf.setUsername("maintenance_test");
+                  cf.setPassword("isolated_test_only");
+                  var admin = new RabbitAdmin(cf);
+                  var template = new RabbitTemplate(cf);
+                  var listener = new SimpleMessageListenerContainer(cf);
+                  try {
+                      admin.declareQueue(new Queue(queue, false, false, false, java.util.Map.of("x-queue-type", "classic")));
+                      listener.setQueueNames(queue);
+                      listener.setConcurrentConsumers(1);
+                      listener.setPrefetchCount(1);
+                      listener.setAcknowledgeMode(AcknowledgeMode.AUTO);
+                      // Explicit requeue exception must override the reject default.
+                      listener.setDefaultRequeueRejected(false);
+                      listener.setMessageListener((MessageListener) msg -> {
+                          String body = new String(msg.getBody(), StandardCharsets.UTF_8);
+                          try (var lease = MaintenanceRabbitGuard.enter()) {
+                              if (body.equals("first")) {
+                                  firstCount.incrementAndGet();
+                                  firstEntered.countDown();
+                                  await(finishFirst, "test did not release first message");
+                              } else if (body.equals("second")) {
+                                  secondCount.incrementAndGet();
+                              } else throw new AssertionError("Unexpected payload");
+                          } catch (ImmediateRequeueAmqpException expected) {
+                              if (body.equals("second")) refused.countDown();
+                              else failure.compareAndSet(null, expected);
+                              throw expected;
+                          } catch (RuntimeException | Error e) {
+                              failure.compareAndSet(null, e);
+                              throw e;
+                          }
+                          if (body.equals("first")) firstDone.countDown();
+                          else secondDone.countDown();
+                      });
+                      listener.afterPropertiesSet();
+                      listener.start();
+                      template.convertAndSend("", queue, "first");
+                      await(firstEntered, "first message did not enter guard");
+                      var tmp = Files.createTempFile(MaintenanceGate.REQUEST.getParent(), "request-", ".tmp");
+                      Files.writeString(tmp, token + "\n");
+                      Files.move(tmp, MaintenanceGate.REQUEST, StandardCopyOption.ATOMIC_MOVE);
+                      check(MaintenanceGate.snapshot().state().equals("DRAINING"), "active delivery must prevent DRAINED");
+                      check(MaintenanceGate.snapshot().active() == 1, "expected one active lease");
+                      for (int i = 0; i < 1000; i++) {
+                          try (var lease = MaintenanceGate.tryEnter()) { check(lease == null, "admission during maintenance"); }
+                      }
+                      template.convertAndSend("", queue, "second");
+                      finishFirst.countDown();
+                      await(firstDone, "first delivery did not finish");
+                      await(refused, "second delivery did not reach requeue path");
+                      check(secondCount.get() == 0, "second business operation ran during maintenance");
+                      check(MaintenanceGate.snapshot().state().equals("DRAINED"), "first lease was not drained");
+                      check(MaintenanceGate.snapshot().active() == 0, "leaked active lease");
+                      System.out.println("ACTIVE DRAIN PASS");
+                      Files.delete(MaintenanceGate.REQUEST);
+                      await(secondDone, "requeued message did not resume");
+                      listener.stop();
+                      check(failure.get() == null, "listener error: " + failure.get());
+                      check(firstCount.get() == 1 && secondCount.get() == 1, "business delivery count mismatch");
+                      Integer remaining = template.execute(channel -> channel.queueDeclarePassive(queue).getMessageCount());
+                      check(remaining != null && remaining == 0, "queue not empty after graceful consumer stop");
+                      check(MaintenanceGate.snapshot().state().equals("OPEN"), "guard did not reopen");
+                      System.out.println("RABBITMQ REQUEUE AND RESUME PASS");
+                      System.out.println("ISOLATED MAINTENANCE VERIFICATION PASS");
+                  } finally {
+                      finishFirst.countDown();
+                      Files.deleteIfExists(MaintenanceGate.REQUEST);
+                      try { listener.stop(); } finally {
+                          try { admin.deleteQueue(queue); } finally { cf.destroy(); }
+                      }
+                  }
+              }
+          }
+          JAVA
+          cp="$work/BOOT-INF/classes:$work/BOOT-INF/lib/*"
+          javac -cp "$cp" -d "$work/classes" "$work/MaintenanceBrokerVerification.java"
+          timeout 180s java -Djava.io.tmpdir="$work/marker" -cp "$work/classes:$cp" com.socialhub.maintenance.MaintenanceBrokerVerification
