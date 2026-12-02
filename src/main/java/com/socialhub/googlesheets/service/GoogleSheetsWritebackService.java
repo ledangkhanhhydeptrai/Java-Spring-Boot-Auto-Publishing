@@ -248,6 +248,22 @@ public class GoogleSheetsWritebackService {
         }
     }
 
+    /** Exact H-only writeback, with the connection's confirmed-link row locked. */
+    public Report syncConfirmedThreadsRow(UUID workspace, UUID id, UUID importId,
+                                          int sheetRow, String externalId, String publishedUrl) {
+        Connection c = connection(workspace,id);
+        if (sheetRow<2 || sheetRow>10001 || importId==null || externalId==null || externalId.isBlank()
+                || !looksLikeThreadsLink(publishedUrl)) {
+            return new Report(id,false,0,0,0,1,List.of(),List.of("Invalid confirmed Threads target"));
+        }
+        synchronized (writeLock) {
+            var exact = candidates(c,importId,sheetRow,sheetRow).stream()
+                    .filter(x -> Objects.equals(x.threadsId(),externalId) && Objects.equals(x.threadsPublishedUrl(),publishedUrl)).toList();
+            if (exact.size()!=1) return new Report(id,false,0,0,0,1,List.of(),List.of("Confirmed Threads row changed or is ambiguous"));
+            return executeBatch(c,exact,1,"THREADS",false,true);
+        }
+    }
+
     private List<Candidate> pendingCandidates(Connection c) {
         Map<AuditKey, AuditValue> completed = new HashMap<>();
         db.query("""
@@ -334,6 +350,10 @@ public class GoogleSheetsWritebackService {
                             WHERE j.post_id = r.post_id AND j.status = 'PUBLISHED'
                               AND a.platform = 'THREADS'
                               AND a.workspace_id = r.workspace_id
+                              AND NOT EXISTS (SELECT 1 FROM publishing_jobs other
+                                  JOIN social_accounts oa ON oa.id=other.social_account_id
+                                  WHERE other.post_id=j.post_id AND other.id<>j.id
+                                    AND oa.platform='THREADS' AND oa.workspace_id=r.workspace_id)
                               AND j.external_post_id IS NOT NULL
                               AND (j.published_url LIKE 'https://www.threads.com/%'
                                 OR j.published_url LIKE 'https://www.threads.net/%')

@@ -417,6 +417,7 @@ public class ThreadsPublishingService {
                         SET processing_status='PUBLISHED'
                         FROM publishing_jobs j
                         WHERE j.id=? AND e.post_id=j.post_id
+                          AND EXISTS (SELECT 1 FROM excel_imports i WHERE i.id=e.import_id AND i.social_account_id=j.social_account_id)
                         """, claim.jobId());
             });
             log.info("[THREADS] Published | jobId={}, postId={}", claim.jobId(), postId);
@@ -438,6 +439,7 @@ public class ThreadsPublishingService {
                             FROM publishing_jobs j
                             WHERE j.id=? AND j.status='PUBLISHED'
                               AND j.external_post_id=? AND e.post_id=j.post_id
+                              AND EXISTS (SELECT 1 FROM excel_imports i WHERE i.id=e.import_id AND i.social_account_id=j.social_account_id)
                             """, confirmedUrl, claim.jobId(), postId);
                 });
                 log.info("[THREADS] Permalink saved | jobId={}, postId={}, url={}", claim.jobId(), postId, finalUrl);

@@ -148,6 +148,40 @@ public class ConfirmedLinkSyncService {
         }
     }
 
+    /** Called only after the scoped Threads publisher committed its confirmed permalink. */
+    public void syncPublishedThreadsJob(UUID jobId) {
+        if (legacyWorkers || jobId==null) return;
+        try {
+            immediateTx.executeWithoutResult(status -> {
+                var targets=db.query("""
+                        SELECT c.connection_id,c.workspace_id,c.revision,c.cursor_row,
+                               m.import_id,m.source_row,j.external_post_id,j.published_url
+                        FROM threads_sheet_auto_jobs m JOIN threads_sheet_auto_runs r ON r.id=m.run_id
+                        JOIN publishing_jobs j ON j.id=m.job_id AND j.social_account_id=r.account_id
+                        JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=r.workspace_id
+                        JOIN confirmed_link_sync c ON c.connection_id=r.connection_id AND c.workspace_id=r.workspace_id
+                        WHERE j.id=? AND j.status='PUBLISHED' AND j.published_at IS NOT NULL AND a.platform='THREADS'
+                          AND c.enabled AND NULLIF(BTRIM(j.external_post_id),'') IS NOT NULL
+                          AND NULLIF(BTRIM(j.published_url),'') IS NOT NULL
+                        FOR UPDATE OF c SKIP LOCKED
+                        """,(rs,n)->new ImmediateTarget(new Run(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getLong(3),rs.getInt(4)),rs.getObject(5,UUID.class),rs.getInt(6),rs.getString(7),rs.getString(8)),jobId);
+                if (targets.size()!=1) return; // existing periodic reconciliation remains the fallback
+                var target=targets.getFirst();
+                var run=target.run();
+                if (!allowed(run.workspace(),run.id())) return;
+                var result=links.syncConfirmedThreadsRow(run.workspace(),run.id(),target.importId(),target.sheetRow(),target.externalId(),target.publishedUrl());
+                if (result.conflicts()>0 || !result.errors().isEmpty()) {
+                    // Leave shared H/I/L scheduler's review policy intact; no retry of Meta publishing.
+                    log.warn("[THREADS WRITEBACK] Immediate row requires review job={} row={} conflicts={}",jobId,target.sheetRow(),result.conflicts());
+                } else {
+                    log.info("[THREADS WRITEBACK] Immediate job={} row={} written={} unchanged={}",jobId,target.sheetRow(),result.written(),result.unchanged());
+                }
+            });
+        } catch (RuntimeException failure) {
+            log.warn("[THREADS WRITEBACK] Immediate sync deferred job={} cause={}",jobId,failure.getClass().getSimpleName());
+        }
+    }
+
     private boolean exists(UUID w, UUID c) {
         return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM google_sheet_connections WHERE workspace_id=? AND id=?)", Boolean.class, w, c));
     }

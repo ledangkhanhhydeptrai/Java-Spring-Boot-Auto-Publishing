@@ -10,10 +10,10 @@ import java.util.*;
 public class ThreadsSheetAutoController {
     private final ThreadsSheetAutoService service;
     public ThreadsSheetAutoController(ThreadsSheetAutoService service){this.service=service;}
-    public record Request(String spreadsheetUrl,UUID threadsAccountId,boolean confirmStart){}
+    public record Request(String spreadsheetUrl,UUID threadsAccountId,boolean confirmStart,boolean allAccounts){}
     @GetMapping("/auto-targets") public List<ThreadsSheetAutoService.Target> targets(@PathVariable UUID workspaceId){return service.accounts(workspaceId);}
     @PostMapping("/start") public ThreadsSheetAutoService.Status start(@PathVariable UUID workspaceId,@RequestBody Request r){
-        if(r==null||!r.confirmStart())throw new ApiException(HttpStatus.BAD_REQUEST,"confirmStart=true bắt buộc");return service.start(workspaceId,r.spreadsheetUrl(),r.threadsAccountId());}
+        if(r==null||!r.confirmStart())throw new ApiException(HttpStatus.BAD_REQUEST,"confirmStart=true bắt buộc");return service.start(workspaceId,r.spreadsheetUrl(),r.threadsAccountId(),r.allAccounts());}
     @PostMapping("/auto-status") public ThreadsSheetAutoService.Status status(@PathVariable UUID workspaceId,@RequestBody Request r){return service.status(workspaceId,r==null?null:r.spreadsheetUrl());}
     @PostMapping("/auto-pause") public ThreadsSheetAutoService.Status pause(@PathVariable UUID workspaceId,@RequestBody Request r){return service.pause(workspaceId,r==null?null:r.spreadsheetUrl());}
 }

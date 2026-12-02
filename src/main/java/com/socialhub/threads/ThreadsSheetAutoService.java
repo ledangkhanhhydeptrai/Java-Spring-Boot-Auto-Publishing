@@ -70,8 +70,12 @@ public class ThreadsSheetAutoService {
 
     public record Status(String state, String message, boolean enabled, UUID runId, UUID accountId,
                          int scanned, int skipped, long created, long pending, long processing, long published,
-                         long permalinkSaved, long review) {
+                         long permalinkSaved, long review, List<AccountStatus> accountRuns) {
     }
+
+    public record AccountStatus(UUID runId, UUID accountId, String name, String state, String message,
+                                int scanned, int skipped, long created, long pending, long processing,
+                                long published, long permalinkSaved, long review) {}
 
     private record Run(UUID id, UUID workspace, UUID connection, UUID account, UUID actor, String state) {
     }
@@ -108,34 +112,46 @@ public class ThreadsSheetAutoService {
         return Boolean.TRUE.equals(db.queryForObject(sql, Boolean.class, args));
     }
 
-    public Status start(UUID w, String url, UUID account) {
+    public Status start(UUID w, String url, UUID account, boolean allAccounts) {
         access.admin(w);
-        if (!configured) throw conflict("Threads Sheet worker chưa bật hoặc publisher Threads cũ còn bật. Xem README.");
-        var choices = accounts(w);
-        UUID selected = account == null && choices.size() == 1 ? choices.getFirst().id() : account;
-        if (selected == null || choices.stream().noneMatch(a -> a.id().equals(selected)))
-            throw conflict("Chọn đúng tài khoản Threads CONNECTED còn hạn.");
+        if (!configured) throw conflict("Threads Sheet worker chưa bật hoặc publisher Threads cũ còn bật.");
+        if (allAccounts && account != null) throw conflict("Chọn tất cả hoặc một tài khoản, không chọn đồng thời.");
         UUID c = resolve(w, url);
         if (!links.status(w, c).canStart())
             throw conflict("Tab chưa liên kết import có quyền ghi link hoặc writeback cũ còn bật.");
-        // Do not silently switch account or adopt unrelated pre-existing jobs.
+        UUID actor = access.userId();
         tx.executeWithoutResult(t -> {
-            db.query("SELECT pg_advisory_xact_lock(hashtext(?))", (r, n) -> 1, "threads-sheet-auto:" + w);
-            var old = find(w, c, true);
-            if (old != null && !old.account().equals(selected))
-                throw conflict("Tab đã gắn tài khoản Threads khác. Không tự đổi đích.");
-            if (exists("SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_runs WHERE account_id=? AND connection_id<>? AND state IN ('QUEUED','PREPARING','RUNNING'))", selected, c))
-                throw conflict("Tài khoản đang chạy tab khác.");
-            if (old == null)
-                db.update("INSERT INTO threads_sheet_auto_runs(workspace_id,connection_id,account_id,actor_id,state,message) VALUES (?,?,?,?,'QUEUED','Đã nhận yêu cầu')", w, c, selected, access.userId());
-            else if (Set.of("PAUSED", "FAILED", "COMPLETED").contains(old.state()))
-                db.update("UPDATE threads_sheet_auto_runs SET actor_id=?,state='QUEUED',message='Đã nhận yêu cầu; kiểm tra job đã lưu',updated_at=now() WHERE id=?", access.userId(), old.id());
+            lockWorkspace(w);
+            var choices = accounts(w);
+            var selected = allAccounts ? choices : choices.stream()
+                    .filter(a -> account == null ? choices.size() == 1 : account.equals(a.id())).toList();
+            if (selected.isEmpty()) throw conflict("Không có tài khoản Threads đủ điều kiện.");
+            int accepted = 0;
+            for (var target : selected) {
+                if (exists("SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_runs WHERE account_id=? AND connection_id<>? AND state IN ('QUEUED','PREPARING','RUNNING'))", target.id(), c)) {
+                    if (!allAccounts) throw conflict("Tài khoản đang chạy tab khác.");
+                    continue;
+                }
+                db.update("""
+                        INSERT INTO threads_sheet_auto_runs(workspace_id,connection_id,account_id,actor_id,state,message)
+                        VALUES (?,?,?,?,'QUEUED','Đã nhận yêu cầu')
+                        ON CONFLICT (workspace_id,connection_id,account_id) DO UPDATE
+                        SET actor_id=EXCLUDED.actor_id,state='QUEUED',message='Đã nhận yêu cầu; kiểm tra job đã lưu',updated_at=now()
+                        WHERE threads_sheet_auto_runs.state IN ('PAUSED','FAILED','COMPLETED')
+                        """, w,c,target.id(),actor);
+                accepted++;
+            }
+            if (accepted == 0) throw conflict("Tất cả tài khoản đủ điều kiện đang chạy tab khác.");
         });
         return status(w, url);
     }
 
-    private Run find(UUID w, UUID c, boolean lock) {
-        var list = db.query("SELECT id,workspace_id,connection_id,account_id,actor_id,state FROM threads_sheet_auto_runs WHERE workspace_id=? AND connection_id=?" + (lock ? " FOR UPDATE" : ""), ThreadsSheetAutoService::run, w, c);
+    private void lockWorkspace(UUID w) {
+        db.query("SELECT pg_advisory_xact_lock(hashtext(?))", (r,n)->1, "threads-sheet-auto:" + w);
+    }
+
+    private Run findRun(UUID id) {
+        var list = db.query("SELECT id,workspace_id,connection_id,account_id,actor_id,state FROM threads_sheet_auto_runs WHERE id=? FOR UPDATE", ThreadsSheetAutoService::run, id);
         return list.isEmpty() ? null : list.getFirst();
     }
 
@@ -147,14 +163,30 @@ public class ThreadsSheetAutoService {
         access.admin(w);
         UUID c = resolve(w, url);
         var rows = db.query("""
-                SELECT r.state,r.message,r.id,r.account_id,r.scanned,r.skipped,count(j.id),
+                SELECT r.id,r.account_id,a.display_name,r.state,r.message,r.scanned,r.skipped,count(j.id),
                   count(j.id) FILTER(WHERE j.status='PENDING'),count(j.id) FILTER(WHERE j.status='PROCESSING'),
                   count(j.id) FILTER(WHERE j.status='PUBLISHED'),count(j.id) FILTER(WHERE j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NOT NULL),
                   count(j.id) FILTER(WHERE j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now())) OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at) OR (j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL))
-                FROM threads_sheet_auto_runs r LEFT JOIN threads_sheet_auto_jobs m ON m.run_id=r.id LEFT JOIN publishing_jobs j ON j.id=m.job_id
-                WHERE r.workspace_id=? AND r.connection_id=? GROUP BY r.id
-                """, (r, n) -> new Status(r.getString(1), r.getString(2), configured && "RUNNING".equals(r.getString(1)), r.getObject(3, UUID.class), r.getObject(4, UUID.class), r.getInt(5), r.getInt(6), r.getLong(7), r.getLong(8), r.getLong(9), r.getLong(10), r.getLong(11), r.getLong(12)), w, c);
-        return rows.isEmpty() ? new Status("IDLE", "Chưa bắt đầu", false, null, null, 0, 0, 0, 0, 0, 0, 0, 0) : rows.getFirst();
+                FROM threads_sheet_auto_runs r JOIN social_accounts a ON a.id=r.account_id AND a.workspace_id=r.workspace_id
+                LEFT JOIN threads_sheet_auto_jobs m ON m.run_id=r.id LEFT JOIN publishing_jobs j ON j.id=m.job_id
+                WHERE r.workspace_id=? AND r.connection_id=? GROUP BY r.id,a.display_name ORDER BY a.display_name,r.account_id
+                """, (r,n)->new AccountStatus(r.getObject(1,UUID.class),r.getObject(2,UUID.class),r.getString(3),r.getString(4),r.getString(5),r.getInt(6),r.getInt(7),r.getLong(8),r.getLong(9),r.getLong(10),r.getLong(11),r.getLong(12),r.getLong(13)),w,c);
+        if (rows.isEmpty()) return new Status("IDLE","Chưa bắt đầu",false,null,null,0,0,0,0,0,0,0,0,List.of());
+        String state = List.of("PREPARING","QUEUED","RUNNING","FAILED","PAUSED","COMPLETED").stream()
+                .filter(st -> rows.stream().anyMatch(x -> st.equals(x.state()))).findFirst().orElse("FAILED");
+        int scanned = rows.stream().mapToInt(AccountStatus::scanned).max().orElse(0);
+        long created = rows.stream().mapToLong(AccountStatus::created).sum();
+        long pending = rows.stream().mapToLong(AccountStatus::pending).sum();
+        long processing = rows.stream().mapToLong(AccountStatus::processing).sum();
+        long published = rows.stream().mapToLong(AccountStatus::published).sum();
+        long saved = rows.stream().mapToLong(AccountStatus::permalinkSaved).sum();
+        long review = rows.stream().mapToLong(AccountStatus::review).sum();
+        long failed = rows.stream().filter(x -> "FAILED".equals(x.state())).count();
+        String message = rows.size()+" tài khoản có run; "+failed+" cần đối soát. Xem trạng thái từng tài khoản.";
+        if (rows.size()==1) message=rows.getFirst().message();
+        return new Status(state,message,configured && Set.of("QUEUED","PREPARING","RUNNING").contains(state),
+                rows.size()==1?rows.getFirst().runId():null,rows.size()==1?rows.getFirst().accountId():null,
+                scanned,(int)Math.max(0,scanned-created),created,pending,processing,published,saved,review,List.copyOf(rows));
     }
 
     public Status pause(UUID w, String url) {
@@ -242,6 +274,7 @@ public class ThreadsSheetAutoService {
                 var result = publisher.publishScheduledSheet(d.job(), new ThreadsPublishingService.SheetSnapshot(d.imported(), r.connection(), d.row(), d.hash(), r.account(), d.content(), d.mediaHash()), r.id());
                 if (!"PUBLISHED".equals(result.status()) || result.publishedUrl() == null || result.publishedUrl().isBlank())
                     throw conflict("Kết quả gửi Threads cần đối soát; không tự gửi lại.");
+                links.syncPublishedThreadsJob(d.job());
                 return;
             }
             update(r, "PREPARING", "Đang đọc Sheet và kiểm tra Post đã liên kết.");
@@ -262,7 +295,8 @@ public class ThreadsSheetAutoService {
     }
 
     private void prepare(Run r, int scanned) {
-        var current = find(r.workspace(), r.connection(), true);
+        lockWorkspace(r.workspace());
+        var current = findRun(r.id());
         if (current == null || !"PREPARING".equals(current.state())) return;
         // Only use exact, unique, approved Post matches. H must be blank; D/E and F must match stored data.
         var candidates = db.query("""
@@ -283,6 +317,8 @@ public class ThreadsSheetAutoService {
                   AND l.approval_status='APPROVED' AND l.status IN ('READY','SCHEDULED') AND coalesce(l.processing_status,'') NOT LIKE 'SKIPPED_%'
                   AND NOT EXISTS(SELECT 1 FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id JOIN posts p ON p.id=j.post_id WHERE p.workspace_id=? AND p.content=s.content AND a.platform='THREADS')
                   AND NOT EXISTS(SELECT 1 FROM posts p WHERE p.workspace_id=? AND p.content=s.content AND p.id<>l.post_id)
+                  AND NOT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN threads_sheet_auto_runs rr ON rr.id=m.run_id
+                        WHERE rr.connection_id=s.connection_id AND m.source_row=s.source_row_number)
                   AND ARRAY(SELECT btrim(replace(u.url,chr(13),'')) FROM unnest(string_to_array(concat_ws(chr(10),s.image_1,s.image_2),chr(10))) WITH ORDINALITY AS u(url,pos) WHERE nullif(btrim(replace(u.url,chr(13),'')),'') IS NOT NULL ORDER BY u.pos)
                     = ARRAY(SELECT btrim(m.public_url) FROM post_media m WHERE m.post_id=l.post_id ORDER BY m.display_order,m.id)
                   AND NOT EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=l.post_id AND (m.public_url IS NULL OR m.media_type IS NULL OR NOT ((m.media_type='IMAGE' AND m.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/image/upload/[^?#]+([?][^#]*)?$') OR (m.media_type IN ('VIDEO','REEL') AND m.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/video/upload/[^?#]+([?][^#]*)?$'))))
@@ -291,14 +327,25 @@ public class ThreadsSheetAutoService {
                 ORDER BY s.source_row_number
                 """, (rs, n) -> new Candidate(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getInt(3), rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7), rs.getObject(8, LocalDate.class), rs.getObject(9, LocalTime.class)), r.workspace(), r.connection(), r.connection(), r.workspace(), r.workspace());
         var valid = candidates.stream().filter(ThreadsSheetAutoService::dateMatches).toList();
+        // Deterministic partition of Sheet row numbers among active accounts. Existing
+        // jobs remain owned by their original run even if another account fails.
+        var activeAccounts = db.query("""
+                SELECT r.account_id FROM threads_sheet_auto_runs r JOIN social_accounts a ON a.id=r.account_id
+                WHERE r.workspace_id=? AND r.connection_id=? AND r.state IN ('QUEUED','PREPARING','RUNNING')
+                  AND a.workspace_id=r.workspace_id AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
+                ORDER BY r.account_id
+                """,(rs,n)->rs.getObject(1,UUID.class),r.workspace(),r.connection());
+        int shard=activeAccounts.indexOf(r.account());
+        if (shard<0) throw conflict("Tài khoản không còn đủ điều kiện.");
+        var owned = valid.stream().filter(c -> Math.floorMod(c.row()-2,activeAccounts.size())==shard).toList();
         long previous = db.queryForObject("SELECT count(*) FROM threads_sheet_auto_jobs WHERE run_id=?", Long.class, r.id());
         int skipped = (int) Math.max(0, scanned - valid.size() - previous);
         db.update("UPDATE threads_sheet_auto_runs SET scanned=?,skipped=? WHERE id=?", scanned, skipped, r.id());
-        if (valid.isEmpty()) {
-            update(r, previous > 0 ? "COMPLETED" : "FAILED", "Không còn dòng mới đủ điều kiện. Đã đọc " + scanned + ", job đã tạo " + previous + ", dòng chưa chọn " + skipped + ". Kiểm tra liên kết, duyệt, ngày F, media, H và job đã có.");
+        if (owned.isEmpty()) {
+            update(r, valid.isEmpty() && previous==0 && activeAccounts.size()==1 ? "FAILED" : "COMPLETED", "Không còn dòng mới đủ điều kiện. Đã đọc " + scanned + ", job đã tạo " + previous + ", dòng chưa chọn " + skipped + ". Kiểm tra liên kết, duyệt, ngày F, media, H và job đã có.");
             return;
         }
-        var selected = valid.stream().limit(LIMIT).toList();
+        var selected = owned.stream().limit(LIMIT).toList();
         var ids = selected.stream().map(Candidate::imported).distinct().sorted().toList();
         Set<UUID> allowed = new HashSet<>();
         selected.forEach(x -> allowed.add(x.post()));
