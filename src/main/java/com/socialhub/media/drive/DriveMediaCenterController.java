@@ -1,0 +1,19 @@
+package com.socialhub.media.drive;
+
+import org.springframework.web.bind.annotation.*;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/workspaces/{workspaceId}/drive-media")
+public class DriveMediaCenterController {
+    private final DriveMediaCenterService service;
+    public DriveMediaCenterController(DriveMediaCenterService service){this.service=service;}
+    @PostMapping("/preview")
+    public DriveMediaCenterService.Result preview(@PathVariable UUID workspaceId,@RequestBody DriveMediaCenterService.Request request){return service.direct(workspaceId,request,false);}
+    @PostMapping("/convert")
+    public DriveMediaCenterService.Result convert(@PathVariable UUID workspaceId,@RequestBody DriveMediaCenterService.Request request){return service.direct(workspaceId,request,true);}
+    @PostMapping("/sheet/{connectionId}/rows/{row}/preview")
+    public DriveMediaCenterService.Result previewRow(@PathVariable UUID workspaceId,@PathVariable UUID connectionId,@PathVariable int row,@RequestBody DriveMediaCenterService.RowRequest request){return service.sheetRow(workspaceId,connectionId,row,request,false);}
+    @PostMapping("/sheet/{connectionId}/rows/{row}/convert")
+    public DriveMediaCenterService.Result convertRow(@PathVariable UUID workspaceId,@PathVariable UUID connectionId,@PathVariable int row,@RequestBody DriveMediaCenterService.RowRequest request){return service.sheetRow(workspaceId,connectionId,row,request,true);}
+}
