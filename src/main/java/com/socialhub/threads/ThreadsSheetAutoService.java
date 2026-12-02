@@ -75,7 +75,8 @@ public class ThreadsSheetAutoService {
 
     public record AccountStatus(UUID runId, UUID accountId, String name, String state, String message,
                                 int scanned, int skipped, long created, long pending, long processing,
-                                long published, long permalinkSaved, long review) {}
+                                long published, long permalinkSaved, long review) {
+    }
 
     private record Run(UUID id, UUID workspace, UUID connection, UUID account, UUID actor, String state) {
     }
@@ -138,7 +139,7 @@ public class ThreadsSheetAutoService {
                         ON CONFLICT (workspace_id,connection_id,account_id) DO UPDATE
                         SET actor_id=EXCLUDED.actor_id,state='QUEUED',message='Đã nhận yêu cầu; kiểm tra job đã lưu',updated_at=now()
                         WHERE threads_sheet_auto_runs.state IN ('PAUSED','FAILED','COMPLETED')
-                        """, w,c,target.id(),actor);
+                        """, w, c, target.id(), actor);
                 accepted++;
             }
             if (accepted == 0) throw conflict("Tất cả tài khoản đủ điều kiện đang chạy tab khác.");
@@ -147,7 +148,7 @@ public class ThreadsSheetAutoService {
     }
 
     private void lockWorkspace(UUID w) {
-        db.query("SELECT pg_advisory_xact_lock(hashtext(?))", (r,n)->1, "threads-sheet-auto:" + w);
+        db.query("SELECT pg_advisory_xact_lock(hashtext(?))", (r, n) -> 1, "threads-sheet-auto:" + w);
     }
 
     private Run findRun(UUID id) {
@@ -170,9 +171,10 @@ public class ThreadsSheetAutoService {
                 FROM threads_sheet_auto_runs r JOIN social_accounts a ON a.id=r.account_id AND a.workspace_id=r.workspace_id
                 LEFT JOIN threads_sheet_auto_jobs m ON m.run_id=r.id LEFT JOIN publishing_jobs j ON j.id=m.job_id
                 WHERE r.workspace_id=? AND r.connection_id=? GROUP BY r.id,a.display_name ORDER BY a.display_name,r.account_id
-                """, (r,n)->new AccountStatus(r.getObject(1,UUID.class),r.getObject(2,UUID.class),r.getString(3),r.getString(4),r.getString(5),r.getInt(6),r.getInt(7),r.getLong(8),r.getLong(9),r.getLong(10),r.getLong(11),r.getLong(12),r.getLong(13)),w,c);
-        if (rows.isEmpty()) return new Status("IDLE","Chưa bắt đầu",false,null,null,0,0,0,0,0,0,0,0,List.of());
-        String state = List.of("PREPARING","QUEUED","RUNNING","FAILED","PAUSED","COMPLETED").stream()
+                """, (r, n) -> new AccountStatus(r.getObject(1, UUID.class), r.getObject(2, UUID.class), r.getString(3), r.getString(4), r.getString(5), r.getInt(6), r.getInt(7), r.getLong(8), r.getLong(9), r.getLong(10), r.getLong(11), r.getLong(12), r.getLong(13)), w, c);
+        if (rows.isEmpty())
+            return new Status("IDLE", "Chưa bắt đầu", false, null, null, 0, 0, 0, 0, 0, 0, 0, 0, List.of());
+        String state = List.of("PREPARING", "QUEUED", "RUNNING", "FAILED", "PAUSED", "COMPLETED").stream()
                 .filter(st -> rows.stream().anyMatch(x -> st.equals(x.state()))).findFirst().orElse("FAILED");
         int scanned = rows.stream().mapToInt(AccountStatus::scanned).max().orElse(0);
         long created = rows.stream().mapToLong(AccountStatus::created).sum();
@@ -182,11 +184,11 @@ public class ThreadsSheetAutoService {
         long saved = rows.stream().mapToLong(AccountStatus::permalinkSaved).sum();
         long review = rows.stream().mapToLong(AccountStatus::review).sum();
         long failed = rows.stream().filter(x -> "FAILED".equals(x.state())).count();
-        String message = rows.size()+" tài khoản có run; "+failed+" cần đối soát. Xem trạng thái từng tài khoản.";
-        if (rows.size()==1) message=rows.getFirst().message();
-        return new Status(state,message,configured && Set.of("QUEUED","PREPARING","RUNNING").contains(state),
-                rows.size()==1?rows.getFirst().runId():null,rows.size()==1?rows.getFirst().accountId():null,
-                scanned,(int)Math.max(0,scanned-created),created,pending,processing,published,saved,review,List.copyOf(rows));
+        String message = rows.size() + " tài khoản có run; " + failed + " cần đối soát. Xem trạng thái từng tài khoản.";
+        if (rows.size() == 1) message = rows.getFirst().message();
+        return new Status(state, message, configured && Set.of("QUEUED", "PREPARING", "RUNNING").contains(state),
+                rows.size() == 1 ? rows.getFirst().runId() : null, rows.size() == 1 ? rows.getFirst().accountId() : null,
+                scanned, (int) Math.max(0, scanned - created), created, pending, processing, published, saved, review, List.copyOf(rows));
     }
 
     public Status pause(UUID w, String url) {
@@ -327,22 +329,23 @@ public class ThreadsSheetAutoService {
                 ORDER BY s.source_row_number
                 """, (rs, n) -> new Candidate(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getInt(3), rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7), rs.getObject(8, LocalDate.class), rs.getObject(9, LocalTime.class)), r.workspace(), r.connection(), r.connection(), r.workspace(), r.workspace());
         var valid = candidates.stream().filter(ThreadsSheetAutoService::dateMatches).toList();
-        // Deterministic partition of Sheet row numbers among active accounts. Existing
-        // jobs remain owned by their original run even if another account fails.
-        var activeAccounts = db.query("""
-                SELECT r.account_id FROM threads_sheet_auto_runs r JOIN social_accounts a ON a.id=r.account_id
+        // Rebalance only unassigned, eligible rows. Persisted jobs are never moved.
+        var loads = db.query("""
+                SELECT r.account_id,count(m.job_id) AS assigned_jobs
+                FROM threads_sheet_auto_runs r JOIN social_accounts a ON a.id=r.account_id
+                LEFT JOIN threads_sheet_auto_jobs m ON m.run_id=r.id
                 WHERE r.workspace_id=? AND r.connection_id=? AND r.state IN ('QUEUED','PREPARING','RUNNING')
                   AND a.workspace_id=r.workspace_id AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
-                ORDER BY r.account_id
-                """,(rs,n)->rs.getObject(1,UUID.class),r.workspace(),r.connection());
-        int shard=activeAccounts.indexOf(r.account());
-        if (shard<0) throw conflict("Tài khoản không còn đủ điều kiện.");
-        var owned = valid.stream().filter(c -> Math.floorMod(c.row()-2,activeAccounts.size())==shard).toList();
+                GROUP BY r.account_id ORDER BY r.account_id
+                """, (rs, n) -> new AccountLoad(rs.getObject(1, UUID.class), rs.getLong(2)), r.workspace(), r.connection());
+        if (loads.stream().noneMatch(a -> a.account().equals(r.account())))
+            throw conflict("Tài khoản không còn đủ điều kiện.");
+        var owned = allocateFor(valid, loads, r.account());
         long previous = db.queryForObject("SELECT count(*) FROM threads_sheet_auto_jobs WHERE run_id=?", Long.class, r.id());
         int skipped = (int) Math.max(0, scanned - valid.size() - previous);
         db.update("UPDATE threads_sheet_auto_runs SET scanned=?,skipped=? WHERE id=?", scanned, skipped, r.id());
         if (owned.isEmpty()) {
-            update(r, valid.isEmpty() && previous==0 && activeAccounts.size()==1 ? "FAILED" : "COMPLETED", "Không còn dòng mới đủ điều kiện. Đã đọc " + scanned + ", job đã tạo " + previous + ", dòng chưa chọn " + skipped + ". Kiểm tra liên kết, duyệt, ngày F, media, H và job đã có.");
+            update(r, valid.isEmpty() && previous == 0 && loads.size() == 1 ? "FAILED" : "COMPLETED", "Không còn dòng mới đủ điều kiện. Đã đọc " + scanned + ", job đã tạo " + previous + ", dòng chưa chọn " + skipped + ". Kiểm tra liên kết, duyệt, ngày F, media, H và job đã có.");
             return;
         }
         var selected = owned.stream().limit(LIMIT).toList();
@@ -368,6 +371,33 @@ public class ThreadsSheetAutoService {
             }
         if (!links.status(r.workspace(), r.connection()).enabled()) links.set(r.workspace(), r.connection(), true);
         update(r, "RUNNING", "Đã tạo " + confirmed.created() + " job trong đợt; " + confirmed.blocked() + " dòng bị chặn lịch. Worker chỉ gửi job của tab này khi đến giờ.");
+    }
+
+    private record AccountLoad(UUID account, long existing) {
+    }
+
+    private record AllocationSlot(UUID account, long existing, int planned) {
+    }
+
+    /**
+     * Assign eligible candidates in source order to the least-loaded participating account.
+     * The caller holds the workspace transaction lock; only its selected rows are persisted.
+     * Other proposed assignments are recalculated from committed jobs on the next prepare.
+     */
+    private static List<Candidate> allocateFor(List<Candidate> valid, List<AccountLoad> loads, UUID account) {
+        var queue = new PriorityQueue<AllocationSlot>(Comparator
+                .comparingLong((AllocationSlot a) -> a.existing() + a.planned())
+                .thenComparing(AllocationSlot::account));
+        for (var load : loads) queue.add(new AllocationSlot(load.account(), load.existing(), 0));
+        var selected = new ArrayList<Candidate>();
+        for (var candidate : valid) {
+            if (queue.isEmpty()) break;
+            var slot = queue.remove();
+            if (slot.account().equals(account)) selected.add(candidate);
+            if (slot.planned() + 1 < LIMIT)
+                queue.add(new AllocationSlot(slot.account(), slot.existing(), slot.planned() + 1));
+        }
+        return List.copyOf(selected);
     }
 
     private static boolean dateMatches(Candidate c) {
