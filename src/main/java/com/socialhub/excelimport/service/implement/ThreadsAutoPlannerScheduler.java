@@ -45,37 +45,40 @@ public class ThreadsAutoPlannerScheduler {
 
     @Scheduled(fixedDelayString = "${app.threads.auto-planner.poll-ms:60000}")
     public void poll() {
-        if (!workerEnabled || !busy.compareAndSet(false, true)) return;
-        try {
-            // One due setting per poll. Claim commits before the external work;
-            // a crash cannot endlessly replay the same setting in a hot loop.
-            List<Plan> claimed = db.query("""
-                UPDATE threads_auto_planner_settings t
-                   SET next_run_at = now() + make_interval(mins => t.poll_minutes),
-                       last_run_at = now(), updated_at = now()
-                 WHERE t.id = (
-                   SELECT id FROM threads_auto_planner_settings
-                   WHERE enabled = TRUE AND next_run_at <= now()
-                   ORDER BY next_run_at, id
-                   FOR UPDATE SKIP LOCKED LIMIT 1
-                 )
-                RETURNING t.id, t.workspace_id, t.import_id, t.threads_account_id,
-                          t.operator_id, t.from_row, t.to_row, t.max_rows_per_run,
-                          t.interval_minutes, t.start_delay_minutes
-                """, (rs, i) -> new Plan(
-                    rs.getObject("id", UUID.class),
-                    rs.getObject("workspace_id", UUID.class),
-                    rs.getObject("import_id", UUID.class),
-                    rs.getObject("threads_account_id", UUID.class),
-                    rs.getObject("operator_id", UUID.class),
-                    rs.getInt("from_row"), rs.getInt("to_row"),
-                    rs.getInt("max_rows_per_run"), rs.getInt("interval_minutes"),
-                    rs.getInt("start_delay_minutes")));
-            if (!claimed.isEmpty()) runOne(claimed.getFirst());
-        } catch (RuntimeException ex) {
-            log.error("[THREADS AUTO] Poll failed", ex);
-        } finally {
-            busy.set(false);
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!workerEnabled || !busy.compareAndSet(false, true)) return;
+            try {
+                // One due setting per poll. Claim commits before the external work;
+                // a crash cannot endlessly replay the same setting in a hot loop.
+                List<Plan> claimed = db.query("""
+                    UPDATE threads_auto_planner_settings t
+                       SET next_run_at = now() + make_interval(mins => t.poll_minutes),
+                           last_run_at = now(), updated_at = now()
+                     WHERE t.id = (
+                       SELECT id FROM threads_auto_planner_settings
+                       WHERE enabled = TRUE AND next_run_at <= now()
+                       ORDER BY next_run_at, id
+                       FOR UPDATE SKIP LOCKED LIMIT 1
+                     )
+                    RETURNING t.id, t.workspace_id, t.import_id, t.threads_account_id,
+                              t.operator_id, t.from_row, t.to_row, t.max_rows_per_run,
+                              t.interval_minutes, t.start_delay_minutes
+                    """, (rs, i) -> new Plan(
+                        rs.getObject("id", UUID.class),
+                        rs.getObject("workspace_id", UUID.class),
+                        rs.getObject("import_id", UUID.class),
+                        rs.getObject("threads_account_id", UUID.class),
+                        rs.getObject("operator_id", UUID.class),
+                        rs.getInt("from_row"), rs.getInt("to_row"),
+                        rs.getInt("max_rows_per_run"), rs.getInt("interval_minutes"),
+                        rs.getInt("start_delay_minutes")));
+                if (!claimed.isEmpty()) runOne(claimed.getFirst());
+            } catch (RuntimeException ex) {
+                log.error("[THREADS AUTO] Poll failed", ex);
+            } finally {
+                busy.set(false);
+            }
         }
     }
 

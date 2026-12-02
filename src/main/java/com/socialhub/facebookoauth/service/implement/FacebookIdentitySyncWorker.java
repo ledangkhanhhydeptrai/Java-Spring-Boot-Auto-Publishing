@@ -30,7 +30,9 @@ public class FacebookIdentitySyncWorker implements SmartLifecycle {
             return t;
         });
         executor.scheduleWithFixedDelay(() -> {
-            try {
+            try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+                if (maintenanceLease == null) return;
+               
                 queue.processOne();
             } catch (RuntimeException ex) {
                 org.slf4j.LoggerFactory.getLogger(getClass()).warn("Facebook identity sync queue could not complete an item.");

@@ -22,7 +22,9 @@ public class FacebookIdentityHealthScheduler implements SmartLifecycle {
             Thread t = new Thread(r, "facebook-identity-health"); t.setDaemon(true); return t;
         });
         executor.scheduleWithFixedDelay(() -> {
-            try { identities.checkDue(Math.max(1, Math.min(batch, 50)), Math.max(5, interval)); }
+            try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+                if (maintenanceLease == null) return;
+                identities.checkDue(Math.max(1, Math.min(batch, 50)), Math.max(5, interval)); }
             catch (RuntimeException ex) {
                 org.slf4j.LoggerFactory.getLogger(getClass()).warn("Facebook health scan could not complete.");
             }

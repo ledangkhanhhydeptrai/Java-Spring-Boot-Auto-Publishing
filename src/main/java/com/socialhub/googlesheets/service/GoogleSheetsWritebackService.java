@@ -139,61 +139,64 @@ public class GoogleSheetsWritebackService {
     @Scheduled(fixedDelayString = "${app.google-sheets.writeback-delay-ms:300000}",
             initialDelayString = "${app.google-sheets.writeback-initial-delay-ms:60000}")
     public void scheduled() {
-        if (!workerEnabled) return;
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!workerEnabled) return;
 
-        // BOTH the link and its connection must be opted in. Composite FKs from V30
-        // guarantee that connection and import are in the same workspace.
-        List<EnabledLink> links = db.query("""
-                SELECT DISTINCT l.connection_id, l.workspace_id
-                FROM google_sheet_import_links l
-                JOIN google_sheet_connections c
-                  ON c.id = l.connection_id AND c.workspace_id = l.workspace_id
-                JOIN excel_imports e
-                  ON e.id = l.import_id AND e.workspace_id = l.workspace_id
-                WHERE l.enabled = TRUE
-                  AND c.writeback_enabled = TRUE
-                  AND c.sync_status = 'SYNCED'
-                  AND e.social_account_id IS NOT NULL
-                ORDER BY l.connection_id, l.workspace_id
-                """, (rs, n) -> new EnabledLink(
-                rs.getObject("connection_id", UUID.class),
-                rs.getObject("workspace_id", UUID.class)));
+            // BOTH the link and its connection must be opted in. Composite FKs from V30
+            // guarantee that connection and import are in the same workspace.
+            List<EnabledLink> links = db.query("""
+                    SELECT DISTINCT l.connection_id, l.workspace_id
+                    FROM google_sheet_import_links l
+                    JOIN google_sheet_connections c
+                      ON c.id = l.connection_id AND c.workspace_id = l.workspace_id
+                    JOIN excel_imports e
+                      ON e.id = l.import_id AND e.workspace_id = l.workspace_id
+                    WHERE l.enabled = TRUE
+                      AND c.writeback_enabled = TRUE
+                      AND c.sync_status = 'SYNCED'
+                      AND e.social_account_id IS NOT NULL
+                    ORDER BY l.connection_id, l.workspace_id
+                    """, (rs, n) -> new EnabledLink(
+                    rs.getObject("connection_id", UUID.class),
+                    rs.getObject("workspace_id", UUID.class)));
 
-        lastAttemptedRows.keySet().retainAll(links);
-        if (links.isEmpty()) return;
-        int budget = Math.max(1, Math.min(BATCH_LIMIT, maxRowsPerPoll));
-        int start = Math.floorMod(nextLinkIndex, links.size());
-        nextLinkIndex = (start + 1) % links.size();
+            lastAttemptedRows.keySet().retainAll(links);
+            if (links.isEmpty()) return;
+            int budget = Math.max(1, Math.min(BATCH_LIMIT, maxRowsPerPoll));
+            int start = Math.floorMod(nextLinkIndex, links.size());
+            nextLinkIndex = (start + 1) % links.size();
 
-        for (int n = 0; n < links.size() && budget > 0; n++) {
-            EnabledLink link = links.get((start + n) % links.size());
-            try {
-                Connection c = connection(link.workspaceId(), link.connectionId());
-                // Same verified mapping for scheduled and manual writeback.
-                List<Candidate> pending = pendingCandidates(c);
-                if (pending.isEmpty()) continue;
-                // Rotate even when a row conflicts, so later rows are not starved.
-                int lastRow = lastAttemptedRows.getOrDefault(link, 1);
-                int offset = 0;
-                while (offset < pending.size() && pending.get(offset).row() <= lastRow) offset++;
-                int count = Math.min(budget, pending.size());
-                List<Candidate> batch = new ArrayList<>(count);
-                for (int i = 0; i < count; i++) {
-                    batch.add(pending.get((offset + i) % pending.size()));
+            for (int n = 0; n < links.size() && budget > 0; n++) {
+                EnabledLink link = links.get((start + n) % links.size());
+                try {
+                    Connection c = connection(link.workspaceId(), link.connectionId());
+                    // Same verified mapping for scheduled and manual writeback.
+                    List<Candidate> pending = pendingCandidates(c);
+                    if (pending.isEmpty()) continue;
+                    // Rotate even when a row conflicts, so later rows are not starved.
+                    int lastRow = lastAttemptedRows.getOrDefault(link, 1);
+                    int offset = 0;
+                    while (offset < pending.size() && pending.get(offset).row() <= lastRow) offset++;
+                    int count = Math.min(budget, pending.size());
+                    List<Candidate> batch = new ArrayList<>(count);
+                    for (int i = 0; i < count; i++) {
+                        batch.add(pending.get((offset + i) % pending.size()));
+                    }
+                    lastAttemptedRows.put(link, batch.getLast().row());
+                    budget -= count;
+                    Report report = executeCandidates(c, batch, count, "ALL", false);
+                    log.info("[SHEETS WRITEBACK] connection={} pendingRows={} attempted={} written={} unchanged={} conflicts={}",
+                            link.connectionId(), pending.size(), count,
+                            report.written(), report.unchanged(), report.conflicts());
+                    if (!report.errors().isEmpty()) {
+                        log.warn("[SHEETS WRITEBACK] connection={} errors={}",
+                                link.connectionId(), report.errors());
+                    }
+                } catch (Exception ex) {
+                    log.warn("[SHEETS WRITEBACK] connection={} error={}",
+                            link.connectionId(), ex.getMessage(), ex);
                 }
-                lastAttemptedRows.put(link, batch.getLast().row());
-                budget -= count;
-                Report report = executeCandidates(c, batch, count, "ALL", false);
-                log.info("[SHEETS WRITEBACK] connection={} pendingRows={} attempted={} written={} unchanged={} conflicts={}",
-                        link.connectionId(), pending.size(), count,
-                        report.written(), report.unchanged(), report.conflicts());
-                if (!report.errors().isEmpty()) {
-                    log.warn("[SHEETS WRITEBACK] connection={} errors={}",
-                            link.connectionId(), report.errors());
-                }
-            } catch (Exception ex) {
-                log.warn("[SHEETS WRITEBACK] connection={} error={}",
-                        link.connectionId(), ex.getMessage(), ex);
             }
         }
     }

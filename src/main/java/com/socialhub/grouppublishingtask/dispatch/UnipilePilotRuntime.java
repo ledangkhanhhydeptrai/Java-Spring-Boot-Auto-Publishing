@@ -75,19 +75,23 @@ public class UnipilePilotRuntime {
 
     @Scheduled(initialDelayString = "${app.group.unipile-pilot.initial-delay-ms:15000}", fixedDelayString = "${app.group.unipile-pilot.poll-ms:30000}")
     public void tick() {
-        if (worker.isShutdown() || !busy.compareAndSet(false, true)) return;
-        try {
-            worker.execute(() -> {
-                try {
-                    cycle();
-                } catch (RuntimeException ex) {
-                    log.warn("[UNIPILE PILOT] Cycle blocked: {}", ex.getClass().getSimpleName());
-                } finally {
-                    busy.set(false);
-                }
-            });
-        } catch (RuntimeException rejected) {
-            busy.set(false);
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (worker.isShutdown() || !busy.compareAndSet(false, true)) return;
+            try {
+                worker.execute(() -> {
+                    try (var taskLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+                        if (taskLease == null) return;
+                        cycle();
+                    } catch (RuntimeException ex) {
+                        log.warn("[UNIPILE PILOT] Cycle blocked: {}", ex.getClass().getSimpleName());
+                    } finally {
+                        busy.set(false);
+                    }
+                });
+            } catch (RuntimeException rejected) {
+                busy.set(false);
+            }
         }
     }
 
@@ -118,14 +122,16 @@ public class UnipilePilotRuntime {
             container.setMaxConcurrentConsumers(1);
             container.setPrefetchCount(1);
             container.setMessageListener((org.springframework.amqp.core.MessageListener) message -> {
-                final GroupDispatchEnvelope e;
-                try {
-                    e = GroupDispatchEnvelope.decode(message.getBody());
-                } catch (RuntimeException invalid) {
-                    throw new AmqpRejectAndDontRequeueException("Invalid pilot envelope", invalid);
+                try (var maintenanceLease = com.socialhub.maintenance.MaintenanceRabbitGuard.enter()) {
+                    final GroupDispatchEnvelope e;
+                    try {
+                        e = GroupDispatchEnvelope.decode(message.getBody());
+                    } catch (RuntimeException invalid) {
+                        throw new AmqpRejectAndDontRequeueException("Invalid pilot envelope", invalid);
+                    }
+                    if (!publisher.matches(e)) throw new AmqpRejectAndDontRequeueException("Outside exact pilot scope");
+                    delegate.onMessage(message);
                 }
-                if (!publisher.matches(e)) throw new AmqpRejectAndDontRequeueException("Outside exact pilot scope");
-                delegate.onMessage(message);
             });
             container.afterPropertiesSet();
             container.start();

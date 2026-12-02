@@ -89,108 +89,111 @@ public class FacebookReelVerificationWorker {
                     "${app.facebook.reels-verify-poll-ms:60000}"
     )
     public void reconcile() {
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
 
-        log.info(
-                "[REEL VERIFY] Scheduler tick | enabled={} | publisherEnabled={} | mode={}",
-                enabled,
-                publisherEnabled,
-                publishingMode
-        );
-
-        if (!enabled && !sheetEnabled) {
-            log.debug("[REEL VERIFY] Disabled by configuration");
-            return;
-        }
-
-        if (!publisherEnabled) {
-            log.debug("[REEL VERIFY] Publisher is disabled");
-            return;
-        }
-
-        if (!"LIVE".equalsIgnoreCase(publishingMode)) {
-            log.debug("[REEL VERIFY] Skipped: not LIVE mode");
-            return;
-        }
-
-        if (!LIVE_URL.equals(metaBaseUrl)) {
-            log.warn("[REEL VERIFY] Invalid LIVE Meta base URL");
-            return;
-        }
-
-        if (!graphVersion.matches("v[0-9]+\\.[0-9]+")) {
-            log.warn("[REEL VERIFY] Invalid Meta Graph version");
-            return;
-        }
-
-        List<Map<String, Object>> rows;
-
-        try {
-            rows = db.queryForList("""
-                    SELECT
-                        r.publishing_job_id,
-                        r.attempt_number,
-                        r.meta_video_id,
-                        a.external_account_id AS page_id,
-                        a.workspace_id,
-                        j.facebook_connection_id
-                    FROM facebook_reel_publications r
-                    JOIN publishing_jobs j
-                        ON j.id = r.publishing_job_id
-                    JOIN social_accounts a
-                        ON a.id = j.social_account_id
-                    WHERE r.phase = 'FINISH_ACCEPTED'
-                      AND j.status = 'NEEDS_REVIEW'
-                      AND j.attempt_count = r.attempt_number
-                      AND j.facebook_connection_id IS NOT NULL
-                      AND j.published_at IS NULL AND j.published_url IS NULL AND j.external_post_id IS NULL
-                      AND a.platform = 'FACEBOOK_PAGE'
-                      AND a.status = 'CONNECTED'
-                      AND (
-                          r.last_checked_at IS NULL
-                          OR r.last_checked_at <
-                             NOW() - INTERVAL '1 minute'
-                      )
-                    AND ((CAST(? AS boolean) AND EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b
-                          JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id AND g.workspace_id=a.workspace_id
-                          WHERE b.publishing_job_id=j.id)) OR (CAST(? AS boolean) AND (CAST(? AS uuid) IS NULL OR EXISTS (SELECT 1 FROM facebook_bulk_run_jobs bj
-                         WHERE bj.publishing_job_id=j.id AND bj.bulk_run_id=?))))
-                    ORDER BY r.updated_at ASC
-                    LIMIT 5
-                    """, sheetEnabled, enabled, FacebookBulkPilotRules.runId(pilotRunId), FacebookBulkPilotRules.runId(pilotRunId));
-
-        } catch (Exception e) {
-
-            log.error(
-                    "[REEL VERIFY] Cannot load verification queue | errorType={}",
-                    e.getClass().getSimpleName()
+            log.info(
+                    "[REEL VERIFY] Scheduler tick | enabled={} | publisherEnabled={} | mode={}",
+                    enabled,
+                    publisherEnabled,
+                    publishingMode
             );
 
-            return;
-        }
+            if (!enabled && !sheetEnabled) {
+                log.debug("[REEL VERIFY] Disabled by configuration");
+                return;
+            }
 
-        log.info(
-                "[REEL VERIFY] enabled={} | eligibleJobs={}",
-                enabled,
-                rows.size()
-        );
+            if (!publisherEnabled) {
+                log.debug("[REEL VERIFY] Publisher is disabled");
+                return;
+            }
 
-        if (rows.isEmpty()) {
-            return;
-        }
+            if (!"LIVE".equalsIgnoreCase(publishingMode)) {
+                log.debug("[REEL VERIFY] Skipped: not LIVE mode");
+                return;
+            }
 
-        for (Map<String, Object> row : rows) {
+            if (!LIVE_URL.equals(metaBaseUrl)) {
+                log.warn("[REEL VERIFY] Invalid LIVE Meta base URL");
+                return;
+            }
+
+            if (!graphVersion.matches("v[0-9]+\\.[0-9]+")) {
+                log.warn("[REEL VERIFY] Invalid Meta Graph version");
+                return;
+            }
+
+            List<Map<String, Object>> rows;
 
             try {
-                verifyOne(row);
+                rows = db.queryForList("""
+                        SELECT
+                            r.publishing_job_id,
+                            r.attempt_number,
+                            r.meta_video_id,
+                            a.external_account_id AS page_id,
+                            a.workspace_id,
+                            j.facebook_connection_id
+                        FROM facebook_reel_publications r
+                        JOIN publishing_jobs j
+                            ON j.id = r.publishing_job_id
+                        JOIN social_accounts a
+                            ON a.id = j.social_account_id
+                        WHERE r.phase = 'FINISH_ACCEPTED'
+                          AND j.status = 'NEEDS_REVIEW'
+                          AND j.attempt_count = r.attempt_number
+                          AND j.facebook_connection_id IS NOT NULL
+                          AND j.published_at IS NULL AND j.published_url IS NULL AND j.external_post_id IS NULL
+                          AND a.platform = 'FACEBOOK_PAGE'
+                          AND a.status = 'CONNECTED'
+                          AND (
+                              r.last_checked_at IS NULL
+                              OR r.last_checked_at <
+                                 NOW() - INTERVAL '1 minute'
+                          )
+                        AND ((CAST(? AS boolean) AND EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b
+                              JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id AND g.workspace_id=a.workspace_id
+                              WHERE b.publishing_job_id=j.id)) OR (CAST(? AS boolean) AND (CAST(? AS uuid) IS NULL OR EXISTS (SELECT 1 FROM facebook_bulk_run_jobs bj
+                             WHERE bj.publishing_job_id=j.id AND bj.bulk_run_id=?))))
+                        ORDER BY r.updated_at ASC
+                        LIMIT 5
+                        """, sheetEnabled, enabled, FacebookBulkPilotRules.runId(pilotRunId), FacebookBulkPilotRules.runId(pilotRunId));
 
             } catch (Exception e) {
 
-                // Never log tokens or raw Graph API responses.
-                log.warn(
-                        "[REEL VERIFY] job={} | verification deferred | errorType={}",
-                        row.get("publishing_job_id"),
+                log.error(
+                        "[REEL VERIFY] Cannot load verification queue | errorType={}",
                         e.getClass().getSimpleName()
                 );
+
+                return;
+            }
+
+            log.info(
+                    "[REEL VERIFY] enabled={} | eligibleJobs={}",
+                    enabled,
+                    rows.size()
+            );
+
+            if (rows.isEmpty()) {
+                return;
+            }
+
+            for (Map<String, Object> row : rows) {
+
+                try {
+                    verifyOne(row);
+
+                } catch (Exception e) {
+
+                    // Never log tokens or raw Graph API responses.
+                    log.warn(
+                            "[REEL VERIFY] job={} | verification deferred | errorType={}",
+                            row.get("publishing_job_id"),
+                            e.getClass().getSimpleName()
+                    );
+                }
             }
         }
     }

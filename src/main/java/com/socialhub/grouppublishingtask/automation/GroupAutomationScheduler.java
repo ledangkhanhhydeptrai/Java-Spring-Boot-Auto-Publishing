@@ -28,25 +28,28 @@ public class GroupAutomationScheduler {
     @Scheduled(initialDelayString = "${app.group.automation.initial-delay-ms:30000}",
             fixedDelayString = "${app.group.automation.poll-ms:120000}")
     public void tick() {
-        if (!enabled) return;
-        try {
-            var targets = queue.activeTargetsAfter(cursor, TARGETS_PER_TICK);
-            if (targets.isEmpty() && cursor != null) {
-                cursor = null;
-                targets = queue.activeTargetsAfter(null, TARGETS_PER_TICK);
-            }
-            for (var target : targets) {
-                cursor = target.groupId();
-                try {
-                    var counts = queue.counts(target.workspaceId(), target.groupId());
-                    log.info("[GROUP AUTOMATION] Read-only: workspace={} group={} pending={} ready={} due={} published={} provider=UNCONFIGURED",
-                            target.workspaceId(), target.groupId(), counts.pending(), counts.ready(), counts.dueReady(), counts.published());
-                } catch (RuntimeException ex) {
-                    log.warn("[GROUP AUTOMATION] Group monitor failed: {}", ex.getClass().getSimpleName());
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!enabled) return;
+            try {
+                var targets = queue.activeTargetsAfter(cursor, TARGETS_PER_TICK);
+                if (targets.isEmpty() && cursor != null) {
+                    cursor = null;
+                    targets = queue.activeTargetsAfter(null, TARGETS_PER_TICK);
                 }
+                for (var target : targets) {
+                    cursor = target.groupId();
+                    try {
+                        var counts = queue.counts(target.workspaceId(), target.groupId());
+                        log.info("[GROUP AUTOMATION] Read-only: workspace={} group={} pending={} ready={} due={} published={} provider=UNCONFIGURED",
+                                target.workspaceId(), target.groupId(), counts.pending(), counts.ready(), counts.dueReady(), counts.published());
+                    } catch (RuntimeException ex) {
+                        log.warn("[GROUP AUTOMATION] Group monitor failed: {}", ex.getClass().getSimpleName());
+                    }
+                }
+            } catch (RuntimeException ex) {
+                log.warn("[GROUP AUTOMATION] Monitor cycle stopped: {}", ex.getClass().getSimpleName());
             }
-        } catch (RuntimeException ex) {
-            log.warn("[GROUP AUTOMATION] Monitor cycle stopped: {}", ex.getClass().getSimpleName());
         }
     }
 }

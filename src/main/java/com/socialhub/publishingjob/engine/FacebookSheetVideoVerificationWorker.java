@@ -41,27 +41,30 @@ public class FacebookSheetVideoVerificationWorker {
 
     @Scheduled(fixedDelayString="${app.facebook.sheet-video-verify-poll-ms:15000}")
     public void reconcile() {
-        if(!enabled||!publisherEnabled||!"LIVE".equalsIgnoreCase(mode)||!"https://graph.facebook.com".equals(base)
-                ||version==null||!version.matches("v[0-9]+\\.[0-9]+"))return;
-        try {
-            var jobs=db.query("""
-                SELECT j.id,j.attempt_count,j.last_error,a.workspace_id,a.external_account_id,j.facebook_connection_id
-                FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id
-                JOIN publishing_attempts pa ON pa.publishing_job_id=j.id AND pa.attempt_number=j.attempt_count
-                LEFT JOIN facebook_sheet_video_checks v ON v.job_id=j.id AND v.attempt_number=j.attempt_count
-                WHERE j.status='NEEDS_REVIEW' AND j.external_post_id IS NULL AND j.published_at IS NULL AND j.published_url IS NULL
-                  AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED' AND j.facebook_connection_id IS NOT NULL
-                  AND pa.status='UNKNOWN' AND pa.error_message=j.last_error
-                  AND j.last_error ~ '^Video uploaded to Meta [(]id=[0-9]+[)]; check processing and public permalink before confirming publication$'
-                  AND (SELECT COUNT(*) FROM post_media m WHERE m.post_id=j.post_id)=1
-                  AND EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=j.post_id AND m.media_type='VIDEO')
-                  AND EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id
-                      AND g.workspace_id=a.workspace_id WHERE b.publishing_job_id=j.id)
-                  AND (v.last_checked_at IS NULL OR v.last_checked_at<NOW()-INTERVAL '15 seconds')
-                ORDER BY v.last_checked_at NULLS FIRST,j.id LIMIT 5
-                """,(r,n)->new Accepted(r.getObject(1,UUID.class),r.getInt(2),r.getString(3),r.getObject(4,UUID.class),r.getString(5),r.getObject(6,UUID.class)));
-            for(var job:jobs)try { verify(job); }catch(Exception ex){log.warn("[VIDEO VERIFY] deferred job={} type={}",job.job(),ex.getClass().getSimpleName());}
-        }catch(RuntimeException ex){log.warn("[VIDEO VERIFY] scan deferred: {}",ex.getClass().getSimpleName());}
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if(!enabled||!publisherEnabled||!"LIVE".equalsIgnoreCase(mode)||!"https://graph.facebook.com".equals(base)
+                    ||version==null||!version.matches("v[0-9]+\\.[0-9]+"))return;
+            try {
+                var jobs=db.query("""
+                    SELECT j.id,j.attempt_count,j.last_error,a.workspace_id,a.external_account_id,j.facebook_connection_id
+                    FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id
+                    JOIN publishing_attempts pa ON pa.publishing_job_id=j.id AND pa.attempt_number=j.attempt_count
+                    LEFT JOIN facebook_sheet_video_checks v ON v.job_id=j.id AND v.attempt_number=j.attempt_count
+                    WHERE j.status='NEEDS_REVIEW' AND j.external_post_id IS NULL AND j.published_at IS NULL AND j.published_url IS NULL
+                      AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED' AND j.facebook_connection_id IS NOT NULL
+                      AND pa.status='UNKNOWN' AND pa.error_message=j.last_error
+                      AND j.last_error ~ '^Video uploaded to Meta [(]id=[0-9]+[)]; check processing and public permalink before confirming publication$'
+                      AND (SELECT COUNT(*) FROM post_media m WHERE m.post_id=j.post_id)=1
+                      AND EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=j.post_id AND m.media_type='VIDEO')
+                      AND EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id
+                          AND g.workspace_id=a.workspace_id WHERE b.publishing_job_id=j.id)
+                      AND (v.last_checked_at IS NULL OR v.last_checked_at<NOW()-INTERVAL '15 seconds')
+                    ORDER BY v.last_checked_at NULLS FIRST,j.id LIMIT 5
+                    """,(r,n)->new Accepted(r.getObject(1,UUID.class),r.getInt(2),r.getString(3),r.getObject(4,UUID.class),r.getString(5),r.getObject(6,UUID.class)));
+                for(var job:jobs)try { verify(job); }catch(Exception ex){log.warn("[VIDEO VERIFY] deferred job={} type={}",job.job(),ex.getClass().getSimpleName());}
+            }catch(RuntimeException ex){log.warn("[VIDEO VERIFY] scan deferred: {}",ex.getClass().getSimpleName());}
+        }
     }
     private void verify(Accepted j)throws Exception {
         var match=ACCEPTED.matcher(j.message());

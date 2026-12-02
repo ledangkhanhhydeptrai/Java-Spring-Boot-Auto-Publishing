@@ -26,7 +26,9 @@ public class ExcelMockQueueWorker {
 
     @RabbitListener(queues = ExcelMockQueueConfig.QUEUE, concurrency = "1-4")
     public void onMessage(String payload) {
-        service.consume(payload, delay);
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceRabbitGuard.enter()) {
+            service.consume(payload, delay);
+        }
     }
 
     @PostConstruct

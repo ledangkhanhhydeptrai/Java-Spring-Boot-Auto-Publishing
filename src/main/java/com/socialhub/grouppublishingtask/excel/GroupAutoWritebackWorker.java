@@ -40,36 +40,40 @@ public class GroupAutoWritebackWorker {
     @Scheduled(initialDelayString = "${app.group.writeback.initial-delay-ms:30000}",
             fixedDelayString = "${app.group.writeback.poll-ms:120000}")
     public void tick() {
-        if (!enabled || io.isShutdown() || !running.compareAndSet(false, true)) return;
-        try {
-            io.execute(() -> {
-                try {
-                    List<UUID> batch = targets.nextTargets(cursor, batchSize);
-                    if (batch.isEmpty() && cursor != null) {
-                        cursor = null;
-                        batch = targets.nextTargets(null, batchSize);
-                    }
-                    for (UUID connectionId : batch) {
-                        if (Thread.currentThread().isInterrupted()) break;
-                        cursor = connectionId;
-                        try {
-                            var report = targets.run(connectionId);
-                            if (report != null && (report.written() > 0 || report.blocked() > 0))
-                                log.info("[GROUP WRITEBACK] connection={} candidates={} written={} synced={} blocked={}",
-                                        connectionId, report.candidates(), report.written(), report.alreadySynced(), report.blocked());
-                        } catch (RuntimeException failure) {
-                            log.warn("[GROUP WRITEBACK] Target skipped: connection={} error={}", connectionId, failure.getClass().getSimpleName());
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!enabled || io.isShutdown() || !running.compareAndSet(false, true)) return;
+            try {
+                io.execute(() -> {
+                    try (var taskLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+                        if (taskLease == null) return;
+                        List<UUID> batch = targets.nextTargets(cursor, batchSize);
+                        if (batch.isEmpty() && cursor != null) {
+                            cursor = null;
+                            batch = targets.nextTargets(null, batchSize);
                         }
+                        for (UUID connectionId : batch) {
+                            if (Thread.currentThread().isInterrupted()) break;
+                            cursor = connectionId;
+                            try {
+                                var report = targets.run(connectionId);
+                                if (report != null && (report.written() > 0 || report.blocked() > 0))
+                                    log.info("[GROUP WRITEBACK] connection={} candidates={} written={} synced={} blocked={}",
+                                            connectionId, report.candidates(), report.written(), report.alreadySynced(), report.blocked());
+                            } catch (RuntimeException failure) {
+                                log.warn("[GROUP WRITEBACK] Target skipped: connection={} error={}", connectionId, failure.getClass().getSimpleName());
+                            }
+                        }
+                        if (batch.size() < batchSize) cursor = null;
+                    } catch (RuntimeException failure) {
+                        log.warn("[GROUP WRITEBACK] Scan failed: {}", failure.getClass().getSimpleName());
+                    } finally {
+                        running.set(false);
                     }
-                    if (batch.size() < batchSize) cursor = null;
-                } catch (RuntimeException failure) {
-                    log.warn("[GROUP WRITEBACK] Scan failed: {}", failure.getClass().getSimpleName());
-                } finally {
-                    running.set(false);
-                }
-            });
-        } catch (RuntimeException rejected) {
-            running.set(false);
+                });
+            } catch (RuntimeException rejected) {
+                running.set(false);
+            }
         }
     }
 

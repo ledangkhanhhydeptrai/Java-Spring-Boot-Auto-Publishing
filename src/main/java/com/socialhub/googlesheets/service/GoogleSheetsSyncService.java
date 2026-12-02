@@ -114,21 +114,24 @@ public class GoogleSheetsSyncService {
     @Scheduled(fixedDelayString = "${app.google-sheets.sync-delay-ms:300000}",
             initialDelayString = "${app.google-sheets.sync-initial-delay-ms:30000}")
     public void scheduledSync() {
-        if (!workerEnabled) return;
-        // One local process: serialize manual / scheduled invocations with a JVM lock.
-        // For multi-instance deployments, keep only one worker and use a DB advisory lock.
-        List<Config> configs = db.query("""
-                SELECT id,workspace_id,spreadsheet_url,spreadsheet_id,tab_gid,tab_name
-                FROM google_sheet_connections WHERE auto_sync=true ORDER BY created_at
-                """, (rs, i) -> new Config(
-                rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getString(3),
-                rs.getString(4), rs.getString(5), rs.getString(6)
-        ));
-        for (Config cfg : configs) {
-            try {
-                sync(cfg);
-            } catch (RuntimeException ex) {
-                log.warn("[SHEETS SYNC] connection={} failed: {}", cfg.id(), ex.getMessage());
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!workerEnabled) return;
+            // One local process: serialize manual / scheduled invocations with a JVM lock.
+            // For multi-instance deployments, keep only one worker and use a DB advisory lock.
+            List<Config> configs = db.query("""
+                    SELECT id,workspace_id,spreadsheet_url,spreadsheet_id,tab_gid,tab_name
+                    FROM google_sheet_connections WHERE auto_sync=true ORDER BY created_at
+                    """, (rs, i) -> new Config(
+                    rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getString(3),
+                    rs.getString(4), rs.getString(5), rs.getString(6)
+            ));
+            for (Config cfg : configs) {
+                try {
+                    sync(cfg);
+                } catch (RuntimeException ex) {
+                    log.warn("[SHEETS SYNC] connection={} failed: {}", cfg.id(), ex.getMessage());
+                }
             }
         }
     }

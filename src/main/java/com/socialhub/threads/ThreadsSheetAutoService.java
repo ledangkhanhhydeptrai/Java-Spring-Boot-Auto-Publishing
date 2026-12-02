@@ -166,17 +166,21 @@ public class ThreadsSheetAutoService {
 
     @Scheduled(initialDelay = 8000, fixedDelay = 5000)
     public void tick() {
-        if (!configured || !busy.compareAndSet(false, true)) return;
-        try {
-            executor.submit(() -> {
-                try {
-                    cycle();
-                } finally {
-                    busy.set(false);
-                }
-            });
-        } catch (RejectedExecutionException ex) {
-            busy.set(false);
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!configured || !busy.compareAndSet(false, true)) return;
+            try {
+                executor.submit(() -> {
+                    try (var taskLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+                        if (taskLease == null) return;
+                        cycle();
+                    } finally {
+                        busy.set(false);
+                    }
+                });
+            } catch (RejectedExecutionException ex) {
+                busy.set(false);
+            }
         }
     }
 

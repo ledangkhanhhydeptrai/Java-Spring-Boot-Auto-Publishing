@@ -204,13 +204,16 @@ public class UnipileManualPublishService {
      */
     @Scheduled(initialDelay = 60000, fixedDelay = 60000)
     public void review() {
-        if (!enabled) return;
-        var expired = db.query("""
-                SELECT g.workspace_id,g.id,t.id FROM group_dispatch_outbox o JOIN group_dispatch_inbox i ON i.event_id=o.event_id
-                JOIN group_publishing_tasks t ON t.id=o.task_id JOIN facebook_groups g ON g.id=t.facebook_group_id
-                WHERE o.state='DIRECT_RESERVED' AND i.state='STARTED' AND i.review_after<=now() AND t.status='PROCESSING'
-                ORDER BY i.review_after LIMIT 20
-                """, (r, n) -> new UUID[]{r.getObject(1, UUID.class), r.getObject(2, UUID.class), r.getObject(3, UUID.class)});
-        for (var e : expired) execution.reviewExpired(e[0], e[1], 1, e[2]);
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!enabled) return;
+            var expired = db.query("""
+                    SELECT g.workspace_id,g.id,t.id FROM group_dispatch_outbox o JOIN group_dispatch_inbox i ON i.event_id=o.event_id
+                    JOIN group_publishing_tasks t ON t.id=o.task_id JOIN facebook_groups g ON g.id=t.facebook_group_id
+                    WHERE o.state='DIRECT_RESERVED' AND i.state='STARTED' AND i.review_after<=now() AND t.status='PROCESSING'
+                    ORDER BY i.review_after LIMIT 20
+                    """, (r, n) -> new UUID[]{r.getObject(1, UUID.class), r.getObject(2, UUID.class), r.getObject(3, UUID.class)});
+            for (var e : expired) execution.reviewExpired(e[0], e[1], 1, e[2]);
+        }
     }
 }

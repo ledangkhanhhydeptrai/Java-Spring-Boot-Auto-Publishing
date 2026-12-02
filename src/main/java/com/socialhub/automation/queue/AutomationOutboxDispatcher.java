@@ -95,54 +95,57 @@ public class AutomationOutboxDispatcher {
 
     @Scheduled(fixedDelayString = "${app.automation.queue.poll-ms:15000}")
     public void tick() {
-        if (!enabled || !dispatchEnabled) return;
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!enabled || !dispatchEnabled) return;
 
-        if (liveDispatchEnabled
-                && (observeEnabled || !liveEnabled || legacyFacebookEnabled || legacyThreadsEnabled)) {
-            log.error("[AUTOMATION] LIVE dispatch blocked by conflicting configuration");
-            return;
-        }
-        if (!liveDispatchEnabled && !observeEnabled) return;
-        if (confirmTimeoutMs < 1000 || confirmTimeoutMs > 60000) {
-            log.error("[AUTOMATION] Invalid confirm timeout (must be 1000..60000ms)");
-            return;
-        }
-
-        try {
-            // Fail closed before touching any Outbox row or sending to RabbitMQ.
-            if (liveDispatchEnabled) validatedLiveJobId();
-            // A previous LIVE send with no confirmed result cannot be blindly replayed.
-            if (liveDispatchEnabled) reviewExpiredLiveSending();
-
-            outbox.stageDueJobs();
-            for (int i = 0; i < 25; i++) {
-                Event event = claimNext();
-                if (event == null) break;
-                try {
-                    sendAndConfirm(event);
-                    int changed = db.update("""
-                            UPDATE automation_job_outbox
-                            SET state='SENT', sent_at=NOW(), lease_until=NULL, last_error=NULL
-                            WHERE id=? AND state='SENDING'
-                            """, event.id());
-                    // The consumer can finish first. Do not overwrite OBSERVED / EXECUTED / REVIEW.
-                    if (changed == 0) {
-                        log.debug("[AUTOMATION] Outbox event={} was already finalized by consumer", event.id());
-                    }
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                    deliveryNotConfirmed(event, "Interrupted");
-                    return;
-                } catch (Exception ex) {
-                    // Never persist raw exception bodies: connection logs might contain secrets.
-                    log.warn("[AUTOMATION] Event={} delivery unconfirmed ({})",
-                            event.id(), ex.getClass().getSimpleName());
-                    deliveryNotConfirmed(event, ex.getClass().getSimpleName());
-                    return;
-                }
+            if (liveDispatchEnabled
+                    && (observeEnabled || !liveEnabled || legacyFacebookEnabled || legacyThreadsEnabled)) {
+                log.error("[AUTOMATION] LIVE dispatch blocked by conflicting configuration");
+                return;
             }
-        } catch (Exception ex) {
-            log.error("[AUTOMATION] Outbox dispatcher failed", ex);
+            if (!liveDispatchEnabled && !observeEnabled) return;
+            if (confirmTimeoutMs < 1000 || confirmTimeoutMs > 60000) {
+                log.error("[AUTOMATION] Invalid confirm timeout (must be 1000..60000ms)");
+                return;
+            }
+
+            try {
+                // Fail closed before touching any Outbox row or sending to RabbitMQ.
+                if (liveDispatchEnabled) validatedLiveJobId();
+                // A previous LIVE send with no confirmed result cannot be blindly replayed.
+                if (liveDispatchEnabled) reviewExpiredLiveSending();
+
+                outbox.stageDueJobs();
+                for (int i = 0; i < 25; i++) {
+                    Event event = claimNext();
+                    if (event == null) break;
+                    try {
+                        sendAndConfirm(event);
+                        int changed = db.update("""
+                                UPDATE automation_job_outbox
+                                SET state='SENT', sent_at=NOW(), lease_until=NULL, last_error=NULL
+                                WHERE id=? AND state='SENDING'
+                                """, event.id());
+                        // The consumer can finish first. Do not overwrite OBSERVED / EXECUTED / REVIEW.
+                        if (changed == 0) {
+                            log.debug("[AUTOMATION] Outbox event={} was already finalized by consumer", event.id());
+                        }
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        deliveryNotConfirmed(event, "Interrupted");
+                        return;
+                    } catch (Exception ex) {
+                        // Never persist raw exception bodies: connection logs might contain secrets.
+                        log.warn("[AUTOMATION] Event={} delivery unconfirmed ({})",
+                                event.id(), ex.getClass().getSimpleName());
+                        deliveryNotConfirmed(event, ex.getClass().getSimpleName());
+                        return;
+                    }
+                }
+            } catch (Exception ex) {
+                log.error("[AUTOMATION] Outbox dispatcher failed", ex);
+            }
         }
     }
 

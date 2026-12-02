@@ -35,7 +35,9 @@ public class AutomationLiveConsumer {
 
         @RabbitListener(queues = AutomationQueueConfiguration.FACEBOOK_LIVE_QUEUE)
         public void receive(String jobIdText) {
-            consumer.consume(jobIdText, "FACEBOOK_PAGE");
+            try (var maintenanceLease = com.socialhub.maintenance.MaintenanceRabbitGuard.enter()) {
+                consumer.consume(jobIdText, "FACEBOOK_PAGE");
+            }
         }
     }
 
@@ -47,7 +49,9 @@ public class AutomationLiveConsumer {
 
         @RabbitListener(queues = AutomationQueueConfiguration.THREADS_LIVE_QUEUE)
         public void receive(String jobIdText) {
-            consumer.consume(jobIdText, "THREADS");
+            try (var maintenanceLease = com.socialhub.maintenance.MaintenanceRabbitGuard.enter()) {
+                consumer.consume(jobIdText, "THREADS");
+            }
         }
     }
 
@@ -153,39 +157,42 @@ public class AutomationLiveConsumer {
      */
     @Scheduled(fixedDelayString = "${app.automation.live.recovery-poll-ms:60000}")
     public void reconcileAbandonedLiveJobs() {
-        tx.executeWithoutResult(transaction -> {
-            List<UUID> expired = db.query("""
-                    SELECT j.id
-                    FROM publishing_jobs j
-                    JOIN automation_job_outbox o ON o.publishing_job_id=j.id
-                    WHERE j.status='PROCESSING'
-                      AND j.locked_until < NOW() - INTERVAL '5 minutes'
-                      AND o.state IN ('SENDING','SENT','REVIEW')
-                    ORDER BY j.locked_until
-                    LIMIT 50 FOR UPDATE OF j SKIP LOCKED
-                    """, (rs, i) -> rs.getObject(1, UUID.class));
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            tx.executeWithoutResult(transaction -> {
+                List<UUID> expired = db.query("""
+                        SELECT j.id
+                        FROM publishing_jobs j
+                        JOIN automation_job_outbox o ON o.publishing_job_id=j.id
+                        WHERE j.status='PROCESSING'
+                          AND j.locked_until < NOW() - INTERVAL '5 minutes'
+                          AND o.state IN ('SENDING','SENT','REVIEW')
+                        ORDER BY j.locked_until
+                        LIMIT 50 FOR UPDATE OF j SKIP LOCKED
+                        """, (rs, i) -> rs.getObject(1, UUID.class));
 
-            for (UUID jobId : expired) {
-                db.update("""
-                        UPDATE publishing_jobs
-                        SET status='NEEDS_REVIEW', locked_until=NULL, next_retry_at=NULL,
-                            last_error='LIVE worker lease expired; publication outcome unknown'
-                        WHERE id=? AND status='PROCESSING'
-                        """, jobId);
-                db.update("""
-                        UPDATE publishing_attempts
-                        SET status='UNKNOWN', finished_at=NOW(),
-                            error_message='LIVE worker lease expired; verify on Meta before retry'
-                        WHERE publishing_job_id=? AND status='PROCESSING'
-                        """, jobId);
-                db.update("""
-                        UPDATE automation_job_outbox
-                        SET state='REVIEW', observed_at=NOW(), lease_until=NULL,
-                            last_error='LIVE worker lease expired; verify on Meta before retry'
-                        WHERE publishing_job_id=? AND state IN ('SENDING','SENT','REVIEW')
-                        """, jobId);
-                log.warn("[AUTOMATION LIVE] Abandoned job={} moved to NEEDS_REVIEW", jobId);
-            }
-        });
+                for (UUID jobId : expired) {
+                    db.update("""
+                            UPDATE publishing_jobs
+                            SET status='NEEDS_REVIEW', locked_until=NULL, next_retry_at=NULL,
+                                last_error='LIVE worker lease expired; publication outcome unknown'
+                            WHERE id=? AND status='PROCESSING'
+                            """, jobId);
+                    db.update("""
+                            UPDATE publishing_attempts
+                            SET status='UNKNOWN', finished_at=NOW(),
+                                error_message='LIVE worker lease expired; verify on Meta before retry'
+                            WHERE publishing_job_id=? AND status='PROCESSING'
+                            """, jobId);
+                    db.update("""
+                            UPDATE automation_job_outbox
+                            SET state='REVIEW', observed_at=NOW(), lease_until=NULL,
+                                last_error='LIVE worker lease expired; verify on Meta before retry'
+                            WHERE publishing_job_id=? AND state IN ('SENDING','SENT','REVIEW')
+                            """, jobId);
+                    log.warn("[AUTOMATION LIVE] Abandoned job={} moved to NEEDS_REVIEW", jobId);
+                }
+            });
+        }
     }
 }

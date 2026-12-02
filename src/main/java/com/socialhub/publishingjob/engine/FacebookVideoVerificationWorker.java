@@ -87,31 +87,35 @@ public class FacebookVideoVerificationWorker {
 
     @Scheduled(fixedDelayString = "${app.facebook.video-verify-poll-ms:60000}")
     public void poll() {
-        if (!enabled || !publisherEnabled || !"LIVE".equalsIgnoreCase(publishingMode)) {
-            return;
-        }
-        if (!LIVE_GRAPH.equals(metaBaseUrl) || !graphVersion.matches("v[0-9]+\\.[0-9]+")) {
-            log.warn("[VIDEO VERIFY] Skipped: invalid LIVE Meta configuration");
-            return;
-        }
-        if (!running.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            verifier.execute(() -> {
-                try {
-                    reconcileBatch();
-                } catch (Exception e) {
-                    log.warn("[VIDEO VERIFY] Batch deferred | errorType={}",
-                            e.getClass().getSimpleName());
-                } finally {
-                    running.set(false);
-                }
-            });
-        } catch (RuntimeException e) {
-            running.set(false);
-            log.warn("[VIDEO VERIFY] Could not dispatch verification | errorType={}",
-                    e.getClass().getSimpleName());
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!enabled || !publisherEnabled || !"LIVE".equalsIgnoreCase(publishingMode)) {
+                return;
+            }
+            if (!LIVE_GRAPH.equals(metaBaseUrl) || !graphVersion.matches("v[0-9]+\\.[0-9]+")) {
+                log.warn("[VIDEO VERIFY] Skipped: invalid LIVE Meta configuration");
+                return;
+            }
+            if (!running.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                verifier.execute(() -> {
+                    try (var taskLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+                        if (taskLease == null) return;
+                        reconcileBatch();
+                    } catch (Exception e) {
+                        log.warn("[VIDEO VERIFY] Batch deferred | errorType={}",
+                                e.getClass().getSimpleName());
+                    } finally {
+                        running.set(false);
+                    }
+                });
+            } catch (RuntimeException e) {
+                running.set(false);
+                log.warn("[VIDEO VERIFY] Could not dispatch verification | errorType={}",
+                        e.getClass().getSimpleName());
+            }
         }
     }
 

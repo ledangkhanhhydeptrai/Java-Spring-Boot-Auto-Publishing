@@ -185,17 +185,21 @@ public class FanpageAutoStartService {
 
     @Scheduled(initialDelay = 5000, fixedDelay = 5000)
     public void tick() {
-        if (!"api".equalsIgnoreCase(role) || !working.compareAndSet(false, true)) return;
-        try {
-            executor.submit(() -> {
-                try {
-                    tickLocked();
-                } finally {
-                    working.set(false);
-                }
-            });
-        } catch (RejectedExecutionException ex) {
-            working.set(false);
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!"api".equalsIgnoreCase(role) || !working.compareAndSet(false, true)) return;
+            try {
+                executor.submit(() -> {
+                    try (var taskLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+                        if (taskLease == null) return;
+                        tickLocked();
+                    } finally {
+                        working.set(false);
+                    }
+                });
+            } catch (RejectedExecutionException ex) {
+                working.set(false);
+            }
         }
     }
 

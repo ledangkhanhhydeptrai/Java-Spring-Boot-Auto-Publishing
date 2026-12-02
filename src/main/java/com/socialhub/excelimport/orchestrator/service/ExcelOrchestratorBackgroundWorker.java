@@ -47,28 +47,31 @@ public class ExcelOrchestratorBackgroundWorker {
 
     @Scheduled(fixedDelayString = "${APP_EXCEL_ORCHESTRATOR_POLL_MS:5000}")
     public void poll() {
-        if (!workerEnabled || !executing.compareAndSet(false, true)) return;
-        try {
-            // Atomic UPDATE ... RETURNING: two processes cannot claim the same QUEUED row.
-            List<Work> claimed = db.query("""
-                    UPDATE excel_orchestrator_queue q
-                       SET status='RUNNING', started_at=NOW(), updated_at=NOW()
-                     WHERE id=(SELECT id FROM excel_orchestrator_queue
-                               WHERE status='QUEUED'
-                               ORDER BY created_at, id
-                               FOR UPDATE SKIP LOCKED LIMIT 1)
-                    RETURNING q.id,q.workspace_id,q.import_id,q.operator_id,
-                              q.request_payload::text AS payload,q.requested_rows,q.processed_rows
-                    """, (rs, n) -> new Work(rs.getObject("id", UUID.class),
-                    rs.getObject("workspace_id", UUID.class),
-                    rs.getObject("import_id", UUID.class),
-                    rs.getObject("operator_id", UUID.class), rs.getString("payload"),
-                    rs.getInt("requested_rows"), rs.getInt("processed_rows")));
-            if (!claimed.isEmpty()) process(claimed.getFirst());
-        } catch (Exception ex) {
-            log.error("[ORCHESTRATOR QUEUE] Poll failed", ex);
-        } finally {
-            executing.set(false);
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
+            if (!workerEnabled || !executing.compareAndSet(false, true)) return;
+            try {
+                // Atomic UPDATE ... RETURNING: two processes cannot claim the same QUEUED row.
+                List<Work> claimed = db.query("""
+                        UPDATE excel_orchestrator_queue q
+                           SET status='RUNNING', started_at=NOW(), updated_at=NOW()
+                         WHERE id=(SELECT id FROM excel_orchestrator_queue
+                                   WHERE status='QUEUED'
+                                   ORDER BY created_at, id
+                                   FOR UPDATE SKIP LOCKED LIMIT 1)
+                        RETURNING q.id,q.workspace_id,q.import_id,q.operator_id,
+                                  q.request_payload::text AS payload,q.requested_rows,q.processed_rows
+                        """, (rs, n) -> new Work(rs.getObject("id", UUID.class),
+                        rs.getObject("workspace_id", UUID.class),
+                        rs.getObject("import_id", UUID.class),
+                        rs.getObject("operator_id", UUID.class), rs.getString("payload"),
+                        rs.getInt("requested_rows"), rs.getInt("processed_rows")));
+                if (!claimed.isEmpty()) process(claimed.getFirst());
+            } catch (Exception ex) {
+                log.error("[ORCHESTRATOR QUEUE] Poll failed", ex);
+            } finally {
+                executing.set(false);
+            }
         }
     }
 

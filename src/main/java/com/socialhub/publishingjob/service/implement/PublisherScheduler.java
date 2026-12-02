@@ -40,49 +40,52 @@ public class PublisherScheduler {
 
     @Scheduled(fixedDelayString = "${app.publisher-poll-ms:15000}")
     public void tick() {
+        try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (maintenanceLease == null) return;
 
-        log.info(
-                "[SCHEDULER] tick | facebookEnabled={} | threadsEnabled={} | mode={} | bulkEnabled={} | automationLiveEnabled={}",
-                facebookEnabled,
-                threadsEnabled,
-                publishingMode,
-                bulkEnabled,
-                automationLiveEnabled
-        );
+            log.info(
+                    "[SCHEDULER] tick | facebookEnabled={} | threadsEnabled={} | mode={} | bulkEnabled={} | automationLiveEnabled={}",
+                    facebookEnabled,
+                    threadsEnabled,
+                    publishingMode,
+                    bulkEnabled,
+                    automationLiveEnabled
+            );
 
-        // Phase 2C LIVE uses its own queue worker.
-        // Never run the legacy poller concurrently.
-        if (automationLiveEnabled) {
+            // Phase 2C LIVE uses its own queue worker.
+            // Never run the legacy poller concurrently.
+            if (automationLiveEnabled) {
 
-            if (facebookEnabled || threadsEnabled) {
+                if (facebookEnabled || threadsEnabled) {
+                    log.error(
+                            "[AUTOMATION] Legacy publisher flags conflict with Phase 2C LIVE; no legacy jobs processed"
+                    );
+                } else {
+                    log.debug(
+                            "[AUTOMATION] Phase 2C LIVE active; skipping legacy publisher"
+                    );
+                }
+
+                return;
+            }
+
+            try {
+                processFacebook();
+            } catch (Exception ex) {
                 log.error(
-                        "[AUTOMATION] Legacy publisher flags conflict with Phase 2C LIVE; no legacy jobs processed"
-                );
-            } else {
-                log.debug(
-                        "[AUTOMATION] Phase 2C LIVE active; skipping legacy publisher"
+                        "[FACEBOOK] Scheduled processing failed",
+                        ex
                 );
             }
 
-            return;
-        }
-
-        try {
-            processFacebook();
-        } catch (Exception ex) {
-            log.error(
-                    "[FACEBOOK] Scheduled processing failed",
-                    ex
-            );
-        }
-
-        try {
-            processThreads();
-        } catch (Exception ex) {
-            log.error(
-                    "[THREADS] Scheduled processing failed",
-                    ex
-            );
+            try {
+                processThreads();
+            } catch (Exception ex) {
+                log.error(
+                        "[THREADS] Scheduled processing failed",
+                        ex
+                );
+            }
         }
     }
 
