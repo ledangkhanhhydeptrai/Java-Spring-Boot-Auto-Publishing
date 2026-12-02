@@ -315,7 +315,7 @@ public class FacebookBulkRunService {
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
     public void appendPausedSheet(UUID userId, UUID workspace, UUID runId, UUID connection, List<UUID> ids) {
         if (!sheetEnabled || runId == null || connection == null || ids == null || ids.isEmpty()
-                || ids.size() > 10000 || ids.contains(null) || new HashSet<>(ids).size() != ids.size())
+                || ids.size() > 10000 || ids.stream().anyMatch(java.util.Objects::isNull) || new HashSet<>(ids).size() != ids.size())
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Invalid Sheet extension");
         FanpageSheetRunScope.lock(db);
         BulkRun run = findForUpdate(runId);
@@ -451,7 +451,7 @@ public class FacebookBulkRunService {
 
             // 3. Validate job IDs
             if (ids.size() > maxJobs
-                    || ids.contains(null)
+                    || ids.stream().anyMatch(java.util.Objects::isNull)
                     || new HashSet<>(ids).size() != ids.size()) {
 
                 log.warn(
