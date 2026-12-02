@@ -43,6 +43,7 @@ public class FanpageAutoStartService {
     private final FanpageSheetAuditController audit;
     private final GoogleSheetsPreviewService sheets;
     private final FanpagePendingJobRecoveryService recovery;
+    private final FanpageMultiMediaRunService multiMedia;
     private final String role;
     private final LocalTime publishTime;
     private final boolean plannerEnabled;
@@ -52,7 +53,7 @@ public class FanpageAutoStartService {
     public FanpageAutoStartService(AccessService access, JdbcTemplate db, PlatformTransactionManager manager,
                                    FanpageSheetBatchPreparationController importer, FanpagePilotControlController runs,
                                    FanpageSheetAuditController audit, GoogleSheetsPreviewService sheets,
-                                   FanpagePendingJobRecoveryService recovery,
+                                   FanpagePendingJobRecoveryService recovery, FanpageMultiMediaRunService multiMedia,
                                    @Value("${app.runtime.role:api}") String role,
                                    @Value("${app.facebook.sheet-run.test-publish-time:09:00}") String publishTime,
                                    @Value("${app.excel.auto-publish-enabled:false}") boolean plannerEnabled) {
@@ -64,6 +65,7 @@ public class FanpageAutoStartService {
         this.audit = audit;
         this.sheets = sheets;
         this.recovery = recovery;
+        this.multiMedia = multiMedia;
         this.role = role;
         this.publishTime = LocalTime.parse(publishTime);
         this.plannerEnabled = plannerEnabled;
@@ -121,6 +123,12 @@ public class FanpageAutoStartService {
         runs.requireAutoStartConfigured();
         if (!plannerEnabled) throw blocked("Bật --app.excel.auto-publish-enabled=true trong Program arguments.");
         String u = canonical(url);
+        if(multiMedia.enabled()) db.update("""
+                UPDATE fanpage_media_preparations f SET receipt_error=NULL FROM google_sheet_connections c
+                WHERE c.id=f.connection_id AND c.workspace_id=f.workspace_id AND f.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=?
+                 AND f.receipt_written_at IS NULL AND f.receipt_error IS NOT NULL
+                 AND (SELECT count(*) FROM fanpage_media_parts t JOIN publishing_jobs j ON j.id=t.publishing_job_id WHERE t.preparation_id=f.id AND j.status='PUBLISHED' AND j.published_at IS NOT NULL)=f.part_count
+                """,w,sheetId(u),gid(u));
         db.update("""
                 INSERT INTO fanpage_auto_start(workspace_id,sheet_url,actor_id,state,message)
                 VALUES (?,?,?,'QUEUED','Đã nhận yêu cầu; server sẽ chuẩn bị Sheet và lịch.')
@@ -248,6 +256,20 @@ public class FanpageAutoStartService {
                     if (current == null || !"RUNNING".equals(current.state())) return;
                     var p = runs.status(t.workspace(), req);
                     if ("COMPLETED".equals(p.state())) {
+                        if(multiMedia.isMultiRun(current.run())) {
+                            long incomplete=Objects.requireNonNull(db.queryForObject("SELECT count(*) FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id WHERE b.bulk_run_id=? AND j.status<>'PUBLISHED'",Long.class,current.run()));
+                            if(incomplete>0){runs.pause(t.workspace(),req);state(current,"FAILED","Có bài thành phần bị hủy; cần đối soát, không tự đăng lại.");return;}
+                            long errors=Objects.requireNonNull(db.queryForObject("""
+                                SELECT count(DISTINCT f.id) FROM facebook_bulk_run_jobs b JOIN fanpage_media_parts t ON t.publishing_job_id=b.publishing_job_id
+                                JOIN fanpage_media_preparations f ON f.id=t.preparation_id WHERE b.bulk_run_id=? AND f.receipt_error IS NOT NULL
+                                """,Long.class,current.run()));
+                            if(errors>0){runs.pause(t.workspace(),req);state(current,"FAILED","Đã đăng bài nhưng "+errors+" dòng cần đối soát link I; không đăng lại.");return;}
+                            long pending=Objects.requireNonNull(db.queryForObject("""
+                                SELECT count(DISTINCT f.id) FROM facebook_bulk_run_jobs b JOIN fanpage_media_parts t ON t.publishing_job_id=b.publishing_job_id
+                                JOIN fanpage_media_preparations f ON f.id=t.preparation_id WHERE b.bulk_run_id=? AND f.receipt_written_at IS NULL
+                                """,Long.class,current.run()));
+                            if(pending>0){state(current,"RUNNING","Đã đăng đủ; đang đồng bộ link I cho "+pending+" dòng.");return;}
+                        }
                         runs.pause(t.workspace(), req);
                         db.update("UPDATE fanpage_auto_start SET run_id=NULL WHERE workspace_id=? AND sheet_url=?", t.workspace(), t.url());
                         state(t, "QUEUED", "Đợt trước đã kết thúc; chuẩn bị đợt tiếp theo.");
@@ -277,6 +299,17 @@ public class FanpageAutoStartService {
             }
             // An unfinished paused run is not a reason to skip planning other Pages.
             UUID pausedRun = recovery.hasPausedPendingRun(t.workspace(), sheetId(t.url()), gid(t.url()), t.run()) ? t.run() : null;
+            if(pausedRun!=null && multiMedia.isMultiRun(pausedRun)) {
+                tx.executeWithoutResult(s->{
+                    Task current=load(t.workspace(),t.url(),true);
+                    if(current==null||!"PREPARING".equals(current.state()))return;
+                    if(current.connection()==null||!pausedRun.equals(current.run()))throw blocked("Multi-media run changed");
+                    multiMedia.repack(t.workspace(),current.connection(),pausedRun);
+                    if(!runs.resume(t.workspace(),req).enabled())throw blocked("Multi-media resume blocked");
+                    state(current,"RUNNING","Đã xếp lại lịch các phần chưa đăng; giữ nguyên các bài đã đăng.");
+                });
+                return;
+            }
             // Preserve the existing recovery workflow before importing new Posts.
             boolean recoveryAllowed = Boolean.TRUE.equals(tx.execute(s -> {
                 Task current = load(t.workspace(), t.url(), true);
@@ -310,6 +343,23 @@ public class FanpageAutoStartService {
                 finish(t, "FAILED", message);
                 return;
             }
+            // Multipart rows use an atomic, separately scoped run and the same existing publisher.
+            if(pausedRun==null && multiMedia.enabled()) {
+                var prepared=multiMedia.prepare(t.workspace(),imported.connectionId(),t.url(),()->preparing(t));
+                if(!preparing(t))return;
+                if(!prepared.isEmpty()) {
+                    tx.executeWithoutResult(s->{
+                        Task current=load(t.workspace(),t.url(),true);
+                        if(current==null||!"PREPARING".equals(current.state()))return;
+                        var ids=multiMedia.materialize(t.workspace(),imported.connectionId(),t.url(),prepared);
+                        UUID run= runs.activateMultiMedia(t.workspace(),req,imported.connectionId(),ids);
+                        db.update("UPDATE fanpage_auto_start SET connection_id=?,run_id=? WHERE workspace_id=? AND sheet_url=?",imported.connectionId(),run,t.workspace(),t.url());
+                        state(current,"RUNNING","Đã lập lịch "+ids.size()+" bài đa media; worker đăng theo lịch từng Fanpage.");
+                    });
+                    return;
+                }
+            }
+            if(pausedRun!=null && multiMedia.enabled()) { activate(t,req); return; }
             // Existing pending jobs consume their own Page's budget, not the whole Sheet's.
             // Do not activate a partial draft before the other linked Pages have been planned.
             // One bounded run per tab, with a separate budget for each linked Page.

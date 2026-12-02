@@ -46,6 +46,7 @@ public class FanpagePilotControlController {
     private final GoogleSheetsPreviewService sheets;
     private final FanpageSheetConnectionService sheetConnection;
     private final FanpageFreshTestImport freshImport;
+    private final FanpageMultiMediaRunService multiMedia;
     @PersistenceContext
     private EntityManager entityManager;
     private final ExcelAutoPublishService planner;
@@ -56,7 +57,7 @@ public class FanpagePilotControlController {
     public FanpagePilotControlController(JdbcTemplate db, AccessService access,
                                          ObjectProvider<ConfirmedLinkSyncService> syncProvider, GoogleSheetsPreviewService sheets,
                                          FanpageSheetAuditController audit, FacebookBulkRunService bulkRuns,
-                                         ExcelAutoPublishService planner, FanpageSheetConnectionService sheetConnection, FanpageFreshTestImport freshImport,
+                                         ExcelAutoPublishService planner, FanpageSheetConnectionService sheetConnection, FanpageFreshTestImport freshImport, FanpageMultiMediaRunService multiMedia,
                                          @Value("${app.facebook.sheet-run.test-allocation-enabled:false}") boolean testAllocation,
                                          @Value("${app.facebook.sheet-run.enabled:false}") boolean dynamic,
                                          @Value("${app.facebook.sheet-run.workspace-id:}") String scopeWorkspace,
@@ -83,6 +84,7 @@ public class FanpagePilotControlController {
         this.testAllocation = testAllocation;
         this.sheetConnection = sheetConnection;
         this.freshImport = freshImport;
+        this.multiMedia = multiMedia;
         this.scopeWorkspace = scopeWorkspace;
         this.scopePage = scopePage;
         this.configured = (dynamic ? pilot == null && !av && liveStart && schedulerBulk && "LIVE".equalsIgnoreCase(schedulerMode) : pilot != null) && worker && !other && bulk && "LIVE".equalsIgnoreCase(mode) && "https://graph.facebook.com".equals(base);
@@ -385,6 +387,27 @@ public class FanpagePilotControlController {
             if (!FanpageSheetRunScope.runInScope(db, startScope, run)) throw blocked("Phạm vi Fanpage thay đổi.");
             bulkRuns.startSheet(access.userId(), run, c);
         }
+        return enableVerifiedRun(workspaceId,c,request,run,startScope);
+    }
+
+    /** Called only inside the existing auto-start task transaction. */
+    UUID activateMultiMedia(UUID workspaceId,Request request,UUID connection,List<UUID> ids) {
+        requireAutoStartConfigured();
+        if(!multiMedia.enabled()||!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())throw blocked("Multi-media Start is disabled");
+        if(!connection.equals(connection(workspaceId,request,false)))throw blocked("Sheet connection changed");
+        FanpageSheetRunScope.lock(db);
+        var scope=scope(workspaceId,connection);
+        if(scope==null||!scope.workspace().equals(workspaceId)||selected(workspaceId,connection)!=null||FanpageSheetRunScope.conflicts(db,workspaceId,connection,null,scope))throw blocked("Page or Sheet already has an active run");
+        if(ids.isEmpty()||ids.size()>10000||ids.stream().anyMatch(id->!FanpageSheetRunScope.jobInScope(db,scope,id)))throw blocked("Multi-media jobs are outside the approved scope");
+        var created=bulkRuns.createSheet(access.userId(),new com.socialhub.publishingjob.bulk.dto.CreateFacebookBulkRunRequest(workspaceId,ids),connection);
+        UUID run=created.bulkRunId();
+        if(!multiMedia.isMultiRun(run)||!FanpageSheetRunScope.runInScope(db,scope,run))throw blocked("Multi-media run scope changed");
+        bulkRuns.startSheet(access.userId(),run,connection);
+        if(!enableVerifiedRun(workspaceId,connection,request,run,scope).enabled())throw blocked("Multi-media run was not enabled");
+        return run;
+    }
+
+    private Status enableVerifiedRun(UUID workspaceId,UUID c,Request request,UUID run,FanpageSheetRunScope.Scope startScope) {
         db.queryForObject("SELECT id FROM facebook_bulk_runs WHERE id=? FOR UPDATE", UUID.class, run);
         Status before = read(workspaceId, c, run);
         if (before.enabled()) return before;
@@ -469,6 +492,7 @@ public class FanpagePilotControlController {
     }
 
     private void validateSheet(UUID workspace, UUID connection, String url, UUID run) {
+        if(multiMedia.isMultiRun(run)) {multiMedia.validateRun(workspace,connection,url,run);return;}
         String tab = db.queryForObject("SELECT tab_name FROM google_sheet_connections WHERE id=? AND workspace_id=?", String.class, connection, workspace);
         if (tab == null || tab.isBlank() || tab.length() > 80 || tab.contains("'") || tab.contains("\n") || tab.contains("\r"))
             throw bad();

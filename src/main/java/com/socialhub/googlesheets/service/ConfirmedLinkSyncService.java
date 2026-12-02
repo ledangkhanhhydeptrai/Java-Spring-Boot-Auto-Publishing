@@ -99,6 +99,16 @@ public class ConfirmedLinkSyncService {
         if (legacyWorkers || jobId == null) return;
         try {
             immediateTx.executeWithoutResult(status -> {
+                var multipart=db.query("""
+                    SELECT c.connection_id,c.workspace_id,c.revision,c.cursor_row FROM fanpage_media_parts t
+                    JOIN fanpage_media_preparations f ON f.id=t.preparation_id
+                    JOIN confirmed_link_sync c ON c.connection_id=f.connection_id AND c.workspace_id=f.workspace_id
+                    WHERE t.publishing_job_id=? AND c.enabled FOR UPDATE OF c SKIP LOCKED
+                    """,(rs,n)->new Run(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getLong(3),rs.getInt(4)),jobId);
+                if(!multipart.isEmpty()) {
+                    for(var run:multipart)if(allowed(run.workspace(),run.id()))links.syncMultiMediaReceipts(run.workspace(),run.id(),jobId);
+                    return;
+                }
                 var targets = db.query("""
                         SELECT c.connection_id,c.workspace_id,c.revision,c.cursor_row,
                                m.import_id,m.sheet_row_number,j.external_post_id,j.published_url
@@ -216,6 +226,25 @@ public class ConfirmedLinkSyncService {
                 WHERE confirmed_link_sync.workspace_id=EXCLUDED.workspace_id
                 """, c, w, enable, enable ? "WAITING" : "PAUSED");
         return status(w, c);
+    }
+
+    @Scheduled(initialDelay=15000,fixedDelay=30000)
+    public void tickMultiMediaReceipts() {
+        try(var lease=com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if(lease==null||legacyWorkers)return;
+            try {
+                tx.executeWithoutResult(s->{
+                    var rows=db.query("""
+                        SELECT c.connection_id,c.workspace_id,c.revision,c.cursor_row FROM confirmed_link_sync c
+                        WHERE c.enabled AND EXISTS(SELECT 1 FROM fanpage_media_preparations f WHERE f.connection_id=c.connection_id AND f.workspace_id=c.workspace_id
+                         AND f.receipt_written_at IS NULL AND f.receipt_error IS NULL
+                         AND (SELECT count(*) FROM fanpage_media_parts t JOIN publishing_jobs j ON j.id=t.publishing_job_id WHERE t.preparation_id=f.id AND j.status='PUBLISHED' AND j.published_at IS NOT NULL)=f.part_count)
+                        ORDER BY c.connection_id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+                        """,(rs,n)->new Run(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getLong(3),rs.getInt(4)));
+                    if(!rows.isEmpty()){var run=rows.getFirst();if(allowed(run.workspace(),run.id()))links.syncMultiMediaReceipts(run.workspace(),run.id(),null);}
+                });
+            }catch(RuntimeException ex){log.warn("[FANPAGE MULTI WRITEBACK] Deferred: {}",ex.getClass().getSimpleName());}
+        }
     }
 
     @Scheduled(initialDelay = 10000, fixedDelay = 30000)

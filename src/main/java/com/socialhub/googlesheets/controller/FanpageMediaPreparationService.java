@@ -35,13 +35,13 @@ public class FanpageMediaPreparationService {
     private record Pending(int part,int number,String key,String type,String url) {}
     void requireEnabled(){if(!enabled) throw new ApiException(HttpStatus.FORBIDDEN,"Multi-media preparation disabled");}
     private static ApiException blocked(String message){return new ApiException(HttpStatus.CONFLICT,message);}
-    private static LocalDate sourceDate(String value){
+    static LocalDate sourceDate(String value){
         for(String fmt:List.of("d-M-uuuu","d/M/uuuu","uuuu-MM-dd")) try{return LocalDate.parse(value,DateTimeFormatter.ofPattern(fmt).withResolverStyle(ResolverStyle.STRICT));}catch(java.time.DateTimeException ignored){}
         throw blocked("Invalid original source date");
     }
     Progress prepare(FanpageMultiMediaPreviewController.Resolved source) {
         requireEnabled(); access.admin(source.workspace());
-        if(source.plan().parts().size()<2) throw blocked("Use existing Fanpage workflow for single-part rows");
+        if(source.plan().parts().isEmpty() || source.plan().parts().stream().anyMatch(p->p.assets().isEmpty())) throw blocked("Use existing Fanpage workflow for TEXT rows");
         if(!lock.tryLock()) throw blocked("Fanpage preparation already running");
         try {
             UUID id=Objects.requireNonNull(tx.execute(s->ensureLedger(source)));
@@ -62,7 +62,7 @@ public class FanpageMediaPreparationService {
                 bytes+=asset.size();
                 String url=cache(source.workspace(),item.key(),item.type());
                 if(url==null) {
-                    try { url=drive.convertPreparedAsset(source.workspace(),asset); }
+                    try { url=drive.convertPreparedAsset(source.workspace(),asset,FanpageMultiMediaPreviewController.sourceRoots(source.first(),source.second())); }
                     catch(ApiException ex){throw ex;}
                     catch(RuntimeException ex){throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Media conversion not confirmed; retry same preparation after provider review");}
                 }
@@ -116,13 +116,16 @@ public class FanpageMediaPreparationService {
             JOIN google_sheet_connections c ON c.id=m.connection_id AND c.workspace_id=m.workspace_id
             WHERE m.workspace_id=? AND m.connection_id=? AND m.sheet_row_number=? AND p.content=? AND a.id=?
               AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED' AND c.sync_status='SYNCED'
-              AND r.processing_status='IMPORTED' AND r.source_publish_date=?
+              AND r.processing_status IN ('IMPORTED','AUTO_BLOCKED') AND r.source_publish_date=?
               AND p.status IN ('DRAFT','READY','SCHEDULED') AND p.approval_status IN ('NOT_SUBMITTED','PENDING_APPROVAL','APPROVED')
               AND NOT EXISTS(SELECT 1 FROM publishing_jobs j WHERE j.post_id=p.id AND j.social_account_id=a.id)
             FOR UPDATE OF r,p,a
             """,(r,n)->new Parent(r.getObject(1,UUID.class),r.getObject(2,UUID.class),r.getObject(3,UUID.class)),source.workspace(),source.connection(),source.row(),source.content(),source.account(),sourceDate(source.date()));
         if(parent.size()!=1) throw blocked("No unique eligible linked Excel parent; no job created");
         var p=parent.getFirst();
+        var expected=FanpageSheetAuditController.mediaUrls(source.first(),source.second());
+        var refs=db.query("SELECT source_url,public_url FROM post_media WHERE post_id=? ORDER BY display_order,id",(rs,n)->new FanpageSheetAuditController.MediaRef(rs.getString(1),rs.getString(2)),p.post());
+        if(!FanpageSheetAuditController.sameMedia(expected,refs)) throw blocked("Original Excel media differs from live Sheet");
         var saved=db.query("""
             SELECT id,excel_row_id,parent_post_id,import_id,account_id,fingerprint,part_count FROM fanpage_media_preparations
             WHERE connection_id=? AND source_row=? AND workspace_id=? FOR UPDATE
@@ -130,6 +133,7 @@ public class FanpageMediaPreparationService {
         if(!saved.isEmpty()) {
             var existing=saved.getFirst();
             if(!existing.excel().equals(p.excel())||!existing.post().equals(p.post())||!existing.imported().equals(p.imported())||!existing.account().equals(source.account())||!existing.fingerprint().equals(source.plan().fingerprint())||existing.parts()!=source.plan().parts().size()) throw blocked("Existing preparation differs; manual reconciliation required");
+            if(db.update("UPDATE fanpage_media_preparations SET source_cells_hash=? WHERE id=? AND (source_cells_hash IS NULL OR source_cells_hash=?)",source.sourceCellsHash(),existing.id(),source.sourceCellsHash())!=1) throw blocked("Source cells changed");
             return existing.id();
         }
         UUID id=UUID.randomUUID();
@@ -137,6 +141,7 @@ public class FanpageMediaPreparationService {
             INSERT INTO fanpage_media_preparations(id,workspace_id,connection_id,import_id,excel_row_id,parent_post_id,account_id,source_row,fingerprint,source_date,content,part_count,actor_id)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,id,source.workspace(),source.connection(),p.imported(),p.excel(),p.post(),source.account(),source.row(),source.plan().fingerprint(),source.date(),source.content(),source.plan().parts().size(),access.userId());
+        db.update("UPDATE fanpage_media_preparations SET source_cells_hash=? WHERE id=?",source.sourceCellsHash(),id);
         for(var part:source.plan().parts()) {
             db.update("INSERT INTO fanpage_media_parts(preparation_id,part_number,part_key,media_type,asset_count) VALUES (?,?,?,?,?)",id,part.number(),part.key(),part.type(),part.assets().size());
             int number=0;

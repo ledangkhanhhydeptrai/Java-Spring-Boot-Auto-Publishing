@@ -514,6 +514,8 @@ public class ExcelAutoPublishService {
                 continue;
             }
             boolean exists = jobs.existsByPostIdAndSocialAccountId(post.getId(), accountId);
+            if ("FACEBOOK_PAGE".equals(platform) && ((Number)entityManager.createNativeQuery("SELECT COUNT(*) FROM fanpage_media_preparations WHERE parent_post_id=:p AND account_id=:a")
+                    .setParameter("p",post.getId()).setParameter("a",accountId).getSingleResult()).longValue()>0) exists=true;
             signature.append("jobExists:").append(exists).append(';');
             if (exists) {
                 already++;

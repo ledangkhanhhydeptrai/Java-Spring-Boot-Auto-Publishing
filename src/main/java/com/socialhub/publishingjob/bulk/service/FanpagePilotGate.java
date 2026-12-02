@@ -19,7 +19,8 @@ public final class FanpagePilotGate {
                     WHERE b.bulk_run_id=br.id AND (p.workspace_id<>br.workspace_id OR a.workspace_id<>br.workspace_id
                     OR a.platform<>'FACEBOOK_PAGE' OR NOT EXISTS (
                         SELECT 1 FROM google_sheet_resolved_rows m JOIN excel_imports e ON e.id=m.import_id AND e.workspace_id=m.workspace_id
-                        WHERE m.connection_id=c.id AND m.workspace_id=br.workspace_id AND m.post_id=p.id AND e.social_account_id=a.id))))
+                        WHERE m.connection_id=c.id AND m.workspace_id=br.workspace_id AND m.post_id=p.id AND e.social_account_id=a.id)
+                    AND NOT EXISTS (SELECT 1 FROM fanpage_media_job_sources v WHERE v.publishing_job_id=j.id AND v.workspace_id=br.workspace_id AND v.connection_id=c.id AND v.account_id=a.id))))
             """,Boolean.class,run,workspace,connection));
     }
     public static boolean clear(JdbcTemplate db, UUID run) {

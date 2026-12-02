@@ -80,8 +80,17 @@ public final class FanpageSheetBatchRows {
             return true;
         }catch(IllegalArgumentException ex){return false;}
     }
+    private static boolean multiImportable(List<String> cells,int column) {
+        try {
+            String type=explicitType(cells,column);
+            if(!Set.of("","IMAGE","VIDEO","REEL").contains(type)) return false;
+            var items=ExcelMediaList.parse(cell(cells,3),cell(cells,4),type);
+            return !items.isEmpty() && (type.isBlank() || items.stream().allMatch(x->type.equals(x.mediaType()) || (x.sourceUrl()!=null && x.sourceUrl().contains("drive.google.com/"))));
+        }catch(IllegalArgumentException e){return false;}
+    }
     public static Selection select(List<Row> all,List<Page> pages,Set<String> existing) {return select(all,pages,existing,-1);}
-    public static Selection select(List<Row> all,List<Page> pages,Set<String> existing,int typeColumn) {
+    public static Selection select(List<Row> all,List<Page> pages,Set<String> existing,int typeColumn) {return select(all,pages,existing,typeColumn,false);}
+    public static Selection select(List<Row> all,List<Page> pages,Set<String> existing,int typeColumn,boolean multi) {
         Map<String,List<UUID>> names=new HashMap<>();
         for(Page p:pages)names.computeIfAbsent(norm(p.name()),x->new ArrayList<>()).add(p.id());
         Map<String,Integer> count=new HashMap<>();
@@ -94,7 +103,9 @@ public final class FanpageSheetBatchRows {
             else if(count.getOrDefault(content,0)!=1||existing.contains(content))reason="Nội dung đã tồn tại hoặc trùng nguồn";
             else if(matches.size()!=1)reason="Topic không khớp duy nhất một Fanpage CONNECTED";
             else if(!dateValid(cell(c,5)))reason="Ngày F không hợp lệ";
-            if(reason==null)try{media(c,typeColumn);}catch(IllegalArgumentException ex){reason="Media D/E không hợp lệ: "+ex.getMessage();}
+            if(reason==null)try{media(c,typeColumn);}catch(IllegalArgumentException ex){
+                if(!multi || !multiImportable(c,typeColumn)) reason="Media D/E không hợp lệ: "+ex.getMessage();
+            }
             if(reason!=null)rejected.add(new Rejected(r.number(),reason));else groups.computeIfAbsent(matches.getFirst(),x->new ArrayList<>()).add(r);
         }
         Map<UUID,List<Row>> immutable=new LinkedHashMap<>();groups.forEach((k,v)->immutable.put(k,List.copyOf(v)));

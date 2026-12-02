@@ -29,6 +29,7 @@ import java.util.regex.Pattern;
 @RestController
 @RequestMapping("/api/workspaces/{workspaceId}/fanpage/sheet-preparation")
 public class FanpageSheetBatchPreparationController {
+    @org.springframework.beans.factory.annotation.Value("${app.facebook.sheet-run.multi-media-live-enabled:false}") private boolean multiMediaLive;
     private final AccessService access;
     private final JdbcTemplate db;
     private final GoogleSheetsPreviewService sheets;
@@ -131,7 +132,7 @@ public class FanpageSheetBatchPreparationController {
         if (!header) throw bad("Header Sheet A:I không đúng mẫu hiện tại");
         var pages = db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='FACEBOOK_PAGE' AND status='CONNECTED' ORDER BY id", (rs, n) -> new FanpageSheetBatchRows.Page(rs.getObject(1, UUID.class), rs.getString(2)), workspaceId);
         var existing = new HashSet<>(db.queryForList("SELECT content FROM posts WHERE workspace_id=? AND content IS NOT NULL", String.class, workspaceId));
-        var selected = FanpageSheetBatchRows.select(all, pages, existing,typeColumn);
+        var selected = FanpageSheetBatchRows.select(all, pages, existing,typeColumn,multiMediaLive);
         int eligible = selected.groups().values().stream().mapToInt(List::size).sum();
         List<Imported> results = new ArrayList<>();
         int preparedRows = 0;

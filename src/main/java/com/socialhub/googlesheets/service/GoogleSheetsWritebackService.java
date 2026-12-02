@@ -228,6 +228,65 @@ public class GoogleSheetsWritebackService {
         }
     }
 
+    private record MultiReceipt(UUID id,UUID excel,int row,String content,String hash,int count) {}
+    /** Exact multipart writeback. Caller holds the confirmed_link_sync row lock.
+     * No write until every distinct child has a confirmed public permalink. */
+    public int syncMultiMediaReceipts(UUID workspace,UUID id,UUID exactJob) {
+        Connection c=connection(workspace,id);
+        synchronized(writeLock) {
+            var pending=db.query("""
+                SELECT f.id,f.excel_row_id,f.source_row,f.content,f.source_cells_hash,f.part_count
+                FROM fanpage_media_preparations f WHERE f.workspace_id=? AND f.connection_id=?
+                  AND f.receipt_written_at IS NULL AND f.receipt_error IS NULL
+                  AND (CAST(? AS uuid) IS NULL OR EXISTS(SELECT 1 FROM fanpage_media_parts p WHERE p.preparation_id=f.id AND p.publishing_job_id=CAST(? AS uuid)))
+                  AND (SELECT count(*) FROM fanpage_media_parts t JOIN publishing_jobs j ON j.id=t.publishing_job_id
+                    WHERE t.preparation_id=f.id AND j.status='PUBLISHED' AND j.published_at IS NOT NULL)=f.part_count
+                ORDER BY f.source_row LIMIT 10 FOR UPDATE OF f
+                """,(rs,n)->new MultiReceipt(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getInt(3),rs.getString(4),rs.getString(5),rs.getInt(6)),workspace,id,exactJob,exactJob);
+            if(pending.isEmpty())return 0;
+            var token=oauthToken();
+            try {
+                var selected=pending.stream().map(p->new Candidate(p.row(),p.content(),null,null,null,null,null,null,null)).toList();
+                var live=readBatch(c,selected,token);validateHeaders(live.getOrDefault(1,List.of()));
+                var updates=new ArrayList<Map<String,Object>>();var accepted=new LinkedHashMap<MultiReceipt,String>();
+                for(var p:pending){
+                    var receipts=db.query("""
+                        SELECT v.part_number,j.status,j.external_post_id,j.published_url FROM fanpage_media_job_sources v
+                        JOIN publishing_jobs j ON j.id=v.publishing_job_id WHERE v.preparation_id=? AND v.workspace_id=? AND v.connection_id=?
+                          AND j.published_at IS NOT NULL ORDER BY v.part_number
+                        """,(rs,n)->new com.socialhub.googlesheets.controller.FanpageMediaPreparationRules.Receipt(rs.getInt(1),rs.getString(2),rs.getString(3),rs.getString(4)),p.id(),workspace,id);
+                    var links=com.socialhub.googlesheets.controller.FanpageMediaPreparationRules.completedLinks(p.count(),receipts);
+                    var row=live.get(p.row());
+                    String current=cell(row==null?List.of():row,8);
+                    if(links.isEmpty()||row==null||p.hash()==null||!p.hash().equals(FanpageMediaSource.hash(live.get(1),row))||(!current.isBlank()&&!current.equals(links.get()))) {
+                        db.update("UPDATE fanpage_media_preparations SET receipt_error=? WHERE id=?", "Source changed, ambiguous result, invalid permalink or cell size; review without republishing",p.id());
+                        continue;
+                    }
+                    String value=links.get();
+                    if(!value.equals(current))updates.add(valueRange(c,"I"+p.row(),value));
+                    String g=cell(row,6),next=SheetPlatformStatus.confirmedStatus(g,true);
+                    if(!g.equals(next))updates.add(valueRange(c,"G"+p.row(),next));
+                    accepted.put(p,value);
+                }
+                if(accepted.isEmpty())return 0;
+                if(cell(live.getOrDefault(1,List.of()),8).isBlank())updates.add(valueRange(c,"I1","Link Facebook"));
+                Boolean enabled=db.queryForObject("SELECT writeback_enabled FROM google_sheet_connections WHERE id=? AND workspace_id=? AND sync_status='SYNCED'",Boolean.class,id,workspace);
+                if(!Boolean.TRUE.equals(enabled))throw new IllegalStateException("Writeback disabled");
+                sendUpdates(c,updates,token);
+                for(var entry:accepted.entrySet()){
+                    var p=entry.getKey();
+                    db.update("UPDATE fanpage_media_preparations SET receipt_written_at=now(),receipt_error=NULL WHERE id=?",p.id());
+                    db.update("""
+                        UPDATE excel_import_rows SET processing_status='PUBLISHED',published_url=?,published_at=(SELECT max(j.published_at) FROM fanpage_media_parts t JOIN publishing_jobs j ON j.id=t.publishing_job_id WHERE t.preparation_id=?)
+                        WHERE id=? AND processing_status IN ('AUTO_SCHEDULED','PUBLISHED')
+                        """,entry.getValue(),p.id(),p.excel());
+                }
+                log.info("[FANPAGE MULTI WRITEBACK] connection={} completedRows={}",id,accepted.size());
+                return accepted.size();
+            }catch(Exception e){throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Multi-media receipt writeback not confirmed; keep existing published jobs");}
+        }
+    }
+
     /** Backfill G only when live content and an already-written URL match DB evidence.
      * Never alter H/I/F/L or block new writeback because an old row was edited. */
     private Report reconcileExistingStatus(Connection c, List<Candidate> batch) {
@@ -766,7 +825,7 @@ public class GoogleSheetsWritebackService {
             List<Span> batch = spans.subList(offset, Math.min(offset + RANGES_PER_REQUEST, spans.size()));
             StringBuilder path = new StringBuilder(base(c) + "/values:batchGet?valueRenderOption=FORMATTED_VALUE&majorDimension=ROWS");
             for (Span span : batch)
-                path.append("&ranges=").append(encode(tab(c) + "A" + span.first() + ":I" + span.last()));
+                path.append("&ranges=").append(encode(tab(c) + "A" + span.first() + ":M" + span.last()));
             HttpRequest request = HttpRequest.newBuilder(URI.create(path.toString())).timeout(Duration.ofSeconds(30))
                     .header("Authorization", "Bearer " + token).GET().build();
             var response = http.send(request, HttpResponse.BodyHandlers.ofString());

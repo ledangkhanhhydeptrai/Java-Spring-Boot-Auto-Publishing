@@ -647,7 +647,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
     }
 
     private boolean isFacebookUrl(String raw) {
-        return matchesHost(raw, "facebook.com", "fb.com");
+        return com.socialhub.googlesheets.service.SheetPlatformStatus.facebookLink(raw) || matchesHost(raw, "facebook.com", "fb.com");
     }
 
     private boolean matchesHost(String raw, String... domains) {

@@ -22,7 +22,19 @@ public final class SheetPlatformStatus {
         return false;
     }
     public static boolean threadsLink(String h) { return link(h,"www.threads.com","www.threads.net","threads.com","threads.net"); }
-    public static boolean facebookLink(String i) { return link(i,"www.facebook.com","facebook.com"); }
+    /** A completed Fanpage row may contain multiple newline-separated verified URLs.
+     * Recognition only: this does not prove publication or authorize dispatch.
+     * The existing single-link format remains valid; reject incomplete/malformed lists. */
+    public static boolean facebookLink(String i) {
+        String value=clean(i);
+        if (value.isEmpty() || value.length()>50000) return false;
+        java.util.Set<String> seen=new java.util.HashSet<>();
+        for (String raw:value.split("\\R",-1)) {
+            String url=clean(raw);
+            if (url.isEmpty() || !link(url,"www.facebook.com","facebook.com") || !seen.add(url)) return false;
+        }
+        return true;
+    }
     public static boolean fanpageEligible(String g,String h,String i,String l) {
         String status=norm(g);
         if (!clean(i).isEmpty() || !clean(l).isEmpty() || (!clean(h).isEmpty() && !threadsLink(h))) return false;

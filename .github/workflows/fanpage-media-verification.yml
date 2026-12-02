@@ -31,6 +31,10 @@ jobs:
         run: bash verification/fanpage-media/verify.sh
       - name: Verify preparation rules
         run: bash verification/fanpage-media/verify-preparation.sh
+      - name: Verify multi-link compatibility with Threads
+        run: bash verification/fanpage-media/verify-receipt-compatibility.sh
+      - name: Verify dispatch and source fingerprint
+        run: bash verification/fanpage-media/verify-dispatch.sh
       - name: Verify additive ledger on isolated PostgreSQL
         env:
           FIXTURE_CONTAINER: ${{ job.services.postgres.id }}
@@ -39,6 +43,9 @@ jobs:
           cat verification/fanpage-media/preparation-fixture.sql \
               src/main/resources/db/migration/V58__fanpage_multi_media_preparation.sql \
               verification/fanpage-media/preparation-assertions.sql \
+              verification/fanpage-media/dispatch-fixture.sql \
+              src/main/resources/db/migration/V59__fanpage_multi_media_dispatch.sql \
+              verification/fanpage-media/dispatch-assertions.sql \
           | docker exec -i "$FIXTURE_CONTAINER" psql -U postgres -d fixture -v ON_ERROR_STOP=1
       - name: Full backend build (no deploy)
         run: mvn -B clean package -Dmaven.test.skip=true

@@ -173,6 +173,9 @@ public class PublishingJobServiceImpl implements PublishingJobService {
             );
         }
 
+        if ("FACEBOOK_PAGE".equals(a.getPlatform()) && ((Number)entityManager.createNativeQuery("SELECT COUNT(*) FROM fanpage_media_preparations WHERE parent_post_id=:p AND account_id=:a")
+                .setParameter("p",postId).setParameter("a",accountId).getSingleResult()).longValue()>0)
+            throw new ApiException(HttpStatus.CONFLICT,"Fanpage source is reserved for its media parts");
         PublishingJob j = new PublishingJob();
 
         j.setPost(p);

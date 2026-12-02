@@ -21,6 +21,7 @@ public class DriveMediaCenterService {
     // Cache process-local only. Stable Cloudinary public_id + overwrite=false protects retries across restarts.
     private final Map<String,String> cache=new LinkedHashMap<>(128,.75f,true){protected boolean removeEldestEntry(Map.Entry<String,String> e){return size()>5000;}};
     @Value("${app.media.drive-center.enabled:false}") private boolean enabled;
+    @Value("${app.facebook.sheet-run.multi-media-sheet-drive-roots-enabled:false}") private boolean sheetRootsEnabled;
     @Value("${app.media.drive-center.workspace-id:}") private String allowedWorkspace;
     @Value("${app.media.drive-center.allowed-root-ids:}") private String allowedRoots;
     @Value("${app.media.drive-center.max-files:100}") private int maxFiles;
@@ -110,11 +111,11 @@ public class DriveMediaCenterService {
         finally {lock.unlock();}
     }
     /** Internal entry for the Fanpage preparation ledger. The caller re-resolves a live, authorized Sheet plan. */
-    public String convertPreparedAsset(UUID workspace,DriveMediaPlan.Asset asset) {
+    public String convertPreparedAsset(UUID workspace,DriveMediaPlan.Asset asset,Set<String> verifiedSheetRoots) {
         authorize(workspace);
         if(asset==null||asset.driveId()==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required");
         var root=DriveMediaPlan.parse(asset.sourceUrl());
-        if(root.id()==null||Arrays.stream(allowedRoots.split(",")).map(String::strip).noneMatch(root.id()::equals))
+        if(root.id()==null||(!Arrays.stream(allowedRoots.split(",")).map(String::strip).anyMatch(root.id()::equals) && !(sheetRootsEnabled && verifiedSheetRoots!=null && verifiedSheetRoots.contains(root.id()))))
             throw new ApiException(HttpStatus.FORBIDDEN,"Drive root not authorized");
         if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
         try(var lease=MaintenanceGate.tryEnter()) {

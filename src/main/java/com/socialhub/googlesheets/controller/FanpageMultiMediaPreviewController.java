@@ -27,6 +27,7 @@ public class FanpageMultiMediaPreviewController {
     private final ReentrantLock lock = new ReentrantLock();
     @Value("${app.facebook.sheet-run.multi-media-preview-enabled:false}") private boolean enabled;
     @Value("${app.media.drive-center.enabled:false}") private boolean driveEnabled;
+    @Value("${app.facebook.sheet-run.multi-media-sheet-drive-roots-enabled:false}") private boolean sheetRootsEnabled;
     @Value("${app.media.drive-center.workspace-id:}") private String allowedWorkspace;
     @Value("${app.media.drive-center.allowed-root-ids:}") private String allowedRoots;
     @Value("${app.media.drive-center.max-files:100}") private int maxFiles;
@@ -44,7 +45,7 @@ public class FanpageMultiMediaPreviewController {
     public record Preview(int row, UUID accountId, int images, int videos, int actualPosts, long driveBytes,
                           int ignoredFiles, String fingerprint, List<PartPreview> parts, boolean previewOnly) {}
     record Resolved(UUID workspace, UUID connection, int row, UUID account, String content, String date,
-                    FanpageMediaPartPlan.Plan plan, long bytes, int ignored) {}
+                    FanpageMediaPartPlan.Plan plan, long bytes, int ignored, String sourceCellsHash, String first, String second) {}
     public record PrepareRequest(String fingerprint, Boolean confirmUpload) {}
     @PostMapping("/connections/{connectionId}/rows/{row}/preview")
     public Preview preview(@PathVariable UUID workspaceId, @PathVariable UUID connectionId, @PathVariable int row) {
@@ -65,7 +66,7 @@ public class FanpageMultiMediaPreviewController {
             return preparation.prepare(resolved);
         }
     }
-    private Resolved resolve(UUID workspaceId,UUID connectionId,int row) {
+    Resolved resolve(UUID workspaceId,UUID connectionId,int row) {
         access.admin(workspaceId);
         if (!enabled) throw new ApiException(HttpStatus.FORBIDDEN, "Multi-media preview disabled");
         if (row<2 || row>10001) throw bad("Invalid Sheet row");
@@ -81,6 +82,14 @@ public class FanpageMultiMediaPreviewController {
             var header=read(c.url(),prefix+"A1:M1",1);
             if(!FanpageSheetBatchRows.header(header)) throw bad("Unexpected Sheet header");
             var cells=read(c.url(),prefix+"A"+row+":M"+row,row);
+            return resolveCells(workspaceId,connectionId,row,header,cells);
+        } catch(IllegalArgumentException e) { throw bad("Invalid media plan; check source format, media limits and authorized Drive roots"); }
+        finally { lock.unlock(); }
+    }
+    Resolved resolveCells(UUID workspaceId,UUID connectionId,int row,List<String> header,List<String> cells) {
+        access.admin(workspaceId);
+        if(!enabled || row<2 || row>10001 || !FanpageSheetBatchRows.header(header)) throw bad("Invalid or disabled Fanpage media source");
+        try {
             String content=FanpageSheetBatchRows.cell(cells,1), topic=FanpageSheetBatchRows.topic(FanpageSheetBatchRows.cell(cells,2));
             String f=FanpageSheetBatchRows.cell(cells,5);
             if(!FanpageSheetBatchRows.dateValid(f)) throw bad("Invalid Sheet date");
@@ -94,6 +103,7 @@ public class FanpageMultiMediaPreviewController {
             if(!first.isBlank() || !second.isBlank()) {
                 Set<String> roots=new HashSet<>();
                 if(driveEnabled && workspaceId.toString().equals(allowedWorkspace.strip())) {
+                    if(sheetRootsEnabled) roots.addAll(sourceRoots(first,second));
                     for(String root:allowedRoots.split(",")) if(!root.isBlank()) {
                         if(!DriveMediaPlan.validId(root.strip())) throw bad("Invalid configured Drive root"); roots.add(root.strip());
                     }
@@ -104,9 +114,15 @@ public class FanpageMultiMediaPreviewController {
             UUID account=matching.getFirst().id();
             var plan=FanpageMediaPartPlan.plan(workspaceId,connectionId,row,content,FanpageSheetBatchRows.explicitType(cells,FanpageSheetBatchRows.mediaColumn(header)),
                     DriveMediaPlan.sha256(sourceHash+"|"+account+"|"+f),assets,Math.min(maxImages,10));
-            return new Resolved(workspaceId,connectionId,row,account,content,f,plan,bytes,ignored);
+            return new Resolved(workspaceId,connectionId,row,account,content,f,plan,bytes,ignored, com.socialhub.googlesheets.service.FanpageMediaSource.hash(header,cells),first,second);
         } catch(IllegalArgumentException e) { throw bad("Invalid media plan; check source format, media limits and authorized Drive roots"); }
-        finally { lock.unlock(); }
+    }
+    static Set<String> sourceRoots(String first,String second) {
+        Set<String> roots=new HashSet<>();
+        for(String value:List.of(first,second))for(String raw:value.split("\\R"))if(!raw.isBlank()) {
+            var source=DriveMediaPlan.parse(raw.strip());if(source.id()!=null)roots.add(source.id());
+        }
+        return Set.copyOf(roots);
     }
     private List<String> read(String url,String range,int row) {
         return sheets.preview(new GoogleSheetsDto.PreviewRequest(url,range)).rows().stream()
