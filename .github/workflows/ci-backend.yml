@@ -1,4 +1,4 @@
-name: Backend CI/CD (build and stage)
+name: Backend CI/CD (automatic idle deploy)
 
 on:
   push:
@@ -51,7 +51,7 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     concurrency:
       group: socialhub-staging-backend-release
       cancel-in-progress: false
@@ -60,8 +60,9 @@ jobs:
         with:
           name: socialhub-backend
           path: candidate
-      - name: Upload candidate JAR without deploying
+      - name: Stage and deploy verified JAR when idle
         env:
+          GH_TOKEN: ${{ github.token }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
@@ -78,9 +79,19 @@ jobs:
           jar=candidate/socialhub-backend-1.0.0.jar
           test -s "$jar"
           expected=$(sha256sum "$jar" | cut -d ' ' -f 1)
-          opts=(-T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known_hosts" -o ConnectTimeout=15 -i "$tmp/key")
+          require_current_main() {
+            head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+            if [[ "$head" != "$GITHUB_SHA" ]]; then
+              echo 'STALE BUILD - NO DEPLOY' >&2
+              exit 1
+            fi
+          }
+          require_current_main
+          opts=(-T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known_hosts" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -i "$tmp/key")
           ssh "${opts[@]}" "$VPS_USER@$VPS_HOST" 'umask 077; set -eu; tmp=$(mktemp "$HOME/incoming/candidate.XXXXXX"); trap '\''rm -f "$tmp"'\'' EXIT; cat > "$tmp"; test -s "$tmp"; mv -fT "$tmp" "$HOME/incoming/candidate.jar"' < "$jar"
           actual=$(ssh "${opts[@]}" "$VPS_USER@$VPS_HOST" 'sha256sum "$HOME/incoming/candidate.jar"' | cut -d ' ' -f 1)
           test "$actual" = "$expected"
           echo "SHA256: $actual"
-          echo "BACKEND PREFLIGHT UPLOAD SUCCESS - NO DEPLOY"
+          echo "BACKEND STAGE SUCCESS"
+          require_current_main
+          printf '%s\n' "$expected" | ssh "${opts[@]}" "$VPS_USER@$VPS_HOST" 'sudo -n /usr/local/sbin/socialhub-deploy-backend-auto'
