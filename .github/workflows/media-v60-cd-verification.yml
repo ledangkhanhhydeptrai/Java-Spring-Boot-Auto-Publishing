@@ -1,0 +1,57 @@
+name: Media V60 and CD V2.4 (isolated verification - no deploy)
+on:
+  push:
+    branches: ['feature/media-dynamic-workspace-v22a']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  policy-and-rollback:
+    if: github.ref == 'refs/heads/feature/media-dynamic-workspace-v22a'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify exact migration allowlist and fail-closed checks
+        run: python3 .github/verification/migration-v60/test_policy.py
+      - name: Simulated V60 deployment and recovery control flow
+        run: sudo python3 .github/verification/migration-v60/test_flow.py
+      - name: Existing deployer regression fixtures (no migration, real Docker and PostgreSQL)
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash .github/verification/rollback/verify.sh
+      - name: Record candidate deployer SHA256
+        run: sha256sum .github/verification/rollback/deployer.py
+  flyway-v60:
+    if: github.ref == 'refs/heads/feature/media-dynamic-workspace-v22a'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16.16
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: socialhub_migration_test
+        ports:
+          - 55460:5432
+        options: >-
+          --health-cmd "pg_isready -U fixture -d socialhub_migration_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Package backend (no deployment)
+        run: mvn -B clean package -Dmaven.test.skip=true
+      - name: Actual Flyway migration V59 to V60 on disposable PostgreSQL
+        env:
+          PG_FIXTURE_ID: ${{ job.services.postgres.id }}
+        run: bash .github/verification/migration-v60/verify-flyway.sh

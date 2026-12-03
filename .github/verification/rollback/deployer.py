@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Maintenance deployment; only pristine mapped Threads or paused multi-media Fanpage PENDING jobs may remain."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -27,6 +28,11 @@ PG = 'socialhub-postgres'
 MAX = 256 * 1024 * 1024
 REQUEST = '/tmp/socialhub-maintenance.request'
 STATUS = '/tmp/socialhub-maintenance.status'
+V60 = 'V60__drive_workspace_root_requests.sql'
+V60_CRC = -2004936466
+V60_SHA = 'afb5b39868188a0986278d01570ac3b455045ae615e5b7bc3352f7e878a836be'
+V59 = 'V59__fanpage_multi_media_dispatch.sql'
+
 
 
 def cmd(*args, timeout=30, **kw):
@@ -86,6 +92,86 @@ def compare(label, actual, expected):
     if diffs:
         raise ValueError(label + ' migration mismatch:\n' + '\n'.join(diffs))
     print(f'{label}: {len(expected)} migration checksums match DB', flush=True)
+
+
+def migration_bytes(jar, name):
+    with zipfile.ZipFile(jar) as z:
+        return z.read('BOOT-INF/classes/db/migration/' + name).replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+
+
+def candidate_history(live, candidate, expected, allow_v60=False):
+    """Allow no schema changes by default. Root-only opt-in is one exact SQL file."""
+    compare('LIVE', migrations(live), expected)
+    actual = migrations(candidate)
+    if not allow_v60:
+        compare('CANDIDATE', actual, expected)
+        return expected.copy()
+    if V60 in expected or V59 not in expected:
+        raise ValueError('V60 requires a V59 baseline and an unapplied V60')
+    if any(int(re.match(r'V([0-9]+)', name)[1]) >= 60 for name in expected):
+        raise ValueError('Unexpected baseline at or above V60')
+    target = dict(expected, **{V60: V60_CRC})
+    compare('CANDIDATE (approved target)', actual, target)
+    if hashlib.sha256(migration_bytes(candidate, V60)).hexdigest() != V60_SHA:
+        raise ValueError('V60 SQL SHA256 mismatch')
+    for name in expected:
+        if migration_bytes(live, name) != migration_bytes(candidate, name):
+            raise ValueError('Existing migration bytes changed: ' + name)
+    print('V60 ADDITIVE MIGRATION ALLOWLIST PASS', flush=True)
+    return target
+
+
+def v60_absent():
+    if sql("SELECT (to_regclass('public.drive_workspace_root_requests') IS NULL AND to_regclass('public.drive_workspace_root_one_approved') IS NULL)::text;") != 'true':
+        raise RuntimeError('V60 objects already exist; do not modify or repair Flyway history')
+
+
+def v60_applied():
+    if sql("SELECT (to_regclass('public.drive_workspace_root_requests') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_index WHERE indexrelid=to_regclass('public.drive_workspace_root_one_approved') AND indisunique AND indisvalid))::text;") != 'true':
+        raise RuntimeError('V60 schema verification failed')
+    if sql('SELECT count(*) FROM public.drive_workspace_root_requests;') != '0':
+        raise RuntimeError('Unexpected V60 data before maintenance release')
+
+
+def broker_idle():
+    r = cmd('/usr/bin/docker', 'exec', 'socialhub-rabbitmq', 'rabbitmqctl', '-q', 'list_queues', '-p', '/', 'name', 'messages_ready', 'messages_unacknowledged', 'consumers', timeout=75, stdout=subprocess.PIPE, text=True)
+    rows = [line.split('\t') for line in r.stdout.splitlines() if line.strip() and line != 'name\tmessages_ready\tmessages_unacknowledged\tconsumers']
+    if not rows or any(len(row) != 4 or not row[0] or any(v != '0' for v in row[1:]) for row in rows):
+        raise RuntimeError('RabbitMQ is not idle or output is invalid')
+    print(f'RABBITMQ IDLE PASS ({len(rows)} queues)', flush=True)
+
+
+@contextmanager
+def migration_approval_lock(enabled):
+    if not enabled:
+        yield
+        return
+    # Serialize with the existing auto/approved wrappers, before acquiring deploy.lock.
+    base = BASE / 'deploy'
+    if base.is_symlink() or base.stat().st_uid != 0 or base.stat().st_mode & 0o077:
+        raise RuntimeError('Migration requires a private root-owned deploy directory')
+    with (base / 'backend-approval.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (base / 'backend-approval.json').exists():
+            raise RuntimeError('Existing manual approval; resolve before migration')
+        inside('sh', '-c', 'test ! -e /tmp/socialhub-maintenance.request && test ! -L /tmp/socialhub-maintenance.request')
+        broker_idle()
+        yield
+
+
+def all_jobs_snapshot():
+    # Include published jobs (not just pending jobs) and attempts, bounded by the existing read-only timeout.
+    value = sql("""SELECT json_build_array(
+        (SELECT count(*) FROM publishing_jobs),
+        (SELECT md5(coalesce(string_agg(md5(to_jsonb(j)::text), '' ORDER BY id), '')) FROM publishing_jobs j),
+        (SELECT count(*) FROM publishing_attempts),
+        (SELECT md5(coalesce(string_agg(md5(to_jsonb(a)::text), '' ORDER BY md5(to_jsonb(a)::text)), '')) FROM publishing_attempts a));""")
+    return json.loads(value)
+
+
+def verify_all_jobs(expected):
+    if expected is not None and all_jobs_snapshot() != expected:
+        raise RuntimeError('Publishing jobs or attempts changed during V60 deployment')
 
 
 def sha(path):
@@ -398,16 +484,19 @@ def main():
     mode.add_argument('--deploy', action='store_true', help='Operator-approved idle maintenance window ONLY')
     mode.add_argument('--maintenance-test', action='store_true', help='Exercise integrated marker and drain without restart')
     p.add_argument('--expected-sha256', required=True)
+    p.add_argument('--allow-v60', action='store_true', help='ROOT ONLY: explicit approval of the reviewed V60 migration for this exact candidate digest')
     args = p.parse_args()
     if os.geteuid() != 0 or not re.fullmatch(r'[0-9a-f]{64}', args.expected_sha256):
         raise ValueError('Root and a valid expected SHA256 required')
+    if args.allow_v60 and args.maintenance_test:
+        p.error('--allow-v60 cannot be combined with --maintenance-test')
     os.umask(0o077)
     for d in (BASE/'deploy', BACKUPS, LIVE.parent):
         if d.is_symlink() or not d.is_dir() or d.stat().st_uid != 0 or d.stat().st_mode & 0o022:
             raise ValueError('Unsafe or missing root-owned directory: ' + str(d))
     if LIVE.is_symlink() or not stat.S_ISREG(LIVE.stat().st_mode) or LIVE.stat().st_uid != 0:
         raise ValueError('Unexpected live JAR')
-    with LOCK.open('a') as lock:
+    with migration_approval_lock(args.allow_v60), LOCK.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with tempfile.TemporaryDirectory(prefix='.backend-cd-', dir=LIVE.parent) as tmp:
             staged = Path(tmp)/'candidate.jar'
@@ -418,8 +507,9 @@ def main():
                 raise ValueError('Candidate size or expected SHA256 mismatch')
             verify_mount()
             expected = history()
-            compare('LIVE', migrations(LIVE), expected)
-            compare('CANDIDATE', migrations(staged), expected)
+            target = candidate_history(LIVE, staged, expected, args.allow_v60)
+            if args.allow_v60:
+                v60_absent()
             require_gate(LIVE)
             require_gate(staged)
             idle()
@@ -441,6 +531,10 @@ def main():
             try:
                 check_closed(token, since)
                 expected_pending = idle()  # Snapshot only after the admission gate is drained.
+                expected_jobs = all_jobs_snapshot() if args.allow_v60 else None
+                if args.allow_v60:
+                    broker_idle()
+                    v60_absent()
                 if args.maintenance_test:
                     check_closed(token, since)
                     verify_preserved(expected_pending)
@@ -450,16 +544,24 @@ def main():
                 saved = backup(expected)
                 check_closed(token, since)
                 verify_preserved(expected_pending)
+                verify_all_jobs(expected_jobs)
                 if history() != expected:
                     raise RuntimeError('Flyway history changed before stop')
+                if args.allow_v60:
+                    v60_absent()
+                    broker_idle()
                 replaced = False
                 stop_attempted = False
                 try:
                     stop_attempted = True
                     stop()
                     verify_preserved(expected_pending)
+                    verify_all_jobs(expected_jobs)
                     if history() != expected:
                         raise RuntimeError('Flyway history changed')
+                    if args.allow_v60:
+                        v60_absent()
+                        broker_idle()
                     staged.chmod(stat.S_IMODE(LIVE.stat().st_mode))
                     os.replace(staged, LIVE)
                     replaced = True
@@ -468,9 +570,13 @@ def main():
                     if inside('sha256sum', '/app/app.jar').split()[0] != args.expected_sha256:
                         raise RuntimeError('Running JAR digest differs from candidate')
                     check_closed(token, restart_time)
-                    if history() != expected:
-                        raise RuntimeError('Unexpected Flyway change after startup')
+                    if history() != target:
+                        raise RuntimeError('Unexpected Flyway history after startup')
+                    if args.allow_v60:
+                        v60_applied()
+                        broker_idle()
                     verify_preserved(expected_pending)
+                    verify_all_jobs(expected_jobs)
                 except BaseException:
                     print(f'RECOVERY: original JAR and DB backup at {saved}', file=sys.stderr, flush=True)
                     if stop_attempted and not replaced:
@@ -481,14 +587,20 @@ def main():
                         print('Original JAR retained; maintenance remains enabled', file=sys.stderr, flush=True)
                     elif replaced:
                         if history() != expected:
-                            raise RuntimeError('Rollback blocked: migration history changed')
+                            raise RuntimeError('Rollback blocked: migration history changed; keep maintenance and use reviewed forward recovery')
+                        if args.allow_v60:
+                            v60_absent()
+                        verify_all_jobs(expected_jobs)
                         if inspect()['State']['Running']:
                             marker_matches(token)
                             verify_preserved(expected_pending)
                             stop()
                         verify_preserved(expected_pending)
                         if history() != expected:
-                            raise RuntimeError('Rollback blocked: migration history changed')
+                            raise RuntimeError('Rollback blocked: migration history changed; keep maintenance and use reviewed forward recovery')
+                        if args.allow_v60:
+                            v60_absent()
+                        verify_all_jobs(expected_jobs)
                         restore = Path(tmp)/'restore.jar'
                         shutil.copy2(saved/'socialhub-backend.jar', restore)
                         os.replace(restore, LIVE)
@@ -500,6 +612,7 @@ def main():
                         if history() != expected:
                             raise RuntimeError('Rollback history mismatch')
                         verify_preserved(expected_pending)
+                        verify_all_jobs(expected_jobs)
                         print('ROLLBACK JAR OK (database untouched; maintenance remains enabled)', file=sys.stderr, flush=True)
                     raise
                 release_marker(token)
