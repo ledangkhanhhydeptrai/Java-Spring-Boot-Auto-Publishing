@@ -1,13 +1,13 @@
 name: Media V61 OAuth (isolated verification - no deploy)
 on:
   push:
-    branches: ['feature/media-drive-oauth-v22b']
+    branches: ['feature/media-drive-oauth-v22b', 'feature/media-drive-oauth-v22c']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   verify:
-    if: github.ref == 'refs/heads/feature/media-drive-oauth-v22b'
+    if: github.ref == 'refs/heads/feature/media-drive-oauth-v22b' || github.ref == 'refs/heads/feature/media-drive-oauth-v22c'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:

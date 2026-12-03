@@ -68,7 +68,7 @@ public class DriveOAuthService {
     public Status status(UUID workspace){access.owner(workspace);var b=binding(workspace);return new Status(enabled&&mediaEnabled,b==null?(fixed(workspace)?"LEGACY_FIXED":"LEGACY"):b.status());}
     public Start start(UUID workspace){
         access.owner(workspace); configured();
-        if(fixed(workspace))throw error(HttpStatus.CONFLICT,"The original Fanpage workspace retains its legacy Drive configuration");
+        // Explicit owner consent may switch interactive Drive access; Fanpage preparation remains legacy.
         UUID owner=access.userId();
         try(var l=lease()){
             UUID generation=UUID.randomUUID();String state=random(), verifier=random();
@@ -87,7 +87,7 @@ public class DriveOAuthService {
     }
     public Status finish(UUID workspace,Finish req){
         access.owner(workspace);configured();
-        if(fixed(workspace))throw error(HttpStatus.CONFLICT,"The original Fanpage workspace retains its legacy Drive configuration");
+        // Explicit owner consent may switch interactive Drive access; Fanpage preparation remains legacy.
         UUID owner=access.userId();
         if(req==null||req.state()==null||!req.state().matches("[A-Za-z0-9_-]{43}")||req.code()==null||req.code().isBlank()||req.code().length()>4096)throw error(HttpStatus.BAD_REQUEST,"Invalid Google OAuth callback");
         try(var l=lease()){
