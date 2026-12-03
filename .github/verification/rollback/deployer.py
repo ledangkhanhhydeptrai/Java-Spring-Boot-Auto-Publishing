@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Maintenance deployment; only pristine mapped Threads PENDING jobs may remain."""
+"""Maintenance deployment; only pristine mapped Threads or paused multi-media Fanpage PENDING jobs may remain."""
 import argparse
 import fcntl
 import hashlib
@@ -94,10 +94,65 @@ def sha(path):
 
 
 def idle():
-    # Narrow exception: only never-attempted, consistently mapped Threads sheet jobs.
+    # Narrow exception: pristine Threads and explicitly paused, fully mapped multi-media Fanpage runs.
     # A PENDING job is durable state, not an in-flight network operation.
     result = json.loads(sql("""
-        WITH pending AS (
+        WITH fan_scope AS MATERIALIZED (
+            SELECT r.id AS run_id, r.workspace_id, g.connection_id,
+                   md5(jsonb_build_array(to_jsonb(r),to_jsonb(g),to_jsonb(t),to_jsonb(c))::text) AS scope_hash
+            FROM facebook_bulk_runs r
+            JOIN fanpage_pilot_control g ON g.run_id=r.id AND g.workspace_id=r.workspace_id
+            JOIN fanpage_auto_start t ON t.run_id=r.id AND t.workspace_id=r.workspace_id AND t.connection_id=g.connection_id
+            JOIN google_sheet_connections c ON c.id=g.connection_id AND c.workspace_id=r.workspace_id
+            WHERE r.status='RUNNING' AND g.enabled IS FALSE AND t.state='PAUSED'
+              AND c.sync_status='SYNCED' AND c.writeback_enabled IS TRUE
+              AND (SELECT count(*) FROM fanpage_auto_start t2 WHERE t2.run_id=r.id)=1
+              AND EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
+                          WHERE b.bulk_run_id=r.id AND j.status IS DISTINCT FROM 'PUBLISHED')
+        ), fan_sources AS MATERIALIZED (
+            SELECT v.* FROM fanpage_media_job_sources v
+            JOIN (SELECT DISTINCT workspace_id,connection_id FROM fan_scope) s
+              ON s.workspace_id=v.workspace_id AND s.connection_id=v.connection_id
+        ), fan_members AS MATERIALIZED (
+            SELECT s.run_id, b.publishing_job_id AS id, j.status,
+                (j.id IS NOT NULL AND v.publishing_job_id IS NOT NULL
+                 AND f.id IS NOT NULL AND part.publishing_job_id=j.id
+                 AND f.receipt_error IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM fanpage_media_parts z
+                     LEFT JOIN facebook_bulk_run_jobs bm ON bm.publishing_job_id=z.publishing_job_id
+                     WHERE z.preparation_id=f.id AND bm.bulk_run_id IS DISTINCT FROM s.run_id)
+                 AND ((j.status='PUBLISHED' AND j.published_at IS NOT NULL
+                       AND nullif(btrim(j.external_post_id),'') IS NOT NULL
+                       AND nullif(btrim(j.published_url),'') IS NOT NULL
+                       AND j.locked_until IS NULL AND j.next_retry_at IS NULL)
+                   OR (j.status='PENDING' AND j.attempt_count=0 AND j.scheduled_at IS NOT NULL
+                       AND j.locked_until IS NULL AND j.processing_started_at IS NULL
+                       AND j.external_post_id IS NULL AND j.published_url IS NULL AND j.published_at IS NULL
+                       AND j.next_retry_at IS NULL AND j.last_error IS NULL AND f.receipt_written_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id)))) IS TRUE AS safe,
+                md5(jsonb_build_array(s.scope_hash,to_jsonb(b),to_jsonb(j),to_jsonb(v),to_jsonb(f),to_jsonb(part),
+                    to_jsonb(child),to_jsonb(parent),to_jsonb(a),to_jsonb(e),to_jsonb(x),
+                    (SELECT jsonb_agg(to_jsonb(z) ORDER BY z.asset_number) FROM fanpage_media_part_assets z
+                     WHERE z.preparation_id=f.id AND z.part_number=part.part_number),
+                    (SELECT jsonb_agg(to_jsonb(z) ORDER BY to_jsonb(z)) FROM post_media z WHERE z.post_id=child.id),
+                    (SELECT jsonb_agg(to_jsonb(z) ORDER BY to_jsonb(z)) FROM publishing_attempts z WHERE z.publishing_job_id=j.id)
+                )::text) AS member_hash
+            FROM fan_scope s JOIN facebook_bulk_run_jobs b ON b.bulk_run_id=s.run_id
+            LEFT JOIN publishing_jobs j ON j.id=b.publishing_job_id
+            LEFT JOIN fan_sources v ON v.publishing_job_id=j.id AND v.workspace_id=s.workspace_id
+                AND v.connection_id=s.connection_id AND v.account_id=j.social_account_id AND v.child_post_id=j.post_id
+            LEFT JOIN fanpage_media_preparations f ON f.id=v.preparation_id
+            LEFT JOIN fanpage_media_parts part ON part.preparation_id=f.id AND part.part_number=v.part_number
+            LEFT JOIN posts child ON child.id=j.post_id
+            LEFT JOIN posts parent ON parent.id=f.parent_post_id
+            LEFT JOIN social_accounts a ON a.id=j.social_account_id
+            LEFT JOIN excel_imports e ON e.id=f.import_id
+            LEFT JOIN excel_import_rows x ON x.id=f.excel_row_id
+        ), fan_checks AS MATERIALIZED (
+            SELECT run_id, bool_and(safe) AND count(*)=count(DISTINCT id) AS safe,
+                   md5(jsonb_agg(jsonb_build_array(id,member_hash) ORDER BY id,member_hash)::text) AS run_hash
+            FROM fan_members GROUP BY run_id
+        ), pending AS (
             SELECT j.id, to_jsonb(j) AS job_data, to_jsonb(m) AS mapping_data,
                    r.id AS run_id, r.state AS run_state,
                    (j.status = 'PENDING' AND a.platform = 'THREADS'
@@ -116,6 +171,13 @@ def idle():
             LEFT JOIN posts p ON p.id=j.post_id
             LEFT JOIN threads_sheet_auto_jobs m ON m.job_id=j.id
             LEFT JOIN threads_sheet_auto_runs r ON r.id=m.run_id
+            WHERE j.status IS DISTINCT FROM 'PUBLISHED' AND a.platform IS DISTINCT FROM 'FACEBOOK_PAGE'
+            UNION ALL
+            SELECT j.id,to_jsonb(j),jsonb_build_object('fanpage_run_hash',fc.run_hash),
+                   fm.run_id,'PAUSED', (fm.safe AND fc.safe AND fm.status='PENDING') IS TRUE
+            FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id AND a.platform='FACEBOOK_PAGE'
+            LEFT JOIN fan_members fm ON fm.id=j.id
+            LEFT JOIN fan_checks fc ON fc.run_id=fm.run_id
             WHERE j.status IS DISTINCT FROM 'PUBLISHED'
         )
         SELECT json_build_object(
@@ -131,7 +193,7 @@ def idle():
         raise RuntimeError('DEPLOY BLOCKED: active Fanpage states={fanpage}, enabled gates={gates}, Threads preparing={preparing}, unsafe jobs={unsafe}'.format(**result))
     if not isinstance(result['pending'], int) or not re.fullmatch(r'[0-9a-f]{32}', result['fingerprint']):
         raise RuntimeError('Unexpected pending snapshot')
-    print(f"Idle guard PASS (safe Threads PENDING={result['pending']}; no unsafe jobs)", flush=True)
+    print(f"Idle guard PASS (safe Threads/Fanpage PENDING={result['pending']}; no unsafe jobs)", flush=True)
     return result['pending'], result['fingerprint']
 
 
@@ -334,6 +396,8 @@ def main():
                     replaced = True
                     restart_time = now_ms()
                     start()
+                    if inside('sha256sum', '/app/app.jar').split()[0] != args.expected_sha256:
+                        raise RuntimeError('Running JAR digest differs from candidate')
                     check_closed(token, restart_time)
                     if history() != expected:
                         raise RuntimeError('Unexpected Flyway change after startup')
@@ -361,6 +425,8 @@ def main():
                         os.replace(restore, LIVE)
                         recovery_time = now_ms()
                         start()
+                        if inside('sha256sum', '/app/app.jar').split()[0] != sha(saved/'socialhub-backend.jar'):
+                            raise RuntimeError('Running rollback JAR digest mismatch')
                         check_closed(token, recovery_time)
                         if history() != expected:
                             raise RuntimeError('Rollback history mismatch')

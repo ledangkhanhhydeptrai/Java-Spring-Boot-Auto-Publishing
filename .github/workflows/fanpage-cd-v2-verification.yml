@@ -1,0 +1,20 @@
+name: Fanpage Safe Deploy V2 (isolated verification)
+on:
+  push:
+    branches: [fix/fanpage-safe-deploy-v2]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/fix/fanpage-safe-deploy-v2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify deployer in disposable Docker fixtures
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash .github/verification/rollback/verify.sh
+      - name: Record tested deployer digest
+        run: sha256sum .github/verification/rollback/deployer.py
