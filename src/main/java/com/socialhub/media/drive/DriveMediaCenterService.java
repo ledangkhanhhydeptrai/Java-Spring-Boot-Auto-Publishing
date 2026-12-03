@@ -24,6 +24,7 @@ public class DriveMediaCenterService {
     @Value("${app.facebook.sheet-run.multi-media-sheet-drive-roots-enabled:false}") private boolean sheetRootsEnabled;
     @Value("${app.media.drive-center.workspace-id:}") private String allowedWorkspace;
     @Value("${app.media.drive-center.allowed-root-ids:}") private String allowedRoots;
+    @Value("${app.media.drive-center.additional-workspace-roots:}") private String additionalWorkspaceRoots;
     @Value("${app.media.drive-center.max-files:100}") private int maxFiles;
     @Value("${app.media.drive-center.max-entries:1000}") private int maxEntries;
     @Value("${app.media.drive-center.max-depth:10}") private int maxDepth;
@@ -37,13 +38,15 @@ public class DriveMediaCenterService {
     public record Result(boolean preview,String fingerprint,long driveBytes,List<Item> items,List<String> ignored){}
     public record BatchRequest(String fingerprint,int cursor,boolean confirmUpload){}
     public record BatchResult(String fingerprint,int cursor,int nextCursor,int total,boolean done,List<Item> items){}
-    // Single authorized workspace pilot; in-memory preview only. Restart requires re-preview.
-    private DriveMediaPlan.Plan batchPlan;
+    // Workspace-scoped bounded in-memory plans; restart or eviction requires re-preview.
+    private final Map<UUID,DriveMediaPlan.Plan> batchPlans=new LinkedHashMap<>(16,.75f,true) {
+        protected boolean removeEldestEntry(Map.Entry<UUID,DriveMediaPlan.Plan> e){return size()>16;}
+    };
     private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(DriveMediaCenterService.class);
     private record Cells(String first,String second){}
     public Result direct(UUID workspace,Request req,boolean convert) {
         authorize(workspace); if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
-        return execute(workspace,new Cells(req.first(),req.second()),req.fingerprint(),req.confirmUpload(),convert);
+        return execute(workspace,new Cells(req.first(),req.second()),req.fingerprint(),req.confirmUpload(),convert,true);
     }
     public Result sheetRow(UUID workspace,UUID connection,int row,RowRequest req,boolean convert) {
         authorize(workspace);
@@ -55,22 +58,34 @@ public class DriveMediaCenterService {
               AND s.present_in_sheet AND s.source_row_number=?
             """,(rs,n)->new Cells(rs.getString(1),rs.getString(2)),connection,workspace,row);
         if(cells.size()!=1) throw new ApiException(HttpStatus.NOT_FOUND,"Synced Sheet row not found");
-        return execute(workspace,cells.get(0),req.fingerprint(),req.confirmUpload(),convert);
+        return execute(workspace,cells.get(0),req.fingerprint(),req.confirmUpload(),convert,true);
+    }
+    public Result inspect(UUID workspace,Request req) {
+        authorize(workspace);
+        if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
+        return execute(workspace,new Cells(req.first(),req.second()),null,false,false,false);
+    }
+    private Set<String> roots(UUID workspace) {
+        try {
+            var roots=DriveWorkspaceRoots.parse(allowedWorkspace,allowedRoots,additionalWorkspaceRoots).get(workspace);
+            if(roots==null) throw new ApiException(HttpStatus.FORBIDDEN,"Drive media center is not enabled for this workspace");
+            return roots;
+        } catch(IllegalArgumentException e) { throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Invalid Drive workspace configuration"); }
     }
     private void authorize(UUID workspace) {
         access.admin(workspace);
-        if(!enabled||!workspace.toString().equals(allowedWorkspace.strip())) throw new ApiException(HttpStatus.FORBIDDEN,"Drive media center is not enabled for this workspace");
+        if(!enabled) throw new ApiException(HttpStatus.FORBIDDEN,"Drive media center is not enabled for this workspace");
+        roots(workspace);
     }
-    private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert) {
+    private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert,boolean savePlan) {
         if(convert&&(!confirm||expected==null||!expected.matches("[a-f0-9]{64}"))) throw new ApiException(HttpStatus.BAD_REQUEST,"Preview first and confirm upload with fingerprint");
         if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
         try(var lease=MaintenanceGate.tryEnter()) {
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
-            Set<String> roots=new HashSet<>();
-            for(String root:allowedRoots.split(",")){if(root.isBlank())continue;root=root.strip();if(!DriveMediaPlan.validId(root))throw new IllegalArgumentException("Invalid configured Drive root ID");roots.add(root);}
+            Set<String> roots=roots(workspace);
             var plan=DriveMediaPlan.plan(cells.first(),cells.second(),roots,drive,new DriveMediaPlan.Limits(maxFiles,maxEntries,maxDepth,maxImage*1024L*1024,maxVideo*1024L*1024,maxTotal*1024L*1024));
             if(convert&&!plan.fingerprint().equals(expected)) throw new ApiException(HttpStatus.CONFLICT,"Source media changed; preview again");
-            if(!convert) batchPlan=plan;
+            if(!convert && savePlan) batchPlans.put(workspace,plan);
             if(convert && plan.assets().size()>10) throw new ApiException(HttpStatus.BAD_REQUEST,"Use convert-batch for a large plan");
             List<Item> items=new ArrayList<>();
             for(var a:plan.assets()) {
@@ -91,7 +106,7 @@ public class DriveMediaCenterService {
         if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
         try(var lease=MaintenanceGate.tryEnter()) {
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
-            var plan=batchPlan;
+            var plan=batchPlans.get(workspace);
             if(plan==null||!plan.fingerprint().equals(req.fingerprint()))
                 throw new ApiException(HttpStatus.CONFLICT,"Preview missing or changed; preview again");
             int start=req.cursor();
@@ -115,7 +130,7 @@ public class DriveMediaCenterService {
         authorize(workspace);
         if(asset==null||asset.driveId()==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required");
         var root=DriveMediaPlan.parse(asset.sourceUrl());
-        if(root.id()==null||(!Arrays.stream(allowedRoots.split(",")).map(String::strip).anyMatch(root.id()::equals) && !(sheetRootsEnabled && verifiedSheetRoots!=null && verifiedSheetRoots.contains(root.id()))))
+        if(root.id()==null||(!roots(workspace).contains(root.id()) && !(sheetRootsEnabled && workspace.toString().equals(allowedWorkspace.strip()) && verifiedSheetRoots!=null && verifiedSheetRoots.contains(root.id()))))
             throw new ApiException(HttpStatus.FORBIDDEN,"Drive root not authorized");
         if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
         try(var lease=MaintenanceGate.tryEnter()) {

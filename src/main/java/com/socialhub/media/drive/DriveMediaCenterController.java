@@ -10,6 +10,8 @@ public class DriveMediaCenterController {
     public DriveMediaCenterController(DriveMediaCenterService service){this.service=service;}
     @PostMapping("/preview")
     public DriveMediaCenterService.Result preview(@PathVariable UUID workspaceId,@RequestBody DriveMediaCenterService.Request request){return service.direct(workspaceId,request,false);}
+    @PostMapping("/inspect")
+    public DriveMediaCenterService.Result inspect(@PathVariable UUID workspaceId,@RequestBody DriveMediaCenterService.Request request){return service.inspect(workspaceId,request);}
     @PostMapping("/convert")
     public DriveMediaCenterService.Result convert(@PathVariable UUID workspaceId,@RequestBody DriveMediaCenterService.Request request){return service.direct(workspaceId,request,true);}
     @PostMapping("/convert-batch")
