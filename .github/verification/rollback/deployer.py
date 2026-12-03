@@ -34,7 +34,7 @@ def cmd(*args, timeout=30, **kw):
 
 
 def sql(query):
-    r = cmd('/usr/bin/docker', 'exec', '-e', 'PGOPTIONS=-c statement_timeout=10000 -c lock_timeout=3000 -c default_transaction_read_only=on', PG,
+    r = cmd('/usr/bin/docker', 'exec', '-e', 'PGOPTIONS=-c statement_timeout=10000 -c lock_timeout=3000 -c default_transaction_read_only=on -c jit=off', PG,
             'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', 'socialhub', '-d', 'socialhub_test', '-At', '-F', '\t', '-c', query,
             stdout=subprocess.PIPE, text=True)
     return r.stdout.strip()
@@ -110,10 +110,14 @@ def idle():
               AND EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
                           WHERE b.bulk_run_id=r.id AND j.status IS DISTINCT FROM 'PUBLISHED')
         ), fan_sources AS MATERIALIZED (
-            SELECT v.* FROM fanpage_media_job_sources v
-            JOIN (SELECT DISTINCT workspace_id,connection_id FROM fan_scope) s
-              ON s.workspace_id=v.workspace_id AND s.connection_id=v.connection_id
-        ), fan_members AS MATERIALIZED (
+            SELECT v.*
+            FROM (SELECT DISTINCT workspace_id,connection_id FROM fan_scope) s
+            CROSS JOIN LATERAL (
+                SELECT v0.* FROM fanpage_media_job_sources v0
+                WHERE v0.workspace_id=s.workspace_id AND v0.connection_id=s.connection_id
+                OFFSET 0
+            ) v
+        ), fan_member_keys AS MATERIALIZED (
             SELECT s.run_id, b.publishing_job_id AS id, j.status,
                 (j.id IS NOT NULL AND v.publishing_job_id IS NOT NULL
                  AND f.id IS NOT NULL AND part.publishing_job_id=j.id
@@ -130,13 +134,11 @@ def idle():
                        AND j.external_post_id IS NULL AND j.published_url IS NULL AND j.published_at IS NULL
                        AND j.next_retry_at IS NULL AND j.last_error IS NULL AND f.receipt_written_at IS NULL
                        AND NOT EXISTS (SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id)))) IS TRUE AS safe,
-                md5(jsonb_build_array(s.scope_hash,to_jsonb(b),to_jsonb(j),to_jsonb(v),to_jsonb(f),to_jsonb(part),
-                    to_jsonb(child),to_jsonb(parent),to_jsonb(a),to_jsonb(e),to_jsonb(x),
-                    (SELECT jsonb_agg(to_jsonb(z) ORDER BY z.asset_number) FROM fanpage_media_part_assets z
-                     WHERE z.preparation_id=f.id AND z.part_number=part.part_number),
-                    (SELECT jsonb_agg(to_jsonb(z) ORDER BY to_jsonb(z)) FROM post_media z WHERE z.post_id=child.id),
-                    (SELECT jsonb_agg(to_jsonb(z) ORDER BY to_jsonb(z)) FROM publishing_attempts z WHERE z.publishing_job_id=j.id)
-                )::text) AS member_hash
+                s.scope_hash, b.id AS mapping_id, j.id AS job_id,
+                md5(to_jsonb(v)::text) AS source_hash,
+                f.id AS prep_id, part.preparation_id AS part_prep_id,
+                part.part_number AS part_no, child.id AS child_id, parent.id AS parent_id,
+                a.id AS account_id, e.id AS import_id, x.id AS excel_row_id
             FROM fan_scope s JOIN facebook_bulk_run_jobs b ON b.bulk_run_id=s.run_id
             LEFT JOIN publishing_jobs j ON j.id=b.publishing_job_id
             LEFT JOIN fan_sources v ON v.publishing_job_id=j.id AND v.workspace_id=s.workspace_id
@@ -148,6 +150,73 @@ def idle():
             LEFT JOIN social_accounts a ON a.id=j.social_account_id
             LEFT JOIN excel_imports e ON e.id=f.import_id
             LEFT JOIN excel_import_rows x ON x.id=f.excel_row_id
+), h_mapping AS MATERIALIZED (
+            SELECT z.id AS id, md5(to_jsonb(z)::text) AS digest
+            FROM facebook_bulk_run_jobs z
+            JOIN (SELECT DISTINCT mapping_id AS id FROM fan_member_keys WHERE mapping_id IS NOT NULL) k ON k.id=z.id
+        ), h_job AS MATERIALIZED (
+            SELECT z.id AS id, md5(to_jsonb(z)::text) AS digest
+            FROM publishing_jobs z
+            JOIN (SELECT DISTINCT job_id AS id FROM fan_member_keys WHERE job_id IS NOT NULL) k ON k.id=z.id
+        ), h_prep AS MATERIALIZED (
+            SELECT z.id AS id, md5(to_jsonb(z)::text) AS digest
+            FROM fanpage_media_preparations z
+            JOIN (SELECT DISTINCT prep_id AS id FROM fan_member_keys WHERE prep_id IS NOT NULL) k ON k.id=z.id
+        ), h_account AS MATERIALIZED (
+            SELECT z.id AS id, md5(to_jsonb(z)::text) AS digest
+            FROM social_accounts z
+            JOIN (SELECT DISTINCT account_id AS id FROM fan_member_keys WHERE account_id IS NOT NULL) k ON k.id=z.id
+        ), h_import AS MATERIALIZED (
+            SELECT z.id AS id, md5(to_jsonb(z)::text) AS digest
+            FROM excel_imports z
+            JOIN (SELECT DISTINCT import_id AS id FROM fan_member_keys WHERE import_id IS NOT NULL) k ON k.id=z.id
+        ), h_excel_row AS MATERIALIZED (
+            SELECT z.id AS id, md5(to_jsonb(z)::text) AS digest
+            FROM excel_import_rows z
+            JOIN (SELECT DISTINCT excel_row_id AS id FROM fan_member_keys WHERE excel_row_id IS NOT NULL) k ON k.id=z.id
+        ), h_posts AS MATERIALIZED (
+            SELECT z.id, md5(to_jsonb(z)::text) AS digest FROM posts z
+            JOIN (SELECT child_id AS id FROM fan_member_keys WHERE child_id IS NOT NULL
+                  UNION SELECT parent_id AS id FROM fan_member_keys WHERE parent_id IS NOT NULL) k ON k.id=z.id
+        ), h_parts AS MATERIALIZED (
+            SELECT z.preparation_id,z.part_number,md5(to_jsonb(z)::text) AS digest
+            FROM fanpage_media_parts z
+            JOIN (SELECT DISTINCT part_prep_id,part_no FROM fan_member_keys WHERE part_prep_id IS NOT NULL) k
+              ON k.part_prep_id=z.preparation_id AND k.part_no=z.part_number
+        ), h_assets AS MATERIALIZED (
+            SELECT z.preparation_id,z.part_number,
+                   md5(jsonb_agg(to_jsonb(z) ORDER BY z.asset_number)::text) AS digest
+            FROM fanpage_media_part_assets z
+            JOIN (SELECT DISTINCT prep_id,part_no FROM fan_member_keys WHERE prep_id IS NOT NULL AND part_no IS NOT NULL) k
+              ON k.prep_id=z.preparation_id AND k.part_no=z.part_number
+            GROUP BY z.preparation_id,z.part_number
+        ), h_media AS MATERIALIZED (
+            SELECT z.post_id AS id, md5(jsonb_agg(to_jsonb(z) ORDER BY to_jsonb(z))::text) AS digest
+            FROM post_media z
+            JOIN (SELECT DISTINCT child_id AS id FROM fan_member_keys WHERE child_id IS NOT NULL) k ON k.id=z.post_id
+            GROUP BY z.post_id
+        ), h_attempts AS MATERIALIZED (
+            SELECT z.publishing_job_id AS id, md5(jsonb_agg(to_jsonb(z) ORDER BY to_jsonb(z))::text) AS digest
+            FROM publishing_attempts z
+            JOIN (SELECT DISTINCT job_id AS id FROM fan_member_keys WHERE job_id IS NOT NULL) k ON k.id=z.publishing_job_id
+            GROUP BY z.publishing_job_id
+        ), fan_members AS MATERIALIZED (
+            SELECT k.run_id,k.id,k.status,k.safe,
+                   md5(jsonb_build_array(k.scope_hash,k.source_hash,
+                       h_mapping.digest, h_job.digest, h_prep.digest, h_account.digest, h_import.digest, h_excel_row.digest, hc.digest, hp.digest, ht.digest, ha.digest, h_media.digest, h_attempts.digest)::text) AS member_hash
+            FROM fan_member_keys k
+            LEFT JOIN h_mapping ON h_mapping.id=k.mapping_id
+            LEFT JOIN h_job ON h_job.id=k.job_id
+            LEFT JOIN h_prep ON h_prep.id=k.prep_id
+            LEFT JOIN h_account ON h_account.id=k.account_id
+            LEFT JOIN h_import ON h_import.id=k.import_id
+            LEFT JOIN h_excel_row ON h_excel_row.id=k.excel_row_id
+            LEFT JOIN h_posts hc ON hc.id=k.child_id
+            LEFT JOIN h_posts hp ON hp.id=k.parent_id
+            LEFT JOIN h_parts ht ON ht.preparation_id=k.part_prep_id AND ht.part_number=k.part_no
+            LEFT JOIN h_assets ha ON ha.preparation_id=k.prep_id AND ha.part_number=k.part_no
+            LEFT JOIN h_media ON h_media.id=k.child_id
+            LEFT JOIN h_attempts ON h_attempts.id=k.job_id
         ), fan_checks AS MATERIALIZED (
             SELECT run_id, bool_and(safe) AND count(*)=count(DISTINCT id) AS safe,
                    md5(jsonb_agg(jsonb_build_array(id,member_hash) ORDER BY id,member_hash)::text) AS run_hash

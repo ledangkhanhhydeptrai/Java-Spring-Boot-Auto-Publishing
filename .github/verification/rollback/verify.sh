@@ -153,13 +153,18 @@ baseline=idle()
 assert baseline[0]==2, baseline
 for forward, reverse in [
     ("UPDATE publishing_jobs SET scheduled_at='2099-01-02' WHERE id=11", "UPDATE publishing_jobs SET scheduled_at='2099-01-01' WHERE id=11"),
-    ("UPDATE publishing_jobs SET published_url='https://example.invalid/changed' WHERE id=10", "UPDATE publishing_jobs SET published_url='https://example.invalid/published' WHERE id=10")]:
+    ("UPDATE publishing_jobs SET published_url='https://example.invalid/changed' WHERE id=10", "UPDATE publishing_jobs SET published_url='https://example.invalid/published' WHERE id=10"),
+    ("UPDATE excel_import_rows SET processing_status='IMPORTED' WHERE id=10", "UPDATE excel_import_rows SET processing_status='AUTO_SCHEDULED' WHERE id=10"),
+    ("UPDATE fanpage_media_preparations SET source_date='2099-01-02' WHERE id=10", "UPDATE fanpage_media_preparations SET source_date='2099-01-01' WHERE id=10"),
+    ("UPDATE fanpage_media_part_assets SET public_url='https://example.invalid/changed-video' WHERE part_number=2; UPDATE post_media SET public_url='https://example.invalid/changed-video',source_url='https://example.invalid/changed-video' WHERE post_id=12", "UPDATE fanpage_media_part_assets SET public_url='https://example.invalid/video' WHERE part_number=2; UPDATE post_media SET public_url='https://example.invalid/video',source_url='https://example.invalid/video' WHERE post_id=12"),
+    ("INSERT INTO publishing_attempts VALUES(10)", "DELETE FROM publishing_attempts WHERE publishing_job_id=10")]:
     change(forward)
     assert idle()!=baseline, 'Snapshot did not detect change'
     change(reverse)
     assert idle()==baseline, 'Snapshot not restored'
 PYTEST
 [[ $(snapshot) == "$baseline" ]]
+echo 'V2.3 PER-RECORD FINGERPRINT REGRESSION PASS'
 echo 'PAUSED FANPAGE GUARD AND SNAPSHOT PASS'
 echo 'MAPPED THREADS PENDING PREFLIGHT PASS'
 echo 'BUSY GUARD PASS'
