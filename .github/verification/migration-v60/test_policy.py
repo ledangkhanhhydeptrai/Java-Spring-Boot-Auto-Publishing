@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('deployer', HERE.parent/'rollback/deployer.py')
 d = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
-SQL = (HERE.parents[2]/'src/main/resources/db/migration'/d.V60).read_bytes()
+SQL = (HERE.parents[2]/'src/main/resources/db/migration'/d.V60).read_bytes().replace(b'\r\n',b'\n')
 
 class Policy(unittest.TestCase):
     def setUp(self):

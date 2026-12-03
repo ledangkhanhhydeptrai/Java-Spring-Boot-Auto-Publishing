@@ -20,10 +20,19 @@ import java.util.concurrent.Flow;
 public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
     private static final String BASE="https://www.googleapis.com/drive/v3/files";
     private static final String FIELDS="id,name,mimeType,size,version,md5Checksum,resourceKey,trashed,driveId,capabilities(canDownload)";
-    private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NEVER).build();
-    private final ObjectMapper mapper=new ObjectMapper();
+    private final HttpClient http;
+    private final ObjectMapper mapper;
     private GoogleCredentials credentials;
+    private final java.util.function.Supplier<String> scopedToken;
+    public GoogleDriveMediaClient(){
+        this.http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NEVER).build();
+        this.mapper=new ObjectMapper();this.scopedToken=null;
+    }
+    private GoogleDriveMediaClient(HttpClient http,ObjectMapper mapper,java.util.function.Supplier<String> scopedToken){this.http=http;this.mapper=mapper;this.scopedToken=Objects.requireNonNull(scopedToken);}
+    public GoogleDriveMediaClient withToken(java.util.function.Supplier<String> token){return new GoogleDriveMediaClient(http,mapper,token);}
+
     private synchronized String token() {
+        if(scopedToken!=null)return scopedToken.get();
         try {
             if(credentials==null) credentials=GoogleCredentials.getApplicationDefault().createScoped(List.of("https://www.googleapis.com/auth/drive.readonly"));
             credentials.refreshIfExpired();
@@ -79,10 +88,13 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
         }
         throw new IllegalStateException("Drive pagination limit exceeded");
     }
-    public byte[] download(DriveMediaPlan.Asset a) {
+    public void verifyRevision(DriveMediaPlan.Asset a) {
         if(!DriveMediaPlan.validId(a.driveId())||a.size()<1||a.size()>95L*1024*1024) throw new IllegalArgumentException("Invalid download target");
         var current=get(a.driveId(),a.resourceKey());
         if(!a.driveId().equals(current.id())||!Objects.equals(a.version(),current.version())||!Objects.equals(a.md5(),current.md5())||current.size()!=a.size()||current.trashed()||!current.downloadable()) throw new IllegalStateException("Drive revision or access changed; preview again");
+    }
+    public byte[] download(DriveMediaPlan.Asset a) {
+        verifyRevision(a);
         byte[] data=read(request(BASE+"/"+a.driveId()+"?alt=media&supportsAllDrives=true",a.driveId(),a.resourceKey(),90),Math.toIntExact(a.size()),90);
         DriveMediaPlan.validateBytes(a,data); return data;
     }
