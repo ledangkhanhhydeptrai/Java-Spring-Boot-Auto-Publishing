@@ -32,6 +32,9 @@ V60 = 'V60__drive_workspace_root_requests.sql'
 V60_CRC = -2004936466
 V60_SHA = 'afb5b39868188a0986278d01570ac3b455045ae615e5b7bc3352f7e878a836be'
 V59 = 'V59__fanpage_multi_media_dispatch.sql'
+V61 = 'V61__drive_workspace_oauth.sql'
+V61_CRC = 1321207172
+V61_SHA = '4f529d3c5a7530cb6fc51c4c5f287cae48b18d592b2996b702190dcd3720753e'
 
 
 
@@ -99,25 +102,28 @@ def migration_bytes(jar, name):
         return z.read('BOOT-INF/classes/db/migration/' + name).replace(b'\r\n', b'\n').replace(b'\r', b'\n')
 
 
-def candidate_history(live, candidate, expected, allow_v60=False):
-    """Allow no schema changes by default. Root-only opt-in is one exact SQL file."""
+def candidate_history(live, candidate, expected, allow_v60=False, allow_v61=False):
+    """Allow exactly one explicitly reviewed additive migration, never both."""
+    if allow_v60 and allow_v61:
+        raise ValueError('Only one migration may be approved')
     compare('LIVE', migrations(live), expected)
     actual = migrations(candidate)
-    if not allow_v60:
+    if not (allow_v60 or allow_v61):
         compare('CANDIDATE', actual, expected)
         return expected.copy()
-    if V60 in expected or V59 not in expected:
-        raise ValueError('V60 requires a V59 baseline and an unapplied V60')
-    if any(int(re.match(r'V([0-9]+)', name)[1]) >= 60 for name in expected):
-        raise ValueError('Unexpected baseline at or above V60')
-    target = dict(expected, **{V60: V60_CRC})
+    version, name, baseline, checksum, digest = (60,V60,V59,V60_CRC,V60_SHA) if allow_v60 else (61,V61,V60,V61_CRC,V61_SHA)
+    if name in expected or baseline not in expected:
+        raise ValueError(f'V{version} requires its immediate baseline and an unapplied migration')
+    if any(int(re.match(r'V([0-9]+)', n)[1]) >= version for n in expected):
+        raise ValueError('Unexpected baseline at or above approved migration')
+    target = dict(expected, **{name: checksum})
     compare('CANDIDATE (approved target)', actual, target)
-    if hashlib.sha256(migration_bytes(candidate, V60)).hexdigest() != V60_SHA:
-        raise ValueError('V60 SQL SHA256 mismatch')
-    for name in expected:
-        if migration_bytes(live, name) != migration_bytes(candidate, name):
-            raise ValueError('Existing migration bytes changed: ' + name)
-    print('V60 ADDITIVE MIGRATION ALLOWLIST PASS', flush=True)
+    if hashlib.sha256(migration_bytes(candidate, name)).hexdigest() != digest:
+        raise ValueError(f'V{version} SQL SHA256 mismatch')
+    for n in expected:
+        if migration_bytes(live, n) != migration_bytes(candidate, n):
+            raise ValueError('Existing migration bytes changed: ' + n)
+    print(f'V{version} ADDITIVE MIGRATION ALLOWLIST PASS', flush=True)
     return target
 
 
@@ -131,6 +137,31 @@ def v60_applied():
         raise RuntimeError('V60 schema verification failed')
     if sql('SELECT count(*) FROM public.drive_workspace_root_requests;') != '0':
         raise RuntimeError('Unexpected V60 data before maintenance release')
+
+
+def v61_absent():
+    if sql("SELECT (to_regclass('public.drive_workspace_oauth') IS NULL)::text;") != 'true':
+        raise RuntimeError('V61 objects already exist; do not modify or repair Flyway history')
+
+
+def v61_applied():
+    if sql("""SELECT (to_regclass('public.drive_workspace_oauth') IS NOT NULL
+        AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('public.drive_workspace_oauth') AND attnum>0 AND NOT attisdropped)=9
+        AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('public.drive_workspace_oauth') AND contype='p' AND convalidated)
+        AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('public.drive_workspace_oauth') AND contype='f' AND confrelid=to_regclass('public.workspaces') AND convalidated)
+        AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('public.drive_workspace_oauth') AND contype='c' AND convalidated)=2)::text;""") != 'true':
+        raise RuntimeError('V61 schema verification failed')
+    if sql('SELECT count(*) FROM public.drive_workspace_oauth;') != '0':
+        raise RuntimeError('Unexpected V61 data before maintenance release')
+
+
+def legacy_roots_snapshot():
+    return sql("SELECT md5(coalesce(string_agg(md5(to_jsonb(r)::text), '' ORDER BY workspace_id,root_id), '')) FROM public.drive_workspace_root_requests r;")
+
+
+def verify_legacy_roots(expected):
+    if expected is not None and legacy_roots_snapshot() != expected:
+        raise RuntimeError('Existing Drive root registry changed during V61 deployment')
 
 
 def broker_idle():
@@ -171,7 +202,7 @@ def all_jobs_snapshot():
 
 def verify_all_jobs(expected):
     if expected is not None and all_jobs_snapshot() != expected:
-        raise RuntimeError('Publishing jobs or attempts changed during V60 deployment')
+        raise RuntimeError('Publishing jobs or attempts changed during migration deployment')
 
 
 def sha(path):
@@ -484,19 +515,24 @@ def main():
     mode.add_argument('--deploy', action='store_true', help='Operator-approved idle maintenance window ONLY')
     mode.add_argument('--maintenance-test', action='store_true', help='Exercise integrated marker and drain without restart')
     p.add_argument('--expected-sha256', required=True)
-    p.add_argument('--allow-v60', action='store_true', help='ROOT ONLY: explicit approval of the reviewed V60 migration for this exact candidate digest')
+    approval = p.add_mutually_exclusive_group()
+    approval.add_argument('--allow-v60', action='store_true', help='ROOT ONLY: explicit approval of the reviewed V60 migration for this exact candidate digest')
+    approval.add_argument('--allow-v61', action='store_true', help='ROOT ONLY: explicit approval of reviewed V61 for this exact candidate digest')
     args = p.parse_args()
+    migration = args.allow_v60 or args.allow_v61
+    schema_absent = v61_absent if args.allow_v61 else v60_absent
+    schema_applied = v61_applied if args.allow_v61 else v60_applied
     if os.geteuid() != 0 or not re.fullmatch(r'[0-9a-f]{64}', args.expected_sha256):
         raise ValueError('Root and a valid expected SHA256 required')
-    if args.allow_v60 and args.maintenance_test:
-        p.error('--allow-v60 cannot be combined with --maintenance-test')
+    if migration and args.maintenance_test:
+        p.error('Migration approval cannot be combined with --maintenance-test')
     os.umask(0o077)
     for d in (BASE/'deploy', BACKUPS, LIVE.parent):
         if d.is_symlink() or not d.is_dir() or d.stat().st_uid != 0 or d.stat().st_mode & 0o022:
             raise ValueError('Unsafe or missing root-owned directory: ' + str(d))
     if LIVE.is_symlink() or not stat.S_ISREG(LIVE.stat().st_mode) or LIVE.stat().st_uid != 0:
         raise ValueError('Unexpected live JAR')
-    with migration_approval_lock(args.allow_v60), LOCK.open('a') as lock:
+    with migration_approval_lock(migration), LOCK.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with tempfile.TemporaryDirectory(prefix='.backend-cd-', dir=LIVE.parent) as tmp:
             staged = Path(tmp)/'candidate.jar'
@@ -507,9 +543,9 @@ def main():
                 raise ValueError('Candidate size or expected SHA256 mismatch')
             verify_mount()
             expected = history()
-            target = candidate_history(LIVE, staged, expected, args.allow_v60)
-            if args.allow_v60:
-                v60_absent()
+            target = candidate_history(LIVE, staged, expected, args.allow_v60, args.allow_v61)
+            if migration:
+                schema_absent()
             require_gate(LIVE)
             require_gate(staged)
             idle()
@@ -531,10 +567,11 @@ def main():
             try:
                 check_closed(token, since)
                 expected_pending = idle()  # Snapshot only after the admission gate is drained.
-                expected_jobs = all_jobs_snapshot() if args.allow_v60 else None
-                if args.allow_v60:
+                expected_jobs = all_jobs_snapshot() if migration else None
+                expected_roots = legacy_roots_snapshot() if args.allow_v61 else None
+                if migration:
                     broker_idle()
-                    v60_absent()
+                    schema_absent()
                 if args.maintenance_test:
                     check_closed(token, since)
                     verify_preserved(expected_pending)
@@ -545,10 +582,11 @@ def main():
                 check_closed(token, since)
                 verify_preserved(expected_pending)
                 verify_all_jobs(expected_jobs)
+                verify_legacy_roots(expected_roots)
                 if history() != expected:
                     raise RuntimeError('Flyway history changed before stop')
-                if args.allow_v60:
-                    v60_absent()
+                if migration:
+                    schema_absent()
                     broker_idle()
                 replaced = False
                 stop_attempted = False
@@ -557,10 +595,11 @@ def main():
                     stop()
                     verify_preserved(expected_pending)
                     verify_all_jobs(expected_jobs)
+                    verify_legacy_roots(expected_roots)
                     if history() != expected:
                         raise RuntimeError('Flyway history changed')
-                    if args.allow_v60:
-                        v60_absent()
+                    if migration:
+                        schema_absent()
                         broker_idle()
                     staged.chmod(stat.S_IMODE(LIVE.stat().st_mode))
                     os.replace(staged, LIVE)
@@ -572,11 +611,12 @@ def main():
                     check_closed(token, restart_time)
                     if history() != target:
                         raise RuntimeError('Unexpected Flyway history after startup')
-                    if args.allow_v60:
-                        v60_applied()
+                    if migration:
+                        schema_applied()
                         broker_idle()
                     verify_preserved(expected_pending)
                     verify_all_jobs(expected_jobs)
+                    verify_legacy_roots(expected_roots)
                 except BaseException:
                     print(f'RECOVERY: original JAR and DB backup at {saved}', file=sys.stderr, flush=True)
                     if stop_attempted and not replaced:
@@ -588,9 +628,10 @@ def main():
                     elif replaced:
                         if history() != expected:
                             raise RuntimeError('Rollback blocked: migration history changed; keep maintenance and use reviewed forward recovery')
-                        if args.allow_v60:
-                            v60_absent()
+                        if migration:
+                            schema_absent()
                         verify_all_jobs(expected_jobs)
+                        verify_legacy_roots(expected_roots)
                         if inspect()['State']['Running']:
                             marker_matches(token)
                             verify_preserved(expected_pending)
@@ -598,9 +639,10 @@ def main():
                         verify_preserved(expected_pending)
                         if history() != expected:
                             raise RuntimeError('Rollback blocked: migration history changed; keep maintenance and use reviewed forward recovery')
-                        if args.allow_v60:
-                            v60_absent()
+                        if migration:
+                            schema_absent()
                         verify_all_jobs(expected_jobs)
+                        verify_legacy_roots(expected_roots)
                         restore = Path(tmp)/'restore.jar'
                         shutil.copy2(saved/'socialhub-backend.jar', restore)
                         os.replace(restore, LIVE)
@@ -613,6 +655,7 @@ def main():
                             raise RuntimeError('Rollback history mismatch')
                         verify_preserved(expected_pending)
                         verify_all_jobs(expected_jobs)
+                        verify_legacy_roots(expected_roots)
                         print('ROLLBACK JAR OK (database untouched; maintenance remains enabled)', file=sys.stderr, flush=True)
                     raise
                 release_marker(token)

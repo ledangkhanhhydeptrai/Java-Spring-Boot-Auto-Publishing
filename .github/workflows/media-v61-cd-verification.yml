@@ -1,0 +1,52 @@
+name: Media V61 and CD V2.5 (isolated verification - no deploy)
+on:
+  push:
+    branches: ['feature/media-drive-oauth-v22b']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  policy-and-rollback:
+    if: github.ref == 'refs/heads/feature/media-drive-oauth-v22b'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: V60 policy regression
+        run: python3 .github/verification/migration-v60/test_policy.py
+      - name: V60 simulated deploy regression
+        run: sudo python3 .github/verification/migration-v60/test_flow.py
+      - name: V61 policy tests
+        run: python3 .github/verification/migration-v61-cd/test_policy.py
+      - name: V61 simulated deploy and recovery
+        run: sudo python3 .github/verification/migration-v61-cd/test_flow.py
+      - name: Existing real Docker deployment regression
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash .github/verification/rollback/verify.sh
+      - name: Record deployer digest
+        run: sha256sum .github/verification/rollback/deployer.py
+  schema-guard-v61:
+    if: github.ref == 'refs/heads/feature/media-drive-oauth-v22b'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16.16
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: socialhub_cd_guard_test
+        options: >-
+          --health-cmd "pg_isready -U fixture -d socialhub_cd_guard_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify V61 production schema guards on isolated PostgreSQL
+        env:
+          PG_FIXTURE_ID: ${{ job.services.postgres.id }}
+        run: python3 .github/verification/migration-v61-cd/check_postgres.py
