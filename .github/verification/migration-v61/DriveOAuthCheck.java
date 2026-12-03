@@ -78,7 +78,6 @@ public class DriveOAuthCheck {
         for(var entry:config.entrySet())set(media,DriveMediaCenterService.class,entry.getKey(),entry.getValue());
         actor.user=UA;
         ok(oauth.status(A).mode().equals("LEGACY_FIXED"),"legacy workspace remains fixed");
-        reject(()->oauth.start(A),HttpStatus.CONFLICT,"legacy OAuth migration blocked");
         ok(media.direct(A,source(LEGACY_URL),false).items().size()==1,"existing Service Account preview still works");
         int legacyBefore=fs.legacy;
         actor.user=UB;
@@ -113,6 +112,21 @@ public class DriveOAuthCheck {
         oauth.finish(B,new DriveOAuthService.Finish(query(url2,"state"),"fixture-code"));
         reject(()->media.convertBatch(B,batch),HttpStatus.CONFLICT,"old plan cannot use new OAuth generation");
         ok(fs.legacy==legacyBefore&&cloud.uploads==1,"no fallback or duplicate upload in failure paths");
+        reject(()->oauth.start(A),HttpStatus.FORBIDDEN,"non-owner cannot switch fixed workspace");
+        actor.user=UA;
+        String fixedUrl=oauth.start(A).authorizationUrl();oauth.expectedChallenge=query(fixedUrl,"code_challenge");
+        ok(oauth.status(A).mode().equals("PENDING"),"fixed workspace owner can start OAuth");
+        reject(()->media.direct(A,source(LEGACY_URL),false),HttpStatus.FORBIDDEN,"pending fixed workspace interactive access does not fall back");
+        ok(oauth.finish(A,new DriveOAuthService.Finish(query(fixedUrl,"state"),"fixture-code")).mode().equals("CONNECTED"),"fixed workspace callback succeeds");
+        int beforeFixed=fs.legacy;
+        ok(media.direct(A,source(OAUTH_URL),false).items().size()==1&&fs.legacy==beforeFixed,"fixed workspace interactive preview uses delegated identity");
+        // Fanpage preparation retains the explicitly configured legacy roots and identity.
+        var legacyAsset=DriveMediaPlan.plan(LEGACY_URL,"",Set.of(LEGACY),new FakeDrive(fs,null),new DriveMediaPlan.Limits(100,1000,10,10485760,52428800,262144000)).assets().get(0);
+        int beforeFanpage=fs.legacy;
+        ok(media.convertPreparedAsset(A,legacyAsset,Set.of(LEGACY))!=null&&fs.legacy>beforeFanpage,"fixed Fanpage preparation still uses Service Account");
+        oauth.disconnect(A);
+        reject(()->media.direct(A,source(LEGACY_URL),false),HttpStatus.FORBIDDEN,"disconnected fixed workspace interactive access does not fall back");
+        ok(media.convertPreparedAsset(A,legacyAsset,Set.of(LEGACY))!=null,"Fanpage preparation remains available after OAuth disconnect");
         System.out.println("OAUTH DB AND SCOPED MEDIA FIXTURE PASS: "+passed+" checks (provider simulated)");
     }
 }
