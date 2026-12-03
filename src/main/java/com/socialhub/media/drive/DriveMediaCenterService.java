@@ -16,7 +16,7 @@ import java.util.concurrent.locks.ReentrantLock;
 @Service
 public class DriveMediaCenterService {
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
-    private final AccessService access; private final JdbcTemplate db;
+    private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry;
     private final ReentrantLock lock=new ReentrantLock();
     // Cache process-local only. Stable Cloudinary public_id + overwrite=false protects retries across restarts.
     private final Map<String,String> cache=new LinkedHashMap<>(128,.75f,true){protected boolean removeEldestEntry(Map.Entry<String,String> e){return size()>5000;}};
@@ -31,7 +31,7 @@ public class DriveMediaCenterService {
     @Value("${app.media.drive-center.max-image-mb:10}") private int maxImage;
     @Value("${app.media.drive-center.max-video-mb:50}") private int maxVideo;
     @Value("${app.media.drive-center.max-total-mb:250}") private int maxTotal;
-    public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;}
+    public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db,DriveRootRegistry registry){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;this.registry=registry;}
     public record Request(String first,String second,String fingerprint,boolean confirmUpload){}
     public record RowRequest(String fingerprint,boolean confirmUpload){}
     public record Item(String driveFileId,String name,String type,long size,String revision,String publicUrl,String status){}
@@ -67,9 +67,10 @@ public class DriveMediaCenterService {
     }
     private Set<String> roots(UUID workspace) {
         try {
-            var roots=DriveWorkspaceRoots.parse(allowedWorkspace,allowedRoots,additionalWorkspaceRoots).get(workspace);
-            if(roots==null) throw new ApiException(HttpStatus.FORBIDDEN,"Drive media center is not enabled for this workspace");
-            return roots;
+            var configured=DriveWorkspaceRoots.parse(allowedWorkspace,allowedRoots,additionalWorkspaceRoots);
+            var roots=DriveRootPolicy.effective(workspace,configured,registry.approved(workspace));
+            if(!configured.containsKey(workspace)&&roots.isEmpty()) throw new ApiException(HttpStatus.FORBIDDEN,"Drive media center is not enabled for this workspace");
+            return Set.copyOf(roots);
         } catch(IllegalArgumentException e) { throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Invalid Drive workspace configuration"); }
     }
     private void authorize(UUID workspace) {
@@ -109,6 +110,12 @@ public class DriveMediaCenterService {
             var plan=batchPlans.get(workspace);
             if(plan==null||!plan.fingerprint().equals(req.fingerprint()))
                 throw new ApiException(HttpStatus.CONFLICT,"Preview missing or changed; preview again");
+            // A persisted approval may have been revoked after preview. Recheck all source roots before uploading.
+            Set<String> currentRoots=roots(workspace);
+            for(var asset:plan.assets()) {
+                if(asset.driveId()!=null && !currentRoots.contains(DriveMediaPlan.parse(asset.sourceUrl()).id()))
+                    throw new ApiException(HttpStatus.FORBIDDEN,"Drive root approval changed; preview again");
+            }
             int start=req.cursor();
             int end=DriveMediaPlan.batchEnd(plan,start,5,30L*1024*1024);
             List<Item> items=new ArrayList<>();
