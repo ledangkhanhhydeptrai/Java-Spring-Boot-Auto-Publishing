@@ -8,7 +8,19 @@ import java.util.UUID;
 public final class FanpagePilotGate {
     private FanpagePilotGate() {}
     public static boolean linked(JdbcTemplate db, UUID run, UUID workspace, UUID connection) {
+        // Materialize each source set once, independently of the outer run/job rows.
         return Boolean.TRUE.equals(db.queryForObject("""
+            WITH resolved AS MATERIALIZED (
+                SELECT m.post_id, e.social_account_id AS account_id
+                FROM google_sheet_resolved_rows m
+                JOIN excel_imports e ON e.id=m.import_id AND e.workspace_id=m.workspace_id
+                WHERE m.workspace_id=? AND m.connection_id=?
+            ),
+            media_sources AS MATERIALIZED (
+                SELECT v.publishing_job_id, v.account_id
+                FROM fanpage_media_job_sources v
+                WHERE v.workspace_id=? AND v.connection_id=?
+            )
             SELECT EXISTS(SELECT 1 FROM facebook_bulk_runs br
                 JOIN google_sheet_connections c ON c.workspace_id=br.workspace_id
                 WHERE br.id=? AND br.workspace_id=? AND c.id=? AND c.sync_status='SYNCED'
@@ -17,11 +29,11 @@ public final class FanpagePilotGate {
                     JOIN publishing_jobs j ON j.id=b.publishing_job_id
                     JOIN posts p ON p.id=j.post_id JOIN social_accounts a ON a.id=j.social_account_id
                     WHERE b.bulk_run_id=br.id AND (p.workspace_id<>br.workspace_id OR a.workspace_id<>br.workspace_id
-                    OR a.platform<>'FACEBOOK_PAGE' OR NOT EXISTS (
-                        SELECT 1 FROM google_sheet_resolved_rows m JOIN excel_imports e ON e.id=m.import_id AND e.workspace_id=m.workspace_id
-                        WHERE m.connection_id=c.id AND m.workspace_id=br.workspace_id AND m.post_id=p.id AND e.social_account_id=a.id)
-                    AND NOT EXISTS (SELECT 1 FROM fanpage_media_job_sources v WHERE v.publishing_job_id=j.id AND v.workspace_id=br.workspace_id AND v.connection_id=c.id AND v.account_id=a.id))))
-            """,Boolean.class,run,workspace,connection));
+                    OR a.platform<>'FACEBOOK_PAGE' OR (
+                        NOT EXISTS (SELECT 1 FROM resolved m WHERE m.post_id=p.id AND m.account_id=a.id)
+                        AND NOT EXISTS (SELECT 1 FROM media_sources v WHERE v.publishing_job_id=j.id AND v.account_id=a.id)
+                    ))))
+            """,Boolean.class,workspace,connection,workspace,connection,run,workspace,connection));
     }
     public static boolean clear(JdbcTemplate db, UUID run) {
         return Boolean.TRUE.equals(db.queryForObject("""
