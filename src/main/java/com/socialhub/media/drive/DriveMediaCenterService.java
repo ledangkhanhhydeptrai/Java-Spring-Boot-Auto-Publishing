@@ -10,16 +10,21 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import java.util.*;
-import java.util.concurrent.locks.ReentrantLock;
 
 /** Authorized media conversion and read-only mapping resolution. Never changes Posts or publishing jobs. */
 @Service
 public class DriveMediaCenterService {
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
     private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry; private final DriveOAuthService oauth;
-    private final ReentrantLock lock=new ReentrantLock();
+    // Per-workspace exclusion, with bounded concurrency across workspaces in this JVM.
+    private final DriveMediaAdmission admission=new DriveMediaAdmission(3,2);
+    private DriveMediaAdmission.Lease admit(UUID workspace,boolean upload) {
+        var slot=admission.tryEnter(workspace,upload);
+        if(slot==null) throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,"Drive media center busy; retry later");
+        return slot;
+    }
     // Cache process-local only. Stable Cloudinary public_id + overwrite=false protects retries across restarts.
-    private final Map<String,String> cache=new LinkedHashMap<>(128,.75f,true){protected boolean removeEldestEntry(Map.Entry<String,String> e){return size()>5000;}};
+    private final Map<String,String> cache=Collections.synchronizedMap(new LinkedHashMap<>(128,.75f,true){protected boolean removeEldestEntry(Map.Entry<String,String> e){return size()>5000;}});
     @Value("${app.media.drive-center.persistent-mapping-enabled:false}") private boolean persistentMappingEnabled;
     @Value("${app.media.drive-center.persistent-threads-import-enabled:false}") private boolean persistentThreadsImportEnabled;
     @Value("${app.media.drive-center.enabled:false}") private boolean enabled;
@@ -41,9 +46,9 @@ public class DriveMediaCenterService {
     public record BatchRequest(String fingerprint,int cursor,boolean confirmUpload){}
     public record BatchResult(String fingerprint,int cursor,int nextCursor,int total,boolean done,List<Item> items){}
     // Workspace-scoped bounded in-memory plans; restart or eviction requires re-preview.
-    private final Map<UUID,ScopedPlan> batchPlans=new LinkedHashMap<>(16,.75f,true) {
+    private final Map<UUID,ScopedPlan> batchPlans=Collections.synchronizedMap(new LinkedHashMap<>(16,.75f,true) {
         protected boolean removeEldestEntry(Map.Entry<UUID,ScopedPlan> e){return size()>16;}
-    };
+    });
     private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(DriveMediaCenterService.class);
     private record Cells(String first,String second){}
     private record Scope(UUID generation,GoogleDriveMediaClient client) {boolean delegated(){return generation!=null;}}
@@ -130,8 +135,8 @@ public class DriveMediaCenterService {
     private List<DriveThreadsImportRules.Asset> resolveThreadsImport(ThreadsImportSession session,String first,String second,String explicitType){
         UUID workspace=session.workspace;
         if(!mappedThreadsImport(workspace))throw new ApiException(HttpStatus.FORBIDDEN,"Mapped Threads import disabled");
-        if(!lock.tryLock())throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
-        try(var lease=MaintenanceGate.tryEnter()){
+        var slot=admit(workspace,false);
+        try(slot;var lease=MaintenanceGate.tryEnter()) {
             if(lease==null)throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
             Scope scope=session.current();
             if(!scope.delegated())throw new ApiException(HttpStatus.FORBIDDEN,"Google Drive connection required");
@@ -164,7 +169,6 @@ public class DriveMediaCenterService {
             return DriveThreadsImportRules.validate(out,explicitType);
         }catch(ApiException e){throw e;}catch(IllegalArgumentException e){throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid Threads media: "+e.getMessage());}
         catch(RuntimeException e){log.warn("[DRIVE IMPORT] Resolution failed: {}",e.getClass().getSimpleName());throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Could not verify current Drive mapping; preview again before import");}
-        finally{lock.unlock();}
     }
     private Set<String> roots(UUID workspace) {
         try {
@@ -183,8 +187,8 @@ public class DriveMediaCenterService {
     }
     private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert,boolean savePlan,boolean restore) {
         if(convert&&(!confirm||expected==null||!expected.matches("[a-f0-9]{64}"))) throw new ApiException(HttpStatus.BAD_REQUEST,"Preview first and confirm upload with fingerprint");
-        if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
-        try(var lease=MaintenanceGate.tryEnter()) {
+        var slot=admit(workspace,convert);
+        try(slot;var lease=MaintenanceGate.tryEnter()) {
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
             Scope scope=scope(workspace);
             Set<String> roots=scope.delegated()?submittedRoots(cells):roots(workspace);
@@ -205,14 +209,14 @@ public class DriveMediaCenterService {
               // Provider errors may include credentials or URLs: do not expose raw exception chains.
               log.warn("[DRIVE CENTER] Operation failed: {}",e.getClass().getSimpleName());
               throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Drive media operation not completed; check Drive access, limits and Cloudinary; retry with fresh preview. Existing uploads are not deleted.");
-          } finally {lock.unlock();}
+          }
     }
     public BatchResult convertBatch(UUID workspace,BatchRequest req) {
         authorize(workspace);
         if(req==null||!req.confirmUpload()||req.fingerprint()==null||!req.fingerprint().matches("[a-f0-9]{64}"))
             throw new ApiException(HttpStatus.BAD_REQUEST,"Preview first and confirm upload with fingerprint");
-        if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
-        try(var lease=MaintenanceGate.tryEnter()) {
+        var slot=admit(workspace,true);
+        try(slot;var lease=MaintenanceGate.tryEnter()) {
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
             Scope scope=scope(workspace);
             var saved=batchPlans.get(workspace);
@@ -248,7 +252,6 @@ public class DriveMediaCenterService {
             return new BatchResult(plan.fingerprint(),start,end,plan.assets().size(),end==plan.assets().size(),List.copyOf(items));
         } catch(ApiException e){throw e;} catch(IllegalArgumentException e) { throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid Drive media batch cursor or source"); }
         catch(RuntimeException e){log.warn("[DRIVE CENTER] Batch failed: {}",e.getClass().getSimpleName());throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Drive media batch failed; check access and retry with fresh preview");}
-        finally {lock.unlock();}
     }
     /** Internal entry for the Fanpage preparation ledger. The caller re-resolves a live, authorized Sheet plan. */
     public String convertPreparedAsset(UUID workspace,DriveMediaPlan.Asset asset,Set<String> verifiedSheetRoots) {
@@ -260,12 +263,12 @@ public class DriveMediaCenterService {
         var root=DriveMediaPlan.parse(asset.sourceUrl());
         if(root.id()==null||(!roots(workspace).contains(root.id()) && !(sheetRootsEnabled && workspace.toString().equals(allowedWorkspace.strip()) && verifiedSheetRoots!=null && verifiedSheetRoots.contains(root.id()))))
             throw new ApiException(HttpStatus.FORBIDDEN,"Drive root not authorized");
-        if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
-        try(var lease=MaintenanceGate.tryEnter()) {
+        var slot=admit(workspace,true);
+        try(slot;var lease=MaintenanceGate.tryEnter()) {
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
             // Only the already-authorized legacy Fanpage preparation may share durable receipts.
             return toItem(workspace,asset,true,new Scope(null,drive),true).publicUrl();
-        } finally {lock.unlock();}
+        }
     }
     private DrivePersistentMapping.Store mappingStore(){
         return new DrivePersistentMapping.Store(){
