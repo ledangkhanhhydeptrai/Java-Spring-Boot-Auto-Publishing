@@ -75,14 +75,15 @@ public class ThreadsPublishingService {
                           JOIN google_sheet_import_links il ON il.import_id=ei.id AND il.workspace_id=ei.workspace_id
                           JOIN google_sheet_connections gc ON gc.id=il.connection_id AND gc.workspace_id=ei.workspace_id
                           WHERE er.post_id=p.id AND ei.id=CAST(? AS uuid) AND ei.workspace_id=p.workspace_id
-                            AND il.connection_id=CAST(? AS uuid) AND il.enabled=TRUE AND gc.writeback_enabled=TRUE
+                            AND il.connection_id=CAST(? AS uuid) AND il.enabled=TRUE AND (gc.writeback_enabled OR (gc.threads_isolated AND NOT gc.writeback_enabled AND gc.sync_status='SYNCED'))
                             AND (er.processing_status IS NULL OR er.processing_status NOT LIKE 'SKIPPED_%'))
             AND j.social_account_id=CAST(? AS uuid) AND p.content=?
             AND COALESCE((SELECT string_agg(m.id::text || ':' || m.media_type || ':' || m.public_url, chr(10) ORDER BY m.display_order,m.id) FROM post_media m WHERE m.post_id=p.id),'')=?
             AND a.token_expires_at>now()
-            AND EXISTS (SELECT 1 FROM google_sheet_staged_rows s WHERE s.connection_id=CAST(? AS uuid)
+            AND EXISTS (SELECT 1 FROM google_sheet_staged_rows s JOIN google_sheet_connections gc ON gc.id=s.connection_id AND gc.workspace_id=p.workspace_id
+                        WHERE s.connection_id=CAST(? AS uuid)
                         AND s.source_row_number=? AND s.present_in_sheet=TRUE AND s.row_hash=?
-                        AND COALESCE(btrim(s.source_published_url),'')='' AND s.publish_eligible=TRUE AND s.content=p.content
+                        AND (gc.threads_isolated OR (COALESCE(btrim(s.source_published_url),'')='' AND s.publish_eligible=TRUE)) AND s.content=p.content
                         AND public.drive_media_sheet_matches(p.id,ARRAY(SELECT btrim(replace(u.url,chr(13),''))
                                 FROM unnest(string_to_array(concat_ws(chr(10),s.image_1,s.image_2),chr(10)))
                                      WITH ORDINALITY AS u(url,pos)

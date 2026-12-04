@@ -43,7 +43,7 @@ public class GoogleSheetsSyncService {
     private boolean workerEnabled;
 
     private record Config(UUID id, UUID workspaceId, String url, String spreadsheetId,
-                          String tabGid, String tabName) {
+                          String tabGid, String tabName, boolean threadsIsolated) {
     }
 
     private record Entry(int number, String content, String topic, String image1, String image2,
@@ -77,6 +77,40 @@ public class GoogleSheetsSyncService {
         return getConnection(workspaceId, Objects.requireNonNull(existing));
     }
 
+    /** Explicit opt-in; cannot convert an already used connection. No remote writes. */
+    public GoogleSheetsSyncDto.Connection activateIndependentThreads(UUID workspaceId, UUID connectionId) {
+        Config before = config(workspaceId, connectionId);
+        if (before.threadsIsolated()) return getConnection(workspaceId, connectionId);
+        if (before.tabName() == null || before.tabName().isBlank()) throw bad("Specify an exact Sheet tab first");
+        sheets.gridBounds(before.url(), before.tabName(), before.tabGid());
+        return Objects.requireNonNull(transaction.execute(tx -> {
+            Boolean acquired = db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))", Boolean.class, "sheet-draft:" + workspaceId);
+            if (!Boolean.TRUE.equals(acquired)) throw new ApiException(HttpStatus.CONFLICT, "Sheet import in progress");
+            var locked = db.query("SELECT threads_isolated FROM google_sheet_connections WHERE workspace_id=? AND id=? FOR UPDATE",
+                    (rs,n) -> rs.getBoolean(1), workspaceId, connectionId);
+            if (locked.size() != 1) throw new ApiException(HttpStatus.NOT_FOUND, "Sheet connection not found");
+            if (locked.getFirst()) return getConnection(workspaceId, connectionId);
+            Boolean used = db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_import_links WHERE connection_id=?)
+                    OR EXISTS(SELECT 1 FROM threads_sheet_auto_runs WHERE connection_id=?)
+                    OR EXISTS(SELECT 1 FROM confirmed_link_sync WHERE connection_id=?)
+                    OR EXISTS(SELECT 1 FROM fanpage_pilot_control WHERE connection_id=?)
+                    OR EXISTS(SELECT 1 FROM fanpage_auto_start WHERE connection_id=?)
+                    OR EXISTS(SELECT 1 FROM fanpage_media_preparations WHERE connection_id=?)
+                    OR EXISTS(SELECT 1 FROM group_sheet_auto_runs WHERE connection_id=?)
+                    OR EXISTS(SELECT 1 FROM group_sheet_writeback_targets WHERE connection_id=?)
+                """, Boolean.class, connectionId,connectionId,connectionId,connectionId,connectionId,connectionId,connectionId,connectionId);
+            if (!Boolean.FALSE.equals(used)) throw new ApiException(HttpStatus.CONFLICT,
+                    "Cannot change mode of an existing linked or running Sheet connection");
+            db.update("""
+                UPDATE google_sheet_connections SET threads_isolated=true,writeback_enabled=false,
+                  auto_sync=false,sync_status='NEW',last_synced_at=null,last_error=null,updated_at=now()
+                WHERE workspace_id=? AND id=?
+                """, workspaceId, connectionId);
+            return getConnection(workspaceId, connectionId);
+        }));
+    }
+
     public List<GoogleSheetsSyncDto.Connection> list(UUID workspaceId) {
         return db.query("""
                 SELECT * FROM google_sheet_connections WHERE workspace_id=? ORDER BY created_at DESC
@@ -95,8 +129,32 @@ public class GoogleSheetsSyncService {
     }
 
     public List<GoogleSheetsSyncDto.StagedRow> rows(UUID workspaceId, UUID connectionId, int limit, int offset) {
-        config(workspaceId, connectionId);
+        Config cfg = config(workspaceId, connectionId);
         if (limit < 1 || limit > 200 || offset < 0) throw bad("limit must be 1..200 and offset >= 0");
+        if (cfg.threadsIsolated()) return db.query("""
+                SELECT s.source_row_number,s.content,s.topic,s.image_1,s.image_2,s.source_publish_date,
+                       CASE WHEN own_result.status='PUBLISHED' THEN 'Đã đăng'
+                            WHEN own_result.status IN ('PENDING','PROCESSING') THEN 'Đã có lịch'
+                            WHEN own_result.status IS NOT NULL THEN 'Cần kiểm tra'
+                            WHEN own_result.post_id IS NOT NULL THEN 'Đã nhập'
+                            ELSE 'Chưa đăng' END,
+                       CASE WHEN own_result.status='PUBLISHED' THEN own_result.published_url ELSE NULL END,
+                       own_result.post_id IS NULL AND btrim(s.content)<>'' AND s.present_in_sheet, s.present_in_sheet
+                FROM google_sheet_staged_rows s
+                JOIN google_sheet_connections gc ON gc.id=s.connection_id AND gc.workspace_id=? AND gc.threads_isolated AND gc.sync_status='SYNCED'
+                LEFT JOIN LATERAL (
+                    SELECT p.id AS post_id,j.status,j.published_url
+                    FROM posts p LEFT JOIN LATERAL (
+                        SELECT job.status,job.published_url,job.id FROM publishing_jobs job
+                        JOIN social_accounts a ON a.id=job.social_account_id AND a.workspace_id=p.workspace_id AND a.platform='THREADS'
+                        WHERE job.post_id=p.id
+                        ORDER BY (job.status='PUBLISHED') DESC,job.id LIMIT 1
+                    ) j ON true
+                    WHERE p.workspace_id=gc.workspace_id AND p.content=s.content
+                    ORDER BY (j.status='PUBLISHED') DESC NULLS LAST,p.id LIMIT 1
+                ) own_result ON true
+                WHERE s.connection_id=? ORDER BY s.source_row_number LIMIT ? OFFSET ?
+                """, (rs,i) -> new GoogleSheetsSyncDto.StagedRow(rs.getInt(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),rs.getString(7),rs.getString(8),rs.getBoolean(9),rs.getBoolean(10)),workspaceId,connectionId,limit,offset);
         return db.query("""
                 SELECT source_row_number,content,topic,image_1,image_2,source_publish_date,
                        source_status,source_published_url,publish_eligible,present_in_sheet
@@ -120,11 +178,11 @@ public class GoogleSheetsSyncService {
             // One local process: serialize manual / scheduled invocations with a JVM lock.
             // For multi-instance deployments, keep only one worker and use a DB advisory lock.
             List<Config> configs = db.query("""
-                    SELECT id,workspace_id,spreadsheet_url,spreadsheet_id,tab_gid,tab_name
+                    SELECT id,workspace_id,spreadsheet_url,spreadsheet_id,tab_gid,tab_name,threads_isolated
                     FROM google_sheet_connections WHERE auto_sync=true ORDER BY created_at
                     """, (rs, i) -> new Config(
                     rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getString(3),
-                    rs.getString(4), rs.getString(5), rs.getString(6)
+                    rs.getString(4), rs.getString(5), rs.getString(6), rs.getBoolean(7)
             ));
             for (Config cfg : configs) {
                 try {
@@ -139,10 +197,15 @@ public class GoogleSheetsSyncService {
     private synchronized GoogleSheetsSyncDto.SyncResult sync(Config cfg) {
         final List<Entry> staged = fetch(cfg);
         return Objects.requireNonNull(transaction.execute(tx -> {
+            // Prevent a stale legacy fetch from overwriting the new mode's staged snapshot.
+            var modes = db.query("SELECT threads_isolated FROM google_sheet_connections WHERE id=? AND workspace_id=? FOR UPDATE",
+                    (rs,n)->rs.getBoolean(1),cfg.id(),cfg.workspaceId());
+            if (modes.size()!=1 || modes.getFirst()!=cfg.threadsIsolated())
+                throw new ApiException(HttpStatus.CONFLICT,"Sheet mode changed; sync again");
             // All DB mutations are atomic; failed reads never invalidate existing staged data.
             int inserted = 0, updated = 0, unchanged = 0, excluded = 0;
             for (Entry r : staged) {
-                if (!r.eligible()) excluded++;
+                if (cfg.threadsIsolated() ? r.content().isBlank() : !r.eligible()) excluded++;
                 int changed = db.update("""
                                 INSERT INTO google_sheet_staged_rows(
                                   connection_id,source_row_number,content,topic,image_1,image_2,
@@ -163,9 +226,9 @@ public class GoogleSheetsSyncService {
                                     present_in_sheet=true,last_seen_at=now(),updated_at=now()
                                 WHERE connection_id=? AND source_row_number=?
                                   AND (row_hash IS DISTINCT FROM ? OR source_status IS DISTINCT FROM ?
-                                       OR publish_eligible IS DISTINCT FROM ? OR present_in_sheet=false)
+                                       OR publish_eligible IS DISTINCT FROM ? OR source_published_url IS DISTINCT FROM ? OR present_in_sheet=false)
                                 """, r.content(), r.topic(), r.image1(), r.image2(), r.date(), r.status(), r.publishedUrl(),
-                        r.hash(), r.eligible(), cfg.id(), r.number(), r.hash(), r.status(), r.eligible());
+                        r.hash(), r.eligible(), cfg.id(), r.number(), r.hash(), r.status(), r.eligible(), r.publishedUrl());
                 if (changed == 1) updated++;
                 else unchanged++;
             }
@@ -200,12 +263,25 @@ public class GoogleSheetsSyncService {
 
     private List<Entry> fetch(Config cfg) {
         List<Entry> data = new ArrayList<>();
-        for (int start = 1; start <= MAX_DATA_ROWS + 1; start += PAGE_SIZE) {
-            int end = Math.min(MAX_DATA_ROWS + 1, start + PAGE_SIZE - 1);
-            var resp = sheets.preview(new GoogleSheetsDto.PreviewRequest(cfg.url(), range(cfg.tabName(), start, end)));
+        int last = MAX_DATA_ROWS + 1;
+        String lastColumn="I";
+        boolean headerSeen=false;
+        if (cfg.threadsIsolated()) {
+            var bounds = sheets.gridBounds(cfg.url(),cfg.tabName(),cfg.tabGid());
+            last = Math.min(2000,bounds.rowCount());
+            if (bounds.columnCount()<8) throw bad("Sheet must contain columns A:H");
+            if (bounds.columnCount()==8) lastColumn="H";
+        }
+        for (int start = 1; start <= last; start += PAGE_SIZE) {
+            int end = Math.min(last, start + PAGE_SIZE - 1);
+            String requested=range(cfg.tabName(),start,end);
+            if (cfg.threadsIsolated() && "H".equals(lastColumn)) requested=requested.replace(":I",":H");
+            var resp = sheets.preview(new GoogleSheetsDto.PreviewRequest(cfg.url(), requested));
+            if (cfg.threadsIsolated() && (!cfg.spreadsheetId().equals(resp.spreadsheetId()) || resp.returnedRows()!=resp.rows().size())) throw bad("Unexpected Sheet response");
             for (var row : resp.rows()) {
                 if (row.rowNumber() == 1) {
                     assertHeaders(row.cells());
+                    headerSeen=true;
                     continue;
                 }
                 if (row.rowNumber() > MAX_DATA_ROWS + 1) throw bad("Google Sheet exceeds 10000 data rows");
@@ -215,13 +291,16 @@ public class GoogleSheetsSyncService {
                 String date = cell(c, 5), state = cell(c, 6), published = cell(c, 7);
                 String facebook = cell(c, 8);
                 boolean eligible = SheetPlatformStatus.threadsEligible(state, published, facebook) && !content.isBlank();
-                String hash = sha(String.join("\u001F", content, topic, im1, im2, date,
+                String hash = sha(cfg.threadsIsolated()
+                        ? ThreadsIndependentSource.hashInput(content,topic,im1,im2,date)
+                        : String.join("\u001F", content, topic, im1, im2, date,
                         SheetPlatformStatus.threadsHashStatus(state, published, facebook), published));
                 data.add(new Entry(row.rowNumber(), content, topic, im1, im2, date, state, published, hash, eligible));
             }
             // The values API may trim trailing blank rows but preserves leading positions within the range.
-            if (resp.returnedRows() < end - start + 1) break;
+            if (!cfg.threadsIsolated() && resp.returnedRows() < end - start + 1) break;
         }
+        if (cfg.threadsIsolated() && !headerSeen) throw bad("Missing Sheet header");
         return data;
     }
 
@@ -239,10 +318,10 @@ public class GoogleSheetsSyncService {
 
     private Config config(UUID workspaceId, UUID id) {
         var found = db.query("""
-                SELECT id,workspace_id,spreadsheet_url,spreadsheet_id,tab_gid,tab_name
+                SELECT id,workspace_id,spreadsheet_url,spreadsheet_id,tab_gid,tab_name,threads_isolated
                 FROM google_sheet_connections WHERE workspace_id=? AND id=?
                 """, (rs, i) -> new Config(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
-                rs.getString(3), rs.getString(4), rs.getString(5), rs.getString(6)), workspaceId, id);
+                rs.getString(3), rs.getString(4), rs.getString(5), rs.getString(6), rs.getBoolean(7)), workspaceId, id);
         if (found.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND, "Google Sheet connection not found");
         return found.getFirst();
     }
@@ -259,7 +338,7 @@ public class GoogleSheetsSyncService {
         return new GoogleSheetsSyncDto.Connection(rs.getObject("id", UUID.class),
                 rs.getObject("workspace_id", UUID.class), rs.getString("spreadsheet_id"),
                 rs.getString("tab_gid"), rs.getString("tab_name"), rs.getBoolean("auto_sync"),
-                rs.getString("sync_status"), last == null ? null : last.toInstant().toString(), rs.getString("last_error"));
+                rs.getString("sync_status"), last == null ? null : last.toInstant().toString(), rs.getString("last_error"), rs.getBoolean("threads_isolated"));
     }
 
     private static String range(String tab, int start, int end) {

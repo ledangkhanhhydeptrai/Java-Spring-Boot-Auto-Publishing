@@ -113,13 +113,26 @@ public class ThreadsSheetAutoService {
         return Boolean.TRUE.equals(db.queryForObject(sql, Boolean.class, args));
     }
 
+    private boolean independent(UUID w,UUID c) {
+        return exists("SELECT EXISTS(SELECT 1 FROM google_sheet_connections WHERE workspace_id=? AND id=? AND threads_isolated)",w,c);
+    }
+    private boolean independentReady(UUID w,UUID c) {
+        return exists("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections gc WHERE gc.workspace_id=? AND gc.id=?
+                   AND gc.threads_isolated AND NOT gc.writeback_enabled AND gc.sync_status='SYNCED'
+                   AND EXISTS(SELECT 1 FROM google_sheet_import_links l JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
+                       JOIN social_accounts a ON a.id=e.social_account_id AND a.workspace_id=e.workspace_id AND a.platform='THREADS'
+                       WHERE l.connection_id=gc.id AND l.workspace_id=gc.workspace_id AND l.enabled))
+                """,w,c);
+    }
+
     public Status start(UUID w, String url, UUID account, boolean allAccounts) {
         access.admin(w);
         if (!configured) throw conflict("Threads Sheet worker chưa bật hoặc publisher Threads cũ còn bật.");
         if (allAccounts && account != null) throw conflict("Chọn tất cả hoặc một tài khoản, không chọn đồng thời.");
         UUID c = resolve(w, url);
-        if (!links.status(w, c).canStart())
-            throw conflict("Tab chưa liên kết import có quyền ghi link hoặc writeback cũ còn bật.");
+        if (!(independent(w,c) ? independentReady(w,c) : links.status(w,c).canStart()))
+            throw conflict("Tab chưa đồng bộ và liên kết import hợp lệ, hoặc chế độ ghi kết quả chưa sẵn sàng.");
         UUID actor = access.userId();
         tx.executeWithoutResult(t -> {
             lockWorkspace(w);
@@ -262,8 +275,10 @@ public class ThreadsSheetAutoService {
                       OR (j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL)))
                     """, r.id()))
                 throw conflict("Có job lỗi, chưa rõ kết quả hoặc thiếu permalink. Đối soát trước; không tự gửi lại.");
+            boolean isolated=independent(r.workspace(),r.connection());
+            if (isolated && !independentReady(r.workspace(),r.connection())) throw conflict("Independent Sheet link not ready");
             if (exists("SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id WHERE m.run_id=? AND j.status IN ('PENDING','PROCESSING'))", r.id())) {
-                if (!links.status(r.workspace(), r.connection()).enabled())
+                if (!isolated && !links.status(r.workspace(), r.connection()).enabled())
                     throw conflict("Đồng bộ link đang tắt hoặc cần đối soát.");
                 update(r, "RUNNING", "Đã lập lịch; chờ giờ đăng Threads.");
                 var due = db.query("""
@@ -276,7 +291,7 @@ public class ThreadsSheetAutoService {
                 var result = publisher.publishScheduledSheet(d.job(), new ThreadsPublishingService.SheetSnapshot(d.imported(), r.connection(), d.row(), d.hash(), r.account(), d.content(), d.mediaHash()), r.id());
                 if (!"PUBLISHED".equals(result.status()) || result.publishedUrl() == null || result.publishedUrl().isBlank())
                     throw conflict("Kết quả gửi Threads cần đối soát; không tự gửi lại.");
-                links.syncPublishedThreadsJob(d.job());
+                if (!isolated) links.syncPublishedThreadsJob(d.job());
                 return;
             }
             update(r, "PREPARING", "Đang đọc Sheet và kiểm tra Post đã liên kết.");
@@ -315,7 +330,8 @@ public class ThreadsSheetAutoService {
                   coalesce((SELECT string_agg(m.id::text||':'||m.media_type||':'||m.public_url,chr(10) ORDER BY m.display_order,m.id) FROM post_media m WHERE m.post_id=l.post_id),''),
                   s.source_publish_date,l.source_publish_date,l.publish_time
                 FROM sheet s JOIN linked l ON s.content=l.content AND l.matches=1 AND s.matches=1
-                WHERE s.publish_eligible AND coalesce(btrim(s.source_published_url),'')='' AND char_length(s.content) BETWEEN 1 AND 500
+                JOIN google_sheet_connections gc ON gc.id=s.connection_id
+                WHERE (gc.threads_isolated OR (s.publish_eligible AND coalesce(btrim(s.source_published_url),'')='')) AND char_length(s.content) BETWEEN 1 AND 500
                   AND l.approval_status='APPROVED' AND l.status IN ('READY','SCHEDULED') AND coalesce(l.processing_status,'') NOT LIKE 'SKIPPED_%'
                   AND NOT EXISTS(SELECT 1 FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id JOIN posts p ON p.id=j.post_id WHERE p.workspace_id=? AND p.content=s.content AND a.platform='THREADS')
                   AND NOT EXISTS(SELECT 1 FROM posts p WHERE p.workspace_id=? AND p.content=s.content AND p.id<>l.post_id)
@@ -368,7 +384,7 @@ public class ThreadsSheetAutoService {
                 UUID job = db.queryForObject("SELECT id FROM publishing_jobs WHERE post_id=? AND social_account_id=?", UUID.class, c.post(), r.account());
                 db.update("INSERT INTO threads_sheet_auto_jobs(job_id,run_id,import_id,source_row,row_hash,content,media_hash,scheduled_at) VALUES (?,?,?,?,?,?,?,?)", job, r.id(), c.imported(), c.row(), c.hash(), c.content(), c.mediaHash(), row.scheduledAt());
             }
-        if (!links.status(r.workspace(), r.connection()).enabled()) links.set(r.workspace(), r.connection(), true);
+        if (!independent(r.workspace(),r.connection()) && !links.status(r.workspace(), r.connection()).enabled()) links.set(r.workspace(), r.connection(), true);
         update(r, "RUNNING", "Đã tạo " + confirmed.created() + " job trong đợt; " + confirmed.blocked() + " dòng bị chặn lịch. Worker chỉ gửi job của tab này khi đến giờ.");
     }
 

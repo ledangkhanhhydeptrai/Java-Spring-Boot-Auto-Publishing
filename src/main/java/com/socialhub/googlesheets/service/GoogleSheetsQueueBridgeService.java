@@ -57,7 +57,7 @@ public class GoogleSheetsQueueBridgeService {
             SELECT EXISTS (SELECT 1 FROM google_sheet_connections c
                 JOIN excel_imports e ON e.workspace_id=c.workspace_id
                 WHERE c.id=? AND c.workspace_id=? AND e.id=? AND e.social_account_id IS NOT NULL
-                AND c.sync_status='SYNCED' AND c.last_synced_at IS NOT NULL)
+                AND c.sync_status='SYNCED' AND c.last_synced_at IS NOT NULL AND NOT c.threads_isolated)
             """, Boolean.class, connectionId, workspaceId, importId);
         if (!Boolean.TRUE.equals(linked)) {
             throw new ApiException(HttpStatus.CONFLICT, "Google Sheet and Excel import must be synced in same workspace");

@@ -37,16 +37,17 @@ public class GoogleSheetsImportLinkService {
 
         // Serialize concurrent link changes for this connection.
         var connections = sql.query("""
-                SELECT id FROM google_sheet_connections
+                SELECT threads_isolated FROM google_sheet_connections
                 WHERE id = :connection AND workspace_id = :workspace
-                  AND sync_status = 'SYNCED' AND writeback_enabled = TRUE
+                  AND sync_status = 'SYNCED' AND (writeback_enabled OR threads_isolated)
                 FOR UPDATE
-                """, params, (rs, n) -> rs.getObject(1, UUID.class));
+                """, params, (rs, n) -> rs.getBoolean(1));
         if (connections.size() != 1) {
             throw new ApiException(HttpStatus.CONFLICT, "Sync the selected Sheet and enable writeback first");
         }
         // Refuse a second active writer to the same tab.
-        Boolean otherWriter = sql.queryForObject("""
+        boolean isolated = connections.getFirst();
+        Boolean otherWriter = isolated ? false : sql.queryForObject("""
                 SELECT EXISTS (
                     SELECT 1 FROM google_sheet_connections c
                     JOIN google_sheet_connections other
@@ -70,6 +71,12 @@ public class GoogleSheetsImportLinkService {
         if (imports.size() != importIds.size()) {
             throw new ApiException(HttpStatus.CONFLICT, "One or more imports are missing, empty, or outside this workspace");
         }
+        if (isolated && !Boolean.TRUE.equals(sql.queryForObject("""
+                SELECT count(*) = :count FROM excel_imports e JOIN social_accounts a
+                  ON a.id=e.social_account_id AND a.workspace_id=e.workspace_id AND a.platform='THREADS'
+                WHERE e.workspace_id=:workspace AND e.id IN (:ids)
+                """, params.addValue("count",imports.size()),Boolean.class)))
+            throw new ApiException(HttpStatus.CONFLICT,"Independent connection is for Threads imports only");
         long expected = imports.stream().mapToLong(LinkedImport::importedRows).sum();
         // Local Excel row numbers are NOT Sheet row numbers. Require exactly one Sheet
         // row per imported post, and a one-to-one mapping across all selected imports.

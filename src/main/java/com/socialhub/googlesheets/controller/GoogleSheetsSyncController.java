@@ -22,6 +22,13 @@ public class GoogleSheetsSyncController {
         access.admin(workspaceId);
         return sync.connect(workspaceId, request);
     }
+    @PatchMapping("/{connectionId}/threads-independent")
+    public GoogleSheetsSyncDto.Connection independent(@PathVariable UUID workspaceId,
+            @PathVariable UUID connectionId, @RequestParam boolean confirmIndependent) {
+        access.admin(workspaceId);
+        if (!confirmIndependent) throw new com.socialhub.common.ApiException(org.springframework.http.HttpStatus.BAD_REQUEST,"Explicit independent mode confirmation required");
+        return sync.activateIndependentThreads(workspaceId, connectionId);
+    }
     @GetMapping
     public List<GoogleSheetsSyncDto.Connection> list(@PathVariable UUID workspaceId) {
         access.admin(workspaceId);

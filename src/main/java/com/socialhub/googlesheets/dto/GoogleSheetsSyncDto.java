@@ -16,7 +16,12 @@ public final class GoogleSheetsSyncDto {
     public record Connection(UUID id, UUID workspaceId, String spreadsheetId, String tabGid,
                              String tabName, boolean autoSync, String syncStatus,
                              String lastSyncedAt,
-                             @JsonSerialize(using = ViDisplayTextSerializer.class) String lastError) {
+                             @JsonSerialize(using = ViDisplayTextSerializer.class) String lastError,
+                             boolean threadsIsolated) {
+        public Connection(UUID id, UUID workspaceId, String spreadsheetId, String tabGid,
+                          String tabName, boolean autoSync, String syncStatus, String lastSyncedAt, String lastError) {
+            this(id, workspaceId, spreadsheetId, tabGid, tabName, autoSync, syncStatus, lastSyncedAt, lastError, false);
+        }
     }
 
     public record SyncResult(UUID connectionId, int readRows, int inserted, int updated,

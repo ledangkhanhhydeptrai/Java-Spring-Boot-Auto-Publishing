@@ -7,6 +7,7 @@ import com.socialhub.excelimport.service.interfaces.ExcelImportService;
 import com.socialhub.googlesheets.dto.GoogleSheetsDto;
 import com.socialhub.googlesheets.service.GoogleSheetsPreviewService;
 import com.socialhub.googlesheets.service.SheetPlatformStatus;
+import com.socialhub.googlesheets.service.ThreadsIndependentSource;
 import com.socialhub.maintenance.MaintenanceGate;
 import com.socialhub.media.drive.DriveMediaCenterService;
 import com.socialhub.security.AccessService;
@@ -63,8 +64,8 @@ public class GoogleSheetsDirectImportController {
     public record Finding(int rowNumber, String status, String detail, String contentPreview) {}
     public record Preview(String spreadsheetId, String tabName, int fromRow, int toRow,
                           int eligible, int skipped, int blocked, int driveRows,
-                          String fingerprint, List<Finding> findings, List<UUID> accountIds) {}
-    private record Input(String sheetId, String tab, UUID account, List<UUID> accountIds, LocalTime time, int from, int to, String url) {}
+                          String fingerprint, List<Finding> findings, List<UUID> accountIds, boolean threadsIsolated) {}
+    private record Input(String sheetId, String tab, UUID account, List<UUID> accountIds, LocalTime time, int from, int to, String url, boolean threadsIsolated) {}
     private record Snapshot(List<String> header, List<GoogleSheetsDto.SheetRow> rows) {}
     private record Plan(Preview preview, List<GoogleSheetsDto.SheetRow> selected) {}
 
@@ -98,6 +99,8 @@ public class GoogleSheetsDirectImportController {
                 // Recheck the complete account set after obtaining the workspace-wide import lock.
                 if (!connectedAccounts(workspaceId).equals(input.accountIds()))
                     throw conflict("Connected Threads accounts changed; preview again");
+                if (independent(workspaceId,input.sheetId(),input.tab(),input.url()) != input.threadsIsolated())
+                    throw conflict("Sheet mode changed; preview again");
                 Plan plan = plan(workspaceId, input, snapshot);
                 Preview preview = plan.preview();
                 if (!preview.fingerprint().equals(request.fingerprint()))
@@ -152,7 +155,17 @@ public class GoogleSheetsDirectImportController {
         // Preserve compatibility with the older UI if it explicitly sends a connected account.
         UUID anchor = r.socialAccountId() == null ? accountIds.get(0) : r.socialAccountId();
         if (!accountIds.contains(anchor)) throw bad("Connected Threads account must belong to this Workspace");
-        return new Input(match.group(1), tab, anchor, accountIds, time, 2, MAX_ROW, r.spreadsheetUrl().trim());
+        String url=r.spreadsheetUrl().trim();
+        return new Input(match.group(1), tab, anchor, accountIds, time, 2, MAX_ROW, url, independent(workspace,match.group(1),tab,url));
+    }
+    private boolean independent(UUID workspace,String sheetId,String tab,String url) {
+        var matcher=GID.matcher(url);
+        String gid=matcher.find()?matcher.group(1):"0";
+        while(matcher.find()) if(!gid.equals(matcher.group(1))) throw bad("Conflicting Sheet gid");
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=?
+                    AND tab_gid=? AND tab_name=? AND threads_isolated)
+                """,Boolean.class,workspace,sheetId,gid,tab));
     }
     private List<UUID> connectedAccounts(UUID workspace) {
         return List.copyOf(db.query("""
@@ -213,15 +226,15 @@ public class GoogleSheetsDirectImportController {
             var c = row.cells(); int n = row.rowNumber();
             if (c.stream().allMatch(String::isBlank)) continue;
             String body = c.get(1).trim(), g = norm(c.get(6)), h = c.get(7).trim(), i = c.get(8).trim();
-            if ((!h.isEmpty() && !SheetPlatformStatus.threadsLink(h)) || (!i.isEmpty() && !SheetPlatformStatus.facebookLink(i)) ||
+            if (!input.threadsIsolated() && ((!h.isEmpty() && !SheetPlatformStatus.threadsLink(h)) || (!i.isEmpty() && !SheetPlatformStatus.facebookLink(i)) ||
                     !Set.of("chưa đăng", "đã đăng").contains(g) || (snapshot.header().get(8).isBlank() && !i.isEmpty()) ||
-                    (snapshot.header().get(12).isBlank() && !c.get(12).isBlank())) {
+                    (snapshot.header().get(12).isBlank() && !c.get(12).isBlank()))) {
                 blocked++; findings.add(finding(n,body,"BLOCKED","Trạng thái hoặc link H/I hoặc loại media M không rõ ràng")); continue;
             }
-            if (!SheetPlatformStatus.threadsEligible(c.get(6),h,i)) {
+            if (!input.threadsIsolated() && !SheetPlatformStatus.threadsEligible(c.get(6),h,i)) {
                 skipped++; findings.add(finding(n,body,"SKIPPED","Đã đăng Threads hoặc chưa xác minh được nền tảng đã đăng")); continue;
             }
-            if (body.isBlank() || !validDate(c.get(5))) {
+            if (body.isBlank() || !validDate(c.get(5)) || (snapshot.header().get(12).isBlank() && !c.get(12).isBlank())) {
                 blocked++; findings.add(finding(n,body,"BLOCKED","Thiếu nội dung hoặc ngày đăng sai định dạng")); continue;
             }
             if (!contentSeen.add(body.replaceAll("\\s+", " ").toLowerCase(Locale.ROOT))) {
@@ -249,7 +262,7 @@ public class GoogleSheetsDirectImportController {
             findings.add(finding(n,body,"ELIGIBLE",hasDrive ? "Ứng viên DRAFT; sẽ xác minh Mapping khi nhập" : "Ứng viên DRAFT"));
         }
         String fingerprint = fingerprint(workspace, access.userId(), input, snapshot, findings);
-        return new Plan(new Preview(input.sheetId(),input.tab(),input.from(),input.to(),selected.size(),skipped,blocked,driveRows,fingerprint,List.copyOf(findings),input.accountIds()),List.copyOf(selected));
+        return new Plan(new Preview(input.sheetId(),input.tab(),input.from(),input.to(),selected.size(),skipped,blocked,driveRows,fingerprint,List.copyOf(findings),input.accountIds(),input.threadsIsolated()),List.copyOf(selected));
     }
     private static Finding finding(int row,String body,String status,String detail) {
         int[] snippet=body.codePoints().limit(160).toArray();
@@ -289,9 +302,10 @@ public class GoogleSheetsDirectImportController {
             var digest = MessageDigest.getInstance("SHA-256");
             for (String value : List.of(workspace.toString(),user.toString(),in.sheetId(),in.tab(),in.account().toString(),in.time().toString(),String.valueOf(in.from()),String.valueOf(in.to()))) hash(digest,value);
             hash(digest,"multi-threads-direct-import-v1");
+            hash(digest,Boolean.toString(in.threadsIsolated()));
             in.accountIds().forEach(id -> hash(digest,id.toString()));
             snapshot.header().forEach(v -> hash(digest,v));
-            for (var row : snapshot.rows()) { hash(digest,String.valueOf(row.rowNumber())); row.cells().forEach(v -> hash(digest,v)); }
+            for (var row : snapshot.rows()) { hash(digest,String.valueOf(row.rowNumber())); (in.threadsIsolated()?ThreadsIndependentSource.importCells(row.cells()):row.cells()).forEach(v -> hash(digest,v)); }
             for (var f : findings) { hash(digest,String.valueOf(f.rowNumber())); hash(digest,f.status()); hash(digest,f.detail()); }
             return HexFormat.of().formatHex(digest.digest());
         } catch (NoSuchAlgorithmException ex) { throw new IllegalStateException(ex); }
@@ -307,7 +321,8 @@ public class GoogleSheetsDirectImportController {
             for (int col : columns) if (!header.get(col).isBlank()) h.createCell(col).setCellValue(header.get(col));
             for (var source : rows) {
                 var target = sheet.createRow(source.rowNumber()-1); // preserve physical Sheet row number
-                for (int col : columns) if (!header.get(col).isBlank()) target.createCell(col).setCellValue(source.cells().get(col));
+                var cells=in.threadsIsolated()?ThreadsIndependentSource.importCells(source.cells()):source.cells();
+                for (int col : columns) if (!header.get(col).isBlank()) target.createCell(col).setCellValue(cells.get(col));
             }
             wb.write(out);
             String fileName = "Google Sheets - " + in.tab() + " - " + in.sheetId().substring(0,8) + " - " + rows.get(0).rowNumber() + "-" + rows.get(rows.size()-1).rowNumber() + ".xlsx";

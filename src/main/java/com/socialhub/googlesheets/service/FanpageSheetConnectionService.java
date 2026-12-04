@@ -27,6 +27,7 @@ public class FanpageSheetConnectionService {
         String url="https://docs.google.com/spreadsheets/d/"+spreadsheetId+"/edit?gid="+gid;
         String title=sheets.tabNameForGid(url,gid);
         var c=sync.connect(workspace,new GoogleSheetsSyncDto.ConnectRequest(url,title,false));
+        if (c.threadsIsolated()) throw new ApiException(HttpStatus.CONFLICT,"Sheet connection is in independent Threads mode");
         if (!workspace.equals(c.workspaceId()) || !spreadsheetId.equals(c.spreadsheetId())
                 || !gid.equals(c.tabGid()) || !title.equals(c.tabName()))
             throw new ApiException(HttpStatus.CONFLICT,"Kết nối tab đã lưu không khớp metadata; cần kiểm tra lại.");

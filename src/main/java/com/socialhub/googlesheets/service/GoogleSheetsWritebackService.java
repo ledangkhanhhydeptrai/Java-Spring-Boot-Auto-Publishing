@@ -86,9 +86,14 @@ public class GoogleSheetsWritebackService {
     }
 
     public SwitchStatus setEnabled(UUID workspace, UUID id, boolean enabled) {
-        connection(workspace, id);
-        db.update("UPDATE google_sheet_connections SET writeback_enabled=?, updated_at=now() WHERE id=? AND workspace_id=?",
-                enabled, id, workspace);
+        var mode=db.query("SELECT threads_isolated FROM google_sheet_connections WHERE id=? AND workspace_id=? AND sync_status='SYNCED'", (rs,n)->rs.getBoolean(1),id,workspace);
+        if(mode.size()!=1) throw new ApiException(HttpStatus.NOT_FOUND,"Synced Sheet connection not found in workspace");
+        if(mode.getFirst()) {
+            if(enabled) throw new ApiException(HttpStatus.CONFLICT,"Independent Threads connection stores results in SocialHub only");
+            return new SwitchStatus(id,false);
+        }
+        int changed=db.update("UPDATE google_sheet_connections SET writeback_enabled=?, updated_at=now() WHERE id=? AND workspace_id=? AND NOT threads_isolated", enabled,id,workspace);
+        if(changed!=1) throw new ApiException(HttpStatus.CONFLICT,"Sheet mode changed");
         return new SwitchStatus(id, enabled);
     }
 
@@ -385,7 +390,7 @@ public class GoogleSheetsWritebackService {
     private Connection connection(UUID workspace, UUID id) {
         var list = db.query("""
                 SELECT id, workspace_id, spreadsheet_id, tab_name FROM google_sheet_connections
-                WHERE id=? AND workspace_id=? AND sync_status='SYNCED'
+                WHERE id=? AND workspace_id=? AND sync_status='SYNCED' AND NOT threads_isolated
                 """, (rs, n) -> new Connection(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
                 rs.getString(3), rs.getString(4)), id, workspace);
         if (list.isEmpty())
