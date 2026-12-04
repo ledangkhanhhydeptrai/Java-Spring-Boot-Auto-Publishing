@@ -120,7 +120,6 @@ public class GoogleSheetsPreviewService {
      * Resolve the exact URL gid, never the first tab by default. Read-only metadata request.
      */
     public String tabNameForGid(String url, String gid) {
-        String id = spreadsheetId(url);
         if (gid == null || !gid.matches("[0-9]{1,10}")) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
         }
@@ -128,8 +127,40 @@ public class GoogleSheetsPreviewService {
         if (numeric > Integer.MAX_VALUE || !Long.toString(numeric).equals(gid)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
         }
+        return exactTab(readMetadata(url), numeric);
+    }
+
+    public record GridBounds(int rowCount, int columnCount) {}
+
+    /** Read actual grid dimensions so direct import can scan sparse rows safely. */
+    public GridBounds gridBounds(String url, String tab, String gid) {
+        JsonNode metadata = readMetadata(url);
+        if (gid != null) {
+            if (!gid.matches("[0-9]{1,10}"))
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid Sheet gid");
+            long numeric = Long.parseLong(gid);
+            if (numeric > Integer.MAX_VALUE || !Long.toString(numeric).equals(gid)
+                    || !tab.equals(exactTab(metadata, numeric)))
+                throw new ApiException(HttpStatus.BAD_REQUEST, "URL gid and selected tab differ");
+        }
+        GridBounds found = null;
+        for (JsonNode sheet : metadata.path("sheets")) {
+            JsonNode props = sheet.path("properties");
+            if (!tab.equals(props.path("title").asText(""))) continue;
+            JsonNode grid = props.path("gridProperties");
+            int rows = grid.path("rowCount").asInt(0), columns = grid.path("columnCount").asInt(0);
+            if (found != null || !"GRID".equals(props.path("sheetType").asText("")) || rows < 1 || columns < 8)
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid Sheet grid or missing required columns");
+            found = new GridBounds(rows, columns);
+        }
+        if (found == null) throw new ApiException(HttpStatus.NOT_FOUND, "Selected Sheet tab not found");
+        return found;
+    }
+
+    private JsonNode readMetadata(String url) {
+        String id = spreadsheetId(url);
         String endpoint = "https://sheets.googleapis.com/v4/spreadsheets/" + id
-                + "?fields=" + encode("sheets(properties(sheetId,title,sheetType))");
+                + "?fields=" + encode("sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)))");
         try {
             var req = HttpRequest.newBuilder(URI.create(endpoint))
                     .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + readToken())
@@ -144,7 +175,7 @@ public class GoogleSheetsPreviewService {
                         "Google Sheets tạm thời không khả dụng hoặc giới hạn API.");
             if (response.statusCode() != 200)
                 throw new ApiException(HttpStatus.BAD_GATEWAY, "Không đọc được metadata Google Sheets.");
-            return exactTab(mapper.readTree(response.body()), numeric);
+            return mapper.readTree(response.body());
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "Đọc metadata Google Sheets bị gián đoạn.");
