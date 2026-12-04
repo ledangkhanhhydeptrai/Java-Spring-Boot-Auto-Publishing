@@ -63,8 +63,8 @@ public class GoogleSheetsDirectImportController {
     public record Finding(int rowNumber, String status, String detail, String contentPreview) {}
     public record Preview(String spreadsheetId, String tabName, int fromRow, int toRow,
                           int eligible, int skipped, int blocked, int driveRows,
-                          String fingerprint, List<Finding> findings) {}
-    private record Input(String sheetId, String tab, UUID account, LocalTime time, int from, int to, String url) {}
+                          String fingerprint, List<Finding> findings, List<UUID> accountIds) {}
+    private record Input(String sheetId, String tab, UUID account, List<UUID> accountIds, LocalTime time, int from, int to, String url) {}
     private record Snapshot(List<String> header, List<GoogleSheetsDto.SheetRow> rows) {}
     private record Plan(Preview preview, List<GoogleSheetsDto.SheetRow> selected) {}
 
@@ -92,10 +92,12 @@ public class GoogleSheetsDirectImportController {
             Snapshot snapshot = read(input); // re-read the real Sheet; never trust client-submitted cells
             return transaction.execute(status -> {
                 access.admin(workspaceId);
-                checkAccount(workspaceId, input.account());
                 Boolean lock = db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))",
-                        Boolean.class, "sheet-draft:" + workspaceId + ":" + input.account());
+                        Boolean.class, "sheet-draft:" + workspaceId);
                 if (!Boolean.TRUE.equals(lock)) throw busy();
+                // Recheck the complete account set after obtaining the workspace-wide import lock.
+                if (!connectedAccounts(workspaceId).equals(input.accountIds()))
+                    throw conflict("Connected Threads accounts changed; preview again");
                 Plan plan = plan(workspaceId, input, snapshot);
                 Preview preview = plan.preview();
                 if (!preview.fingerprint().equals(request.fingerprint()))
@@ -133,8 +135,8 @@ public class GoogleSheetsDirectImportController {
     }
 
     private Input validate(UUID workspace, Request r) {
-        if (r == null || r.spreadsheetUrl() == null || r.spreadsheetUrl().length() > 2048 || r.socialAccountId() == null)
-            throw bad("Sheet URL and target account required");
+        if (r == null || r.spreadsheetUrl() == null || r.spreadsheetUrl().length() > 2048)
+            throw bad("Sheet URL is required");
         var match = URL.matcher(r.spreadsheetUrl().trim());
         if (!match.matches()) throw bad("Invalid Google Sheets URL");
         String tab = Objects.toString(r.tabName(), "");
@@ -142,18 +144,22 @@ public class GoogleSheetsDirectImportController {
         if (tab.isBlank() || tab.length() > 31 || !tab.equals(tab.trim()) || tab.matches(".*[\\\\/?:*\\[\\]'\\r\\n].*") || tab.chars().anyMatch(c -> c < 32))
             throw bad("Specify an exact Sheet tab compatible with Excel (1–31 characters)");
         LocalTime time;
-        try { time = LocalTime.parse(Objects.toString(r.publishTime(), "")); }
+        try { time = LocalTime.parse(Objects.toString(r.publishTime(), "09:00")); }
         catch (RuntimeException ex) { throw bad("Invalid publish time"); }
-        checkAccount(workspace, r.socialAccountId());
-        return new Input(match.group(1), tab, r.socialAccountId(), time, 2, MAX_ROW, r.spreadsheetUrl().trim());
+        List<UUID> accountIds = connectedAccounts(workspace);
+        if (accountIds.isEmpty()) throw bad("Connect a Threads account in this Workspace");
+        // ExcelImport requires a single account for metadata. This does not assign a publishing job.
+        // Preserve compatibility with the older UI if it explicitly sends a connected account.
+        UUID anchor = r.socialAccountId() == null ? accountIds.get(0) : r.socialAccountId();
+        if (!accountIds.contains(anchor)) throw bad("Connected Threads account must belong to this Workspace");
+        return new Input(match.group(1), tab, anchor, accountIds, time, 2, MAX_ROW, r.spreadsheetUrl().trim());
     }
-    private void checkAccount(UUID workspace, UUID account) {
-        Boolean connected = db.queryForObject("""
-                SELECT EXISTS (SELECT 1 FROM social_accounts
-                WHERE id=? AND workspace_id=? AND platform='THREADS' AND status='CONNECTED')
-                """,Boolean.class,account,workspace);
-        if (!Boolean.TRUE.equals(connected))
-            throw bad("Select a connected Threads account in this Workspace");
+    private List<UUID> connectedAccounts(UUID workspace) {
+        return List.copyOf(db.query("""
+                SELECT id FROM social_accounts
+                WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED'
+                ORDER BY id
+                """, (rs, n) -> rs.getObject(1, UUID.class), workspace));
     }
     private Snapshot read(Input input) {
         var gid = GID.matcher(input.url());
@@ -221,14 +227,14 @@ public class GoogleSheetsDirectImportController {
             if (!contentSeen.add(body.replaceAll("\\s+", " ").toLowerCase(Locale.ROOT))) {
                 blocked++; findings.add(finding(n,body,"BLOCKED","Trùng nội dung trong phạm vi tự quét")); continue;
             }
+            // Multi Threads allocation requires unique content across the workspace. Never
+            // create another Post just because the import metadata account changed.
             Boolean previous = db.queryForObject("""
-                    SELECT EXISTS (SELECT 1 FROM excel_import_rows r
-                    JOIN excel_imports e ON e.id=r.import_id JOIN posts p ON p.id=r.post_id
-                    WHERE e.workspace_id=? AND e.social_account_id=? AND e.source_sheet_name=?
-                    AND r.source_row_number=? AND p.content=?)
-                    """, Boolean.class, workspace, input.account(), input.tab(), n, body);
+                    SELECT EXISTS (SELECT 1 FROM posts p
+                    WHERE p.workspace_id=? AND p.content=?)
+                    """, Boolean.class, workspace, body);
             if (Boolean.TRUE.equals(previous)) {
-                skipped++; findings.add(finding(n,body,"SKIPPED","Bài đã được nhập cho tài khoản này")); continue;
+                skipped++; findings.add(finding(n,body,"SKIPPED","Workspace đã có bài cùng nội dung; không tạo bản sao")); continue;
             }
             boolean hasDrive = DriveMediaCenterService.containsDrive(c.get(3),c.get(4));
             try {
@@ -243,7 +249,7 @@ public class GoogleSheetsDirectImportController {
             findings.add(finding(n,body,"ELIGIBLE",hasDrive ? "Ứng viên DRAFT; sẽ xác minh Mapping khi nhập" : "Ứng viên DRAFT"));
         }
         String fingerprint = fingerprint(workspace, access.userId(), input, snapshot, findings);
-        return new Plan(new Preview(input.sheetId(),input.tab(),input.from(),input.to(),selected.size(),skipped,blocked,driveRows,fingerprint,List.copyOf(findings)),List.copyOf(selected));
+        return new Plan(new Preview(input.sheetId(),input.tab(),input.from(),input.to(),selected.size(),skipped,blocked,driveRows,fingerprint,List.copyOf(findings),input.accountIds()),List.copyOf(selected));
     }
     private static Finding finding(int row,String body,String status,String detail) {
         int[] snippet=body.codePoints().limit(160).toArray();
@@ -282,6 +288,8 @@ public class GoogleSheetsDirectImportController {
         try {
             var digest = MessageDigest.getInstance("SHA-256");
             for (String value : List.of(workspace.toString(),user.toString(),in.sheetId(),in.tab(),in.account().toString(),in.time().toString(),String.valueOf(in.from()),String.valueOf(in.to()))) hash(digest,value);
+            hash(digest,"multi-threads-direct-import-v1");
+            in.accountIds().forEach(id -> hash(digest,id.toString()));
             snapshot.header().forEach(v -> hash(digest,v));
             for (var row : snapshot.rows()) { hash(digest,String.valueOf(row.rowNumber())); row.cells().forEach(v -> hash(digest,v)); }
             for (var f : findings) { hash(digest,String.valueOf(f.rowNumber())); hash(digest,f.status()); hash(digest,f.detail()); }
