@@ -3,6 +3,8 @@
 package com.socialhub.excelimport.service.implement;
 
 import com.socialhub.common.ApiException;
+import com.socialhub.media.drive.DriveMediaCenterService;
+import com.socialhub.media.drive.DriveThreadsImportRules;
 import com.socialhub.excelimport.dto.ExcelImportDto;
 import com.socialhub.excelimport.entity.ExcelImport;
 import com.socialhub.excelimport.entity.ExcelImportRow;
@@ -53,6 +55,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
     private final SocialAccountRepository accounts;
     private final AccessService access;
     private final JdbcTemplate jdbc;
+    private final DriveMediaCenterService driveMedia;
 
     private record ImportRow(
             int rowNumber,
@@ -63,7 +66,8 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             String status,
             String publishedUrl,
             String facebookPublishedUrl,
-            String validationError
+            String validationError,
+            String firstMedia,String secondMedia,String explicitType,boolean mappedMedia
     ) {
     }
 
@@ -172,7 +176,8 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             );
         }
 
-        ParsedExcel parsed = parseExcel(bytes);
+        var mappedSession = "THREADS".equals(platform) ? driveMedia.beginThreadsImport(workspaceId) : null;
+        ParsedExcel parsed = parseExcel(bytes,mappedSession != null);
         List<ImportRow> rows = parsed.rows();
 
         if (rows.isEmpty()) {
@@ -306,6 +311,12 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                 continue;
             }
 
+            // Resolve only rows that survive duplicate and published-evidence checks.
+            // Missing or changed receipts abort the import transaction, never silently create a partial mapped import.
+            List<DriveThreadsImportRules.Asset> mappedAssets = null;
+            if(row.mappedMedia()){
+                mappedAssets = mappedSession.resolve(row.firstMedia(),row.secondMedia(),row.explicitType());
+            }
             // 6. Tạo Post.
             Post post = new Post();
 
@@ -322,7 +333,8 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             post = posts.save(post);
 
             // 7. Lưu ảnh nguồn.
-            savePostMedia(post, row.media());
+            if(mappedAssets==null)savePostMedia(post,row.media());
+            else saveMappedPostMedia(post,mappedAssets,workspaceId);
 
             // 8. Không tạo PublishingJob khi import nháp.
             // Chỉ tạo job sau khi ảnh đã có publicUrl và người dùng đặt lịch.
@@ -416,7 +428,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
         return view(item);
     }
 
-    private ParsedExcel parseExcel(byte[] bytes) {
+    private ParsedExcel parseExcel(byte[] bytes,boolean mappedImport) {
         List<ImportRow> result = new ArrayList<>();
 
         try (Workbook workbook = WorkbookFactory.create(
@@ -558,10 +570,11 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                 }
 
                 List<ExcelMediaList.Item> media = null;
+                Integer mediaTypeColumn = columns.get("loại media");
+                String explicitType = mediaTypeColumn == null ? "" : cellText(row, mediaTypeColumn, formatter);
+                boolean mappedMedia = mappedImport && DriveMediaCenterService.containsDrive(image1,image2);
                 try {
-                    Integer mediaTypeColumn = columns.get("loại media");
-                    String explicitType = mediaTypeColumn == null ? "" : cellText(row, mediaTypeColumn, formatter);
-                    media = ExcelMediaList.parse(image1, image2, explicitType);
+                    media = mappedMedia ? List.of() : ExcelMediaList.parse(image1, image2, explicitType);
                 } catch (IllegalArgumentException e) {
                     validationError = "Row " + rowNumber + ": " + e.getMessage();
                 }
@@ -575,7 +588,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                         status,
                         publishedUrl,
                         facebookPublishedUrl,
-                        validationError
+                        validationError,image1,image2,explicitType,mappedMedia
                 ));
             }
 
@@ -723,6 +736,22 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             media.setMediaType(item.mediaType());
             media.setDisplayOrder(index);
             postMediaRepository.save(media);
+        }
+    }
+    private void saveMappedPostMedia(Post post,List<DriveThreadsImportRules.Asset> items,UUID workspaceId){
+        int order=0;
+        for(var item:items){
+            PostMedia media=new PostMedia();
+            media.setPost(post);
+            media.setSourceUrl(item.sourceUrl());
+            media.setPublicUrl(item.publicUrl());
+            media.setMediaType(item.type());
+            media.setDisplayOrder(order++);
+            var saved=postMediaRepository.saveAndFlush(media);
+            jdbc.update("""
+                INSERT INTO drive_import_media_bindings(post_media_id,workspace_id,source_ordinal,source_url,asset_key,media_type)
+                VALUES (?,?,?,?,?,?)
+                """,saved.getId(),workspaceId,item.sourceOrdinal(),item.sourceUrl(),item.mappingKey(),item.type());
         }
     }
 

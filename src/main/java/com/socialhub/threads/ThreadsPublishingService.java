@@ -83,12 +83,11 @@ public class ThreadsPublishingService {
             AND EXISTS (SELECT 1 FROM google_sheet_staged_rows s WHERE s.connection_id=CAST(? AS uuid)
                         AND s.source_row_number=? AND s.present_in_sheet=TRUE AND s.row_hash=?
                         AND COALESCE(btrim(s.source_published_url),'')='' AND s.publish_eligible=TRUE AND s.content=p.content
-                        AND ARRAY(SELECT btrim(replace(u.url,chr(13),''))
+                        AND public.drive_media_sheet_matches(p.id,ARRAY(SELECT btrim(replace(u.url,chr(13),''))
                                 FROM unnest(string_to_array(concat_ws(chr(10),s.image_1,s.image_2),chr(10)))
                                      WITH ORDINALITY AS u(url,pos)
                                 WHERE NULLIF(btrim(replace(u.url,chr(13),'')),'') IS NOT NULL
-                                ORDER BY u.pos)
-                            = ARRAY(SELECT btrim(m.public_url) FROM post_media m WHERE m.post_id=p.id ORDER BY m.display_order,m.id))
+                                ORDER BY u.pos)))
             AND NOT EXISTS (SELECT 1 FROM publishing_jobs other JOIN social_accounts oa ON oa.id=other.social_account_id
                   JOIN posts op ON op.id=other.post_id WHERE other.id<>j.id AND oa.platform='THREADS'
                   AND op.workspace_id=p.workspace_id AND op.content=p.content)

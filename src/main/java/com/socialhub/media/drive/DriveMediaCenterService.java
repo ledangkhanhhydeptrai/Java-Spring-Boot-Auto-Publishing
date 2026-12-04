@@ -12,7 +12,7 @@ import org.springframework.stereotype.Service;
 import java.util.*;
 import java.util.concurrent.locks.ReentrantLock;
 
-/** Opt-in media pilot. No changes to Posts, post_media, jobs, Sheet or approvals. */
+/** Authorized media conversion and read-only mapping resolution. Never changes Posts or publishing jobs. */
 @Service
 public class DriveMediaCenterService {
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
@@ -20,6 +20,8 @@ public class DriveMediaCenterService {
     private final ReentrantLock lock=new ReentrantLock();
     // Cache process-local only. Stable Cloudinary public_id + overwrite=false protects retries across restarts.
     private final Map<String,String> cache=new LinkedHashMap<>(128,.75f,true){protected boolean removeEldestEntry(Map.Entry<String,String> e){return size()>5000;}};
+    @Value("${app.media.drive-center.persistent-mapping-enabled:false}") private boolean persistentMappingEnabled;
+    @Value("${app.media.drive-center.persistent-threads-import-enabled:false}") private boolean persistentThreadsImportEnabled;
     @Value("${app.media.drive-center.enabled:false}") private boolean enabled;
     @Value("${app.facebook.sheet-run.multi-media-sheet-drive-roots-enabled:false}") private boolean sheetRootsEnabled;
     @Value("${app.media.drive-center.workspace-id:}") private String allowedWorkspace;
@@ -89,6 +91,81 @@ public class DriveMediaCenterService {
         if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
         return execute(workspace,new Cells(req.first(),req.second()),null,false,false,false);
     }
+    /** Read-only lookup; never replaces a batch plan or uploads media. */
+    public Result restore(UUID workspace,Request req) {
+        authorize(workspace);
+        if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
+        if(!persistentMappingEnabled||oauth.binding(workspace)==null)throw new ApiException(HttpStatus.FORBIDDEN,"Persistent OAuth mapping not enabled");
+        return execute(workspace,new Cells(req.first(),req.second()),null,false,false,false,true);
+    }
+    /** Opt-in only for workspaces with an OAuth binding. A disconnected binding cannot fall back. */
+    private boolean mappedThreadsImport(UUID workspace){
+        if(!enabled||!persistentMappingEnabled||!persistentThreadsImportEnabled)return false;
+        authorize(workspace);
+        return oauth.binding(workspace)!=null;
+    }
+    public static boolean containsDrive(String first,String second){
+        for(String cell:new String[]{first,second}) if(cell!=null) for(String raw:cell.split("\\R")) {
+            try {var host=java.net.URI.create(raw.strip()).getHost();if("drive.google.com".equalsIgnoreCase(host)||"www.drive.google.com".equalsIgnoreCase(host))return true;}
+            catch(IllegalArgumentException ignored) { }
+        }
+        return false;
+    }
+    public ThreadsImportSession beginThreadsImport(UUID workspace){
+        return mappedThreadsImport(workspace)?new ThreadsImportSession(workspace):null;
+    }
+    /** Request-local supplier; never stored in a service field or shared between owners. */
+    public final class ThreadsImportSession {
+        private final UUID workspace;
+        private Scope currentScope;
+        private int sources,assets;
+        private ThreadsImportSession(UUID workspace){this.workspace=workspace;}
+        private Scope current(){if(currentScope==null)currentScope=scope(workspace);return currentScope;}
+        public List<DriveThreadsImportRules.Asset> resolve(String first,String second,String type){
+            return resolveThreadsImport(this,first,second,type);
+        }
+    }
+    /** Resolve each original D/E source in order. All files must have a current, verified receipt.
+        No downloads/uploads, no batch mutation. Folder expansion is bounded by the existing Threads limit. */
+    private List<DriveThreadsImportRules.Asset> resolveThreadsImport(ThreadsImportSession session,String first,String second,String explicitType){
+        UUID workspace=session.workspace;
+        if(!mappedThreadsImport(workspace))throw new ApiException(HttpStatus.FORBIDDEN,"Mapped Threads import disabled");
+        if(!lock.tryLock())throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
+        try(var lease=MaintenanceGate.tryEnter()){
+            if(lease==null)throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
+            Scope scope=session.current();
+            if(!scope.delegated())throw new ApiException(HttpStatus.FORBIDDEN,"Google Drive connection required");
+            List<DriveThreadsImportRules.Asset> out=new ArrayList<>(); Set<String> unique=new HashSet<>(); int ordinal=0; long totalBytes=0;
+            for(String cell:new String[]{first,second}) if(cell!=null){
+                if(cell.length()>65536)throw new IllegalArgumentException("Media cell too large");
+                for(String raw:cell.split("\\R")){
+                    if(raw.isBlank())continue;
+                    String source=raw.strip();
+                    // Do not silently accept an unbounded synchronous import requiring thousands of provider calls.
+                    if(++session.sources>200)throw new ApiException(HttpStatus.BAD_REQUEST,"Mapped Threads import pilot supports at most 200 source links per file; transaction not imported");
+                    if(++ordinal>20)throw new IllegalArgumentException("Threads supports at most 20 media sources");
+                    var parsed=DriveMediaPlan.parse(source);
+                    var plan=DriveMediaPlan.plan(source,"",parsed.id()==null?Set.of():Set.of(parsed.id()),scope.client(),
+                        new DriveMediaPlan.Limits(Math.min(maxFiles,20),maxEntries,maxDepth,maxImage*1048576L,maxVideo*1048576L,maxTotal*1048576L));
+                    if(!plan.ignored().isEmpty())throw new IllegalArgumentException("Folder contains unsupported entries; review before import");
+                    totalBytes=Math.addExact(totalBytes,plan.bytes());
+                    if(totalBytes>maxTotal*1048576L)throw new IllegalArgumentException("Total media bytes exceed configured limit");
+                    for(var a:plan.assets()){
+                        if(++session.assets>400)throw new ApiException(HttpStatus.BAD_REQUEST,"Mapped Threads import pilot supports at most 400 media per file; transaction not imported");
+                        String key=a.driveId()==null?null:DriveMediaPlan.assetKey(workspace,a);
+                        if(!unique.add(key==null?"url:"+a.publicUrl():key))throw new IllegalArgumentException("Duplicate media in one Threads post");
+                        String url=key==null?a.publicUrl():lookupMapping(workspace,a,scope);
+                        if(url==null)throw new ApiException(HttpStatus.CONFLICT,"Convert all Drive media in Preview before importing Threads");
+                        out.add(new DriveThreadsImportRules.Asset(source,url,a.type(),key,ordinal));
+                        if(out.size()>20)throw new IllegalArgumentException("Threads supports at most 20 media");
+                    }
+                }
+            }
+            return DriveThreadsImportRules.validate(out,explicitType);
+        }catch(ApiException e){throw e;}catch(IllegalArgumentException e){throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid Threads media: "+e.getMessage());}
+        catch(RuntimeException e){log.warn("[DRIVE IMPORT] Resolution failed: {}",e.getClass().getSimpleName());throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Could not verify current Drive mapping; preview again before import");}
+        finally{lock.unlock();}
+    }
     private Set<String> roots(UUID workspace) {
         try {
             var configured=DriveWorkspaceRoots.parse(allowedWorkspace,allowedRoots,additionalWorkspaceRoots);
@@ -102,6 +179,9 @@ public class DriveMediaCenterService {
         if(!enabled) throw new ApiException(HttpStatus.FORBIDDEN,"Drive media center is not enabled for this workspace");
     }
     private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert,boolean savePlan) {
+        return execute(workspace,cells,expected,confirm,convert,savePlan,false);
+    }
+    private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert,boolean savePlan,boolean restore) {
         if(convert&&(!confirm||expected==null||!expected.matches("[a-f0-9]{64}"))) throw new ApiException(HttpStatus.BAD_REQUEST,"Preview first and confirm upload with fingerprint");
         if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
         try(var lease=MaintenanceGate.tryEnter()) {
@@ -114,7 +194,10 @@ public class DriveMediaCenterService {
             if(convert && plan.assets().size()>10) throw new ApiException(HttpStatus.BAD_REQUEST,"Use convert-batch for a large plan");
             List<Item> items=new ArrayList<>();
             for(var a:plan.assets()) {
-                items.add(toItem(workspace,a,convert,scope));
+                if(restore && persistentMappingEnabled && scope.delegated() && a.driveId()!=null){
+                    String mapped=lookupMapping(workspace,a,scope);
+                    items.add(new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),mapped,mapped==null?"PLANNED":"REUSED_CACHE"));
+                }else items.add(toItem(workspace,a,convert,scope));
             }
             return new Result(!convert,plan.fingerprint(),plan.bytes(),List.copyOf(items),plan.ignored());
         } catch(ApiException e){throw e;} catch(IllegalArgumentException e){ log.warn("[DRIVE CENTER] Plan rejected: {}", safeReason(e)); throw new ApiException(HttpStatus.BAD_REQUEST,"Drive media plan rejected: "+e.getMessage());}
@@ -180,16 +263,43 @@ public class DriveMediaCenterService {
         if(!lock.tryLock()) throw new ApiException(HttpStatus.CONFLICT,"Drive media center busy");
         try(var lease=MaintenanceGate.tryEnter()) {
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
-            return toItem(workspace,asset,true,new Scope(null,drive)).publicUrl();
+            // Only the already-authorized legacy Fanpage preparation may share durable receipts.
+            return toItem(workspace,asset,true,new Scope(null,drive),true).publicUrl();
         } finally {lock.unlock();}
     }
+    private DrivePersistentMapping.Store mappingStore(){
+        return new DrivePersistentMapping.Store(){
+            public String find(UUID w,String k){
+                var rows=db.query("SELECT public_url FROM drive_persistent_media_mapping WHERE workspace_id=? AND asset_key=?",(rs,n)->rs.getString(1),w,k);
+                return rows.isEmpty()?null:rows.getFirst();
+            }
+            public void save(UUID w,String k,String u){
+                db.update("INSERT INTO drive_persistent_media_mapping(workspace_id,asset_key,public_url) VALUES (?,?,?) ON CONFLICT (workspace_id,asset_key) DO NOTHING",w,k,u);
+            }
+        };
+    }
+    private String lookupMapping(UUID workspace,DriveMediaPlan.Asset a,Scope scope){
+        return DrivePersistentMapping.lookup(mappingStore(),workspace,DriveMediaPlan.assetKey(workspace,a),()->scope.client().verifyRevision(a),u->validUrl(a.type(),u));
+    }
     private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert,Scope scope) {
+        return toItem(workspace,a,convert,scope,false);
+    }
+    private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert,Scope scope,boolean legacyPrepared) {
         String url=a.publicUrl(); String status=url!=null?"DIRECT":"PLANNED";
         if(convert&&url==null) {
             // For interactive legacy sessions, admission is checked at operation start. OAuth never falls back.
 
+            String key=DriveMediaPlan.assetKey(workspace,a);
+            // Interactive OAuth or the existing authorized Fanpage preparation only.
+            if(persistentMappingEnabled && (scope.delegated() || legacyPrepared)) {
+                var resolved=DrivePersistentMapping.resolve(mappingStore(),workspace,key,()->scope.client().verifyRevision(a),()->{
+                    byte[] bytes=scope.client().download(a);
+                    return "IMAGE".equals(a.type())?cloudinary.uploadImage(bytes,key):cloudinary.uploadVideo(bytes,key);
+                },u->validUrl(a.type(),u));
+                return new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),resolved.url(),resolved.reused()?"REUSED_CACHE":"READY");
+            }
             if(scope.delegated())scope.client().verifyRevision(a);
-            String key=DriveMediaPlan.assetKey(workspace,a); url=cache.get(key);
+            url=cache.get(key);
             if(url!=null) status="REUSED_CACHE";
             else {
                 byte[] bytes=scope.client().download(a);

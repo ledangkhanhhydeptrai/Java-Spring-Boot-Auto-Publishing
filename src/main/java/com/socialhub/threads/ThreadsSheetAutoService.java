@@ -321,8 +321,7 @@ public class ThreadsSheetAutoService {
                   AND NOT EXISTS(SELECT 1 FROM posts p WHERE p.workspace_id=? AND p.content=s.content AND p.id<>l.post_id)
                   AND NOT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN threads_sheet_auto_runs rr ON rr.id=m.run_id
                         WHERE rr.connection_id=s.connection_id AND m.source_row=s.source_row_number)
-                  AND ARRAY(SELECT btrim(replace(u.url,chr(13),'')) FROM unnest(string_to_array(concat_ws(chr(10),s.image_1,s.image_2),chr(10))) WITH ORDINALITY AS u(url,pos) WHERE nullif(btrim(replace(u.url,chr(13),'')),'') IS NOT NULL ORDER BY u.pos)
-                    = ARRAY(SELECT btrim(m.public_url) FROM post_media m WHERE m.post_id=l.post_id ORDER BY m.display_order,m.id)
+                  AND public.drive_media_sheet_matches(l.post_id,ARRAY(SELECT btrim(replace(u.url,chr(13),'')) FROM unnest(string_to_array(concat_ws(chr(10),s.image_1,s.image_2),chr(10))) WITH ORDINALITY AS u(url,pos) WHERE nullif(btrim(replace(u.url,chr(13),'')),'') IS NOT NULL ORDER BY u.pos))
                   AND NOT EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=l.post_id AND (m.public_url IS NULL OR m.media_type IS NULL OR NOT ((m.media_type='IMAGE' AND m.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/image/upload/[^?#]+([?][^#]*)?$') OR (m.media_type IN ('VIDEO','REEL') AND m.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/video/upload/[^?#]+([?][^#]*)?$'))))
                   AND (SELECT count(*) FROM post_media m WHERE m.post_id=l.post_id)<=20
                   AND (NOT EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=l.post_id AND m.media_type IN ('VIDEO','REEL')) OR (SELECT count(*) FROM post_media m WHERE m.post_id=l.post_id)=1)

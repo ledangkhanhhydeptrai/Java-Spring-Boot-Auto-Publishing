@@ -1,0 +1,65 @@
+name: Media V62 and CD V2.6 (isolated verification - no deploy)
+on:
+  push:
+    branches: ['feature/media-v23']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  policy-and-rollback:
+    if: github.ref == 'refs/heads/feature/media-v23'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: V60 policy and recovery regression
+        run: |
+          python3 .github/verification/migration-v60/test_policy.py
+          sudo python3 .github/verification/migration-v60/test_flow.py
+      - name: V61 policy and recovery regression
+        run: |
+          python3 .github/verification/migration-v61-cd/test_policy.py
+          sudo python3 .github/verification/migration-v61-cd/test_flow.py
+      - name: V62 policy and recovery
+        run: |
+          python3 .github/verification/migration-v62/test_policy.py
+          sudo python3 .github/verification/migration-v62/test_flow.py
+      - name: Existing real Docker deployment regression
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash .github/verification/rollback/verify.sh
+  flyway-and-build:
+    if: github.ref == 'refs/heads/feature/media-v23'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16.16
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: socialhub_oauth_test
+        ports:
+          - 55461:5432
+        options: >-
+          --health-cmd "pg_isready -U fixture -d socialhub_oauth_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Existing Drive planner regression
+        run: bash verification/drive-media/verify.sh
+      - name: Full Backend package
+        run: mvn -B clean package -Dmaven.test.skip=true
+      - name: PostgreSQL Flyway V62, rollback, data and provenance checks
+        env:
+          PG_FIXTURE_ID: ${{ job.services.postgres.id }}
+        run: bash .github/verification/migration-v62/verify-flyway.sh

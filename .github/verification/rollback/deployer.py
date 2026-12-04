@@ -35,6 +35,9 @@ V59 = 'V59__fanpage_multi_media_dispatch.sql'
 V61 = 'V61__drive_workspace_oauth.sql'
 V61_CRC = 1321207172
 V61_SHA = '4f529d3c5a7530cb6fc51c4c5f287cae48b18d592b2996b702190dcd3720753e'
+V62 = 'V62__drive_persistent_media_mapping.sql'
+V62_CRC = 280688523
+V62_SHA = '966418e20e62149c707e4e989deb3dfb0a02be3df7fc5eed5015213a476330b9'
 
 
 
@@ -102,16 +105,16 @@ def migration_bytes(jar, name):
         return z.read('BOOT-INF/classes/db/migration/' + name).replace(b'\r\n', b'\n').replace(b'\r', b'\n')
 
 
-def candidate_history(live, candidate, expected, allow_v60=False, allow_v61=False):
+def candidate_history(live, candidate, expected, allow_v60=False, allow_v61=False, allow_v62=False):
     """Allow exactly one explicitly reviewed additive migration, never both."""
-    if allow_v60 and allow_v61:
+    if sum((bool(allow_v60),bool(allow_v61),bool(allow_v62)))>1:
         raise ValueError('Only one migration may be approved')
     compare('LIVE', migrations(live), expected)
     actual = migrations(candidate)
-    if not (allow_v60 or allow_v61):
+    if not (allow_v60 or allow_v61 or allow_v62):
         compare('CANDIDATE', actual, expected)
         return expected.copy()
-    version, name, baseline, checksum, digest = (60,V60,V59,V60_CRC,V60_SHA) if allow_v60 else (61,V61,V60,V61_CRC,V61_SHA)
+    version, name, baseline, checksum, digest = (60,V60,V59,V60_CRC,V60_SHA) if allow_v60 else ((61,V61,V60,V61_CRC,V61_SHA) if allow_v61 else (62,V62,V61,V62_CRC,V62_SHA))
     if name in expected or baseline not in expected:
         raise ValueError(f'V{version} requires its immediate baseline and an unapplied migration')
     if any(int(re.match(r'V([0-9]+)', n)[1]) >= version for n in expected):
@@ -153,6 +156,40 @@ def v61_applied():
         raise RuntimeError('V61 schema verification failed')
     if sql('SELECT count(*) FROM public.drive_workspace_oauth;') != '0':
         raise RuntimeError('Unexpected V61 data before maintenance release')
+
+
+def v62_absent():
+    if sql("""SELECT (to_regclass('public.drive_persistent_media_mapping') IS NULL
+        AND to_regclass('public.drive_import_media_bindings') IS NULL
+        AND to_regclass('public.drive_import_media_binding_mapping') IS NULL
+        AND to_regprocedure('public.drive_media_sheet_matches(uuid,text[])') IS NULL)::text;""") != 'true':
+        raise RuntimeError('V62 objects already exist; do not modify or repair Flyway history')
+
+
+def v62_applied():
+    if sql("""SELECT (to_regclass('public.drive_persistent_media_mapping') IS NOT NULL
+        AND to_regclass('public.drive_import_media_bindings') IS NOT NULL
+        AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('public.drive_persistent_media_mapping') AND attnum>0 AND NOT attisdropped)=4
+        AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('public.drive_import_media_bindings') AND attnum>0 AND NOT attisdropped)=6
+        AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('public.drive_persistent_media_mapping') AND contype='p' AND convalidated)=1
+        AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('public.drive_persistent_media_mapping') AND contype='f' AND confrelid=to_regclass('public.workspaces') AND convalidated)=1
+        AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('public.drive_import_media_bindings') AND contype='p' AND convalidated)=1
+        AND (SELECT count(*) FROM pg_constraint WHERE conrelid=to_regclass('public.drive_import_media_bindings') AND contype='f' AND convalidated)=3
+        AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('public.drive_import_media_bindings') AND contype='f' AND confrelid=to_regclass('public.drive_persistent_media_mapping') AND convalidated)
+        AND EXISTS (SELECT 1 FROM pg_index WHERE indexrelid=to_regclass('public.drive_import_media_binding_mapping') AND indisvalid)
+        AND EXISTS (SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('public.drive_media_sheet_matches(uuid,text[])') AND NOT prosecdef AND provolatile='s' AND prorettype='boolean'::regtype))::text;""") != 'true':
+        raise RuntimeError('V62 schema verification failed')
+    if sql('SELECT (SELECT count(*) FROM public.drive_persistent_media_mapping)+(SELECT count(*) FROM public.drive_import_media_bindings);') != '0':
+        raise RuntimeError('Unexpected V62 data before maintenance release')
+
+
+def oauth_snapshot():
+    return sql("SELECT md5(coalesce(string_agg(md5(to_jsonb(o)::text), '' ORDER BY workspace_id), '')) FROM public.drive_workspace_oauth o;")
+
+
+def verify_oauth_snapshot(expected):
+    if expected is not None and oauth_snapshot() != expected:
+        raise RuntimeError('Existing Drive OAuth bindings changed during V62 deployment')
 
 
 def legacy_roots_snapshot():
@@ -518,10 +555,11 @@ def main():
     approval = p.add_mutually_exclusive_group()
     approval.add_argument('--allow-v60', action='store_true', help='ROOT ONLY: explicit approval of the reviewed V60 migration for this exact candidate digest')
     approval.add_argument('--allow-v61', action='store_true', help='ROOT ONLY: explicit approval of reviewed V61 for this exact candidate digest')
+    approval.add_argument('--allow-v62', action='store_true', help='ROOT ONLY: explicit approval of reviewed V62 for this exact candidate digest')
     args = p.parse_args()
-    migration = args.allow_v60 or args.allow_v61
-    schema_absent = v61_absent if args.allow_v61 else v60_absent
-    schema_applied = v61_applied if args.allow_v61 else v60_applied
+    migration = args.allow_v60 or args.allow_v61 or args.allow_v62
+    schema_absent = v62_absent if args.allow_v62 else (v61_absent if args.allow_v61 else v60_absent)
+    schema_applied = v62_applied if args.allow_v62 else (v61_applied if args.allow_v61 else v60_applied)
     if os.geteuid() != 0 or not re.fullmatch(r'[0-9a-f]{64}', args.expected_sha256):
         raise ValueError('Root and a valid expected SHA256 required')
     if migration and args.maintenance_test:
@@ -543,7 +581,7 @@ def main():
                 raise ValueError('Candidate size or expected SHA256 mismatch')
             verify_mount()
             expected = history()
-            target = candidate_history(LIVE, staged, expected, args.allow_v60, args.allow_v61)
+            target = candidate_history(LIVE, staged, expected, args.allow_v60, args.allow_v61, args.allow_v62)
             if migration:
                 schema_absent()
             require_gate(LIVE)
@@ -568,7 +606,8 @@ def main():
                 check_closed(token, since)
                 expected_pending = idle()  # Snapshot only after the admission gate is drained.
                 expected_jobs = all_jobs_snapshot() if migration else None
-                expected_roots = legacy_roots_snapshot() if args.allow_v61 else None
+                expected_roots = legacy_roots_snapshot() if (args.allow_v61 or args.allow_v62) else None
+                expected_oauth = oauth_snapshot() if args.allow_v62 else None
                 if migration:
                     broker_idle()
                     schema_absent()
@@ -583,6 +622,7 @@ def main():
                 verify_preserved(expected_pending)
                 verify_all_jobs(expected_jobs)
                 verify_legacy_roots(expected_roots)
+                verify_oauth_snapshot(expected_oauth)
                 if history() != expected:
                     raise RuntimeError('Flyway history changed before stop')
                 if migration:
@@ -596,6 +636,7 @@ def main():
                     verify_preserved(expected_pending)
                     verify_all_jobs(expected_jobs)
                     verify_legacy_roots(expected_roots)
+                    verify_oauth_snapshot(expected_oauth)
                     if history() != expected:
                         raise RuntimeError('Flyway history changed')
                     if migration:
@@ -617,6 +658,7 @@ def main():
                     verify_preserved(expected_pending)
                     verify_all_jobs(expected_jobs)
                     verify_legacy_roots(expected_roots)
+                    verify_oauth_snapshot(expected_oauth)
                 except BaseException:
                     print(f'RECOVERY: original JAR and DB backup at {saved}', file=sys.stderr, flush=True)
                     if stop_attempted and not replaced:
@@ -632,6 +674,7 @@ def main():
                             schema_absent()
                         verify_all_jobs(expected_jobs)
                         verify_legacy_roots(expected_roots)
+                        verify_oauth_snapshot(expected_oauth)
                         if inspect()['State']['Running']:
                             marker_matches(token)
                             verify_preserved(expected_pending)
@@ -643,6 +686,7 @@ def main():
                             schema_absent()
                         verify_all_jobs(expected_jobs)
                         verify_legacy_roots(expected_roots)
+                        verify_oauth_snapshot(expected_oauth)
                         restore = Path(tmp)/'restore.jar'
                         shutil.copy2(saved/'socialhub-backend.jar', restore)
                         os.replace(restore, LIVE)
@@ -656,6 +700,7 @@ def main():
                         verify_preserved(expected_pending)
                         verify_all_jobs(expected_jobs)
                         verify_legacy_roots(expected_roots)
+                        verify_oauth_snapshot(expected_oauth)
                         print('ROLLBACK JAR OK (database untouched; maintenance remains enabled)', file=sys.stderr, flush=True)
                     raise
                 release_marker(token)
