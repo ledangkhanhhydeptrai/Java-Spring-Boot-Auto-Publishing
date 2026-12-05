@@ -145,7 +145,7 @@ public class GroupSheetAutoPreparationController {
         if (!m.matches() || !g.find()) throw conflict("Dán link Google Sheets có gid.");
         String gid = g.group(1);
         while (g.find()) if (!gid.equals(g.group(1))) throw conflict("gid không nhất quán.");
-        var connections = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?", (rs, n) -> rs.getObject(1, UUID.class), workspaceId, m.group(1), gid);
+        var connections = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=? AND NOT threads_isolated", (rs, n) -> rs.getObject(1, UUID.class), workspaceId, m.group(1), gid);
         if (connections.size() != 1) throw conflict("Tab chưa kết nối duy nhất trong workspace.");
         UUID c = connections.getFirst();
         var choices = targets(workspaceId);
@@ -216,7 +216,7 @@ public class GroupSheetAutoPreparationController {
         if (!m.matches() || !g.find()) throw conflict("Dán link Google Sheets có gid.");
         String gid = g.group(1);
         while (g.find()) if (!gid.equals(g.group(1))) throw conflict("gid không nhất quán.");
-        var connections = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?", (rs, n) -> rs.getObject(1, UUID.class), workspaceId, m.group(1), gid);
+        var connections = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=? AND NOT threads_isolated", (rs, n) -> rs.getObject(1, UUID.class), workspaceId, m.group(1), gid);
         if (connections.size() != 1) throw conflict("Tab chưa kết nối duy nhất trong workspace.");
         UUID c = connections.getFirst();
         var choices = targets(workspaceId);

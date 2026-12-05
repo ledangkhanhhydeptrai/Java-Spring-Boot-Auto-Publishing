@@ -10,7 +10,11 @@ public final class GoogleSheetsSyncDto {
     private GoogleSheetsSyncDto() {
     }
 
-    public record ConnectRequest(@NotBlank String spreadsheetUrl, String tabName, Boolean autoSync) {
+    public record ConnectRequest(@NotBlank String spreadsheetUrl, String tabName, Boolean autoSync,
+                                 Boolean threadsIsolated) {
+        public ConnectRequest(String spreadsheetUrl, String tabName, Boolean autoSync) {
+            this(spreadsheetUrl, tabName, autoSync, false);
+        }
     }
 
     public record Connection(UUID id, UUID workspaceId, String spreadsheetId, String tabGid,

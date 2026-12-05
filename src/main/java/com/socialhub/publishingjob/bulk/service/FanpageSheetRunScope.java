@@ -41,6 +41,9 @@ public final class FanpageSheetRunScope {
      * The tab's explicitly linked imports, not every Page in the deployment.
      */
     public static Scope forConnection(JdbcTemplate db, String workspace, String page, UUID w, UUID c) {
+        if (c == null || !Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections WHERE id=? AND workspace_id=? AND NOT threads_isolated)
+                """,Boolean.class,c,w))) return null;
         if (!automatic(workspace, page)) {
             Scope fixed = parse(workspace, page);
             return fixed != null && fixed.workspace().equals(w) ? fixed : null;

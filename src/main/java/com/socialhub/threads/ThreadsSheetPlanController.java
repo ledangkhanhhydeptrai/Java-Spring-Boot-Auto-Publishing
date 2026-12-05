@@ -69,7 +69,11 @@ public class ThreadsSheetPlanController {
         String gid=g.group(1);while(g.find()) if(!gid.equals(g.group(1))) throw conflict("Conflicting tab gid");
         var connections=db.query("""
           SELECT id FROM google_sheet_connections c WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?
-            AND tab_name IS NOT NULL AND btrim(tab_name)<>'' AND writeback_enabled=TRUE
+            AND NOT c.threads_isolated
+                  AND NOT EXISTS(SELECT 1 FROM google_sheet_connections isolated
+                    WHERE isolated.workspace_id=c.workspace_id AND isolated.spreadsheet_id=c.spreadsheet_id
+                      AND isolated.tab_gid=c.tab_gid AND isolated.threads_isolated)
+                  AND tab_name IS NOT NULL AND btrim(tab_name)<>'' AND writeback_enabled=TRUE
             AND EXISTS(SELECT 1 FROM google_sheet_import_links l WHERE l.connection_id=c.id AND l.workspace_id=c.workspace_id AND l.enabled=TRUE)
           """,(rs,n)->rs.getObject(1,UUID.class),workspace,m.group(1),gid);
         if(connections.size()!=1) throw conflict("Sheet must be registered, linked and writeback enabled");

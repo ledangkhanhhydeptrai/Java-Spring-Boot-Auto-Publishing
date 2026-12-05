@@ -58,23 +58,44 @@ public class GoogleSheetsSyncService {
         String id = m.group(1);
         Matcher gm = GID.matcher(url);
         String gid = gm.find() ? gm.group(1) : "0";
+        while (gm.find()) if (!gid.equals(gm.group(1))) throw bad("Conflicting Sheet gid");
         String tab = req.tabName() == null || req.tabName().isBlank() ? null : req.tabName().trim();
         if (tab != null && (tab.length() > 80 || tab.contains("'") || tab.contains("\\n") || tab.contains("\\r"))) {
             throw bad("tabName must be a valid tab label without apostrophes; max 80 characters");
         }
         // Validate credentials, access and the tab before persisting the connection.
         sheets.preview(new GoogleSheetsDto.PreviewRequest(url, range(tab, 1, 2)));
-        // Safe default: even if the request asks for autoSync, enable only after a manual sync.
-        UUID connectionId = UUID.randomUUID();
-        db.update("""
-                INSERT INTO google_sheet_connections(id,workspace_id,spreadsheet_id,tab_gid,tab_name,spreadsheet_url,auto_sync)
-                VALUES (?,?,?,?,?,?,false)
-                ON CONFLICT (workspace_id,spreadsheet_id,tab_gid) DO NOTHING
-                """, connectionId, workspaceId, id, gid, tab, url);
-        UUID existing = db.queryForObject("""
-                SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?
-                """, UUID.class, workspaceId, id, gid);
-        return getConnection(workspaceId, Objects.requireNonNull(existing));
+        boolean independent = Boolean.TRUE.equals(req.threadsIsolated());
+        if (independent && (tab == null || tab.isBlank())) throw bad("Specify an exact Sheet tab first");
+        if (tab != null) sheets.gridBounds(url, tab, gid);
+        // New connection mode never changes an existing connection or enables writing.
+        return Objects.requireNonNull(transaction.execute(tx -> {
+            Boolean acquired = db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))", Boolean.class, "sheet-draft:" + workspaceId);
+            if (!Boolean.TRUE.equals(acquired)) throw new ApiException(HttpStatus.CONFLICT, "Sheet import in progress");
+            if (independent) {
+                Boolean legacyThreads = db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM google_sheet_connections c
+                      JOIN google_sheet_import_links l ON l.connection_id=c.id
+                      JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=c.workspace_id
+                      LEFT JOIN social_accounts a ON a.id=e.social_account_id AND a.workspace_id=c.workspace_id
+                      WHERE c.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=? AND NOT c.threads_isolated
+                        AND a.platform IS DISTINCT FROM 'FACEBOOK_PAGE')
+                    """, Boolean.class, workspaceId, id, gid);
+                if (Boolean.TRUE.equals(legacyThreads)) throw new ApiException(HttpStatus.CONFLICT,
+                        "Existing legacy Threads or unknown import requires review before creating independent mode");
+            }
+            db.update("""
+                    INSERT INTO google_sheet_connections(id,workspace_id,spreadsheet_id,tab_gid,tab_name,spreadsheet_url,auto_sync,threads_isolated)
+                    VALUES (?,?,?,?,?,?,false,?)
+                    ON CONFLICT (workspace_id,spreadsheet_id,tab_gid,threads_isolated) DO NOTHING
+                    """, UUID.randomUUID(), workspaceId, id, gid, tab, url, independent);
+            UUID existing = db.queryForObject("""
+                    SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=? AND threads_isolated=?
+                    """, UUID.class, workspaceId, id, gid, independent);
+            var connection = getConnection(workspaceId, Objects.requireNonNull(existing));
+            if (tab != null && !tab.equals(connection.tabName())) throw new ApiException(HttpStatus.CONFLICT,"Saved tab name differs from requested tab");
+            return connection;
+        }));
     }
 
     /** Explicit opt-in; cannot convert an already used connection. No remote writes. */
@@ -90,6 +111,13 @@ public class GoogleSheetsSyncService {
                     (rs,n) -> rs.getBoolean(1), workspaceId, connectionId);
             if (locked.size() != 1) throw new ApiException(HttpStatus.NOT_FOUND, "Sheet connection not found");
             if (locked.getFirst()) return getConnection(workspaceId, connectionId);
+            Boolean sibling = db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections c
+                  JOIN google_sheet_connections s ON s.workspace_id=c.workspace_id AND s.spreadsheet_id=c.spreadsheet_id AND s.tab_gid=c.tab_gid
+                  WHERE c.id=? AND c.workspace_id=? AND s.threads_isolated)
+                """, Boolean.class, connectionId, workspaceId);
+            if (Boolean.TRUE.equals(sibling)) throw new ApiException(HttpStatus.CONFLICT,
+                    "Independent Threads connection already exists; select it without converting the Facebook connection");
             Boolean used = db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM google_sheet_import_links WHERE connection_id=?)
                     OR EXISTS(SELECT 1 FROM threads_sheet_auto_runs WHERE connection_id=?)
@@ -151,6 +179,7 @@ public class GoogleSheetsSyncService {
                         ORDER BY (job.status='PUBLISHED') DESC,job.id LIMIT 1
                     ) j ON true
                     WHERE p.workspace_id=gc.workspace_id AND p.content=s.content
+                      AND NOT public.sheet_post_exclusive_platform(p.id,p.workspace_id,'FACEBOOK_PAGE')
                     ORDER BY (j.status='PUBLISHED') DESC NULLS LAST,p.id LIMIT 1
                 ) own_result ON true
                 WHERE s.connection_id=? ORDER BY s.source_row_number LIMIT ? OFFSET ?

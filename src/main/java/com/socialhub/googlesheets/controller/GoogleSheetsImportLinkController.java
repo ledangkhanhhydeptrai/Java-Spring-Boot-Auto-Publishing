@@ -19,6 +19,13 @@ public class GoogleSheetsImportLinkController {
 
     public record LinkRequest(List<UUID> importIds, boolean confirmWriteback) {}
 
+    @GetMapping("/eligible")
+    public List<GoogleSheetsImportLinkService.LinkedImport> eligible(@PathVariable UUID workspaceId,
+            @PathVariable UUID connectionId) {
+        access.admin(workspaceId);
+        return service.eligibleImports(workspaceId, connectionId);
+    }
+
     @PostMapping
     public GoogleSheetsImportLinkService.Report link(@PathVariable UUID workspaceId,
             @PathVariable UUID connectionId, @RequestBody LinkRequest request) {

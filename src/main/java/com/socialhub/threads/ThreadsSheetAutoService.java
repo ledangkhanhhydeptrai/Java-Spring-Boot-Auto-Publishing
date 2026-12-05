@@ -99,7 +99,7 @@ public class ThreadsSheetAutoService {
         if (!m.matches() || !g.find()) throw conflict("Dán link Google Sheets có gid.");
         String gid = g.group(1);
         while (g.find()) if (!gid.equals(g.group(1))) throw conflict("gid không nhất quán.");
-        var ids = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?", (r, n) -> r.getObject(1, UUID.class), w, m.group(1), gid);
+        var ids = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=? ORDER BY threads_isolated DESC LIMIT 1", (r, n) -> r.getObject(1, UUID.class), w, m.group(1), gid);
         if (ids.size() != 1) throw conflict("Tab chưa có kết nối duy nhất. Cần import và liên kết Sheet trước.");
         return ids.getFirst();
     }
@@ -334,7 +334,8 @@ public class ThreadsSheetAutoService {
                 WHERE (gc.threads_isolated OR (s.publish_eligible AND coalesce(btrim(s.source_published_url),'')='')) AND char_length(s.content) BETWEEN 1 AND 500
                   AND l.approval_status='APPROVED' AND l.status IN ('READY','SCHEDULED') AND coalesce(l.processing_status,'') NOT LIKE 'SKIPPED_%'
                   AND NOT EXISTS(SELECT 1 FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id JOIN posts p ON p.id=j.post_id WHERE p.workspace_id=? AND p.content=s.content AND a.platform='THREADS')
-                  AND NOT EXISTS(SELECT 1 FROM posts p WHERE p.workspace_id=? AND p.content=s.content AND p.id<>l.post_id)
+                  AND NOT EXISTS(SELECT 1 FROM posts p WHERE p.workspace_id=? AND p.content=s.content AND p.id<>l.post_id
+                      AND NOT (gc.threads_isolated AND public.sheet_post_exclusive_platform(p.id,p.workspace_id,'FACEBOOK_PAGE')))
                   AND NOT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN threads_sheet_auto_runs rr ON rr.id=m.run_id
                         WHERE rr.connection_id=s.connection_id AND m.source_row=s.source_row_number)
                   AND public.drive_media_sheet_matches(l.post_id,ARRAY(SELECT btrim(replace(u.url,chr(13),'')) FROM unnest(string_to_array(concat_ws(chr(10),s.image_1,s.image_2),chr(10))) WITH ORDINALITY AS u(url,pos) WHERE nullif(btrim(replace(u.url,chr(13),'')),'') IS NOT NULL ORDER BY u.pos))
@@ -369,11 +370,11 @@ public class ThreadsSheetAutoService {
         selected.forEach(x -> allowed.add(x.post()));
         // Planner requires a start strictly more than five minutes ahead, including confirmation.
         var start = ZonedDateTime.now(VN).plusMinutes(6).withNano(0);
-        var request = new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, 10, true, false, null);
+        var request = new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, 100, true, false, null);
         var preview = bridge.planScoped(r.workspace(), request, allowed);
         if (preview.eligible() == 0)
             throw conflict("Không có lịch hợp lệ trong đợt: " + preview.rows().stream().filter(x -> "BLOCKED".equals(x.action())).limit(3).map(x -> x.note()).toList());
-        var confirmed = bridge.planScoped(r.workspace(), new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, 10, false, true, preview.previewToken()), allowed);
+        var confirmed = bridge.planScoped(r.workspace(), new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, 100, false, true, preview.previewToken()), allowed);
         if (confirmed.created() != preview.eligible() || confirmed.created() > LIMIT)
             throw conflict("Kết quả tạo job không khớp preview; rollback.");
         Map<UUID, Candidate> byPost = new HashMap<>();

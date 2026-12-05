@@ -146,6 +146,13 @@ public class SocialSheetWorkflowController {
     public ExcelThreadsBridgeService.MultiResult threadsPlan(@PathVariable UUID workspaceId, @RequestBody ThreadsPlanRequest r) {
         access.admin(workspaceId);
         if (r == null || r.threadsAccountId() == null) throw bad("Cần Threads account ID");
+        if (Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections c JOIN google_sheet_connections isolated
+                   ON isolated.workspace_id=c.workspace_id AND isolated.spreadsheet_id=c.spreadsheet_id
+                    AND isolated.tab_gid=c.tab_gid AND isolated.threads_isolated
+                   WHERE c.id=? AND c.workspace_id=?)
+                """,Boolean.class,r.connectionId(),workspaceId)))
+            throw conflict("Use Multi Threads with the independent connection for this shared source");
         var ids = linked(workspaceId, r.connectionId());
         if (ids.isEmpty()) throw conflict("Tab chưa có import liên kết");
         return threads.planAll(workspaceId, new ExcelThreadsBridgeService.MultiRequest(ids, r.threadsAccountId(),

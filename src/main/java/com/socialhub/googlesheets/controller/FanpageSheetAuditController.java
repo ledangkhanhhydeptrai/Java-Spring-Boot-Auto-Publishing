@@ -101,7 +101,7 @@ public class FanpageSheetAuditController {
         while (g.find()) if (!gid.equals(g.group(1))) throw bad("Link có gid không nhất quán.");
         var connections = db.query("""
                 SELECT c.id,c.tab_name FROM google_sheet_connections c
-                WHERE c.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=?
+                WHERE c.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=? AND NOT c.threads_isolated
                   AND EXISTS(SELECT 1 FROM google_sheet_import_links l WHERE l.connection_id=c.id AND l.workspace_id=c.workspace_id AND l.enabled=TRUE)
                 """, (rs, n) -> new Connection(rs.getObject(1, UUID.class), rs.getString(2)), workspaceId, m.group(1), gid);
         if (connections.size() != 1) throw bad("Tab chưa được admin kết nối và liên kết dữ liệu import.");

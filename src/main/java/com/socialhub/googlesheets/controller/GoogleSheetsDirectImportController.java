@@ -244,8 +244,9 @@ public class GoogleSheetsDirectImportController {
             // create another Post just because the import metadata account changed.
             Boolean previous = db.queryForObject("""
                     SELECT EXISTS (SELECT 1 FROM posts p
-                    WHERE p.workspace_id=? AND p.content=?)
-                    """, Boolean.class, workspace, body);
+                    WHERE p.workspace_id=? AND p.content=?
+                      AND NOT (? AND public.sheet_post_exclusive_platform(p.id,p.workspace_id,'FACEBOOK_PAGE')))
+                    """, Boolean.class, workspace, body, input.threadsIsolated());
             if (Boolean.TRUE.equals(previous)) {
                 skipped++; findings.add(finding(n,body,"SKIPPED","Workspace đã có bài cùng nội dung; không tạo bản sao")); continue;
             }

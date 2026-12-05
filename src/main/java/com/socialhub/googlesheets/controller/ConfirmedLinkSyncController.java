@@ -41,7 +41,7 @@ public class ConfirmedLinkSyncController {
         String gid = g.group(1);
         while (g.find()) if (!gid.equals(g.group(1))) throw invalid();
         // Resolve even when not SYNCED: the admin must still be able to pause a previously enabled connection.
-        var rows = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?",
+        var rows = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=? AND NOT threads_isolated",
                 (r, n) -> r.getObject(1, UUID.class), w, m.group(1), gid);
         if (rows.size() != 1)
             throw new ApiException(HttpStatus.CONFLICT, "Không tìm thấy một kết nối Sheet duy nhất trong workspace.");

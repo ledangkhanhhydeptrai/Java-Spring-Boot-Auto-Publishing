@@ -107,7 +107,7 @@ public class FanpagePilotControlController {
         if (!m.matches() || !g.find()) throw bad();
         String gid = g.group(1);
         while (g.find()) if (!gid.equals(g.group(1))) throw bad();
-        var rows = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=?",
+        var rows = db.query("SELECT id FROM google_sheet_connections WHERE workspace_id=? AND spreadsheet_id=? AND tab_gid=? AND NOT threads_isolated",
                 (r, n) -> r.getObject(1, UUID.class), w, m.group(1), gid);
         if (rows.size() > 1) throw blocked("Có nhiều kết nối trùng tab; cần đối soát.");
         if (rows.isEmpty()) return create ? sheetConnection.connect(w, m.group(1), gid) : null;

@@ -131,7 +131,14 @@ public class FanpageSheetBatchPreparationController {
         }
         if (!header) throw bad("Header Sheet A:I không đúng mẫu hiện tại");
         var pages = db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='FACEBOOK_PAGE' AND status='CONNECTED' ORDER BY id", (rs, n) -> new FanpageSheetBatchRows.Page(rs.getObject(1, UUID.class), rs.getString(2)), workspaceId);
-        var existing = new HashSet<>(db.queryForList("SELECT content FROM posts WHERE workspace_id=? AND content IS NOT NULL", String.class, workspaceId));
+        var existing = new HashSet<>(db.queryForList("""
+                SELECT p.content FROM posts p WHERE p.workspace_id=? AND p.content IS NOT NULL
+                  AND NOT (public.sheet_post_exclusive_platform(p.id,p.workspace_id,'THREADS')
+                    AND EXISTS(SELECT 1 FROM google_sheet_connections c JOIN google_sheet_connections sibling
+                      ON sibling.workspace_id=c.workspace_id AND sibling.spreadsheet_id=c.spreadsheet_id
+                       AND sibling.tab_gid=c.tab_gid AND sibling.threads_isolated
+                      WHERE c.id=? AND c.workspace_id=p.workspace_id AND NOT c.threads_isolated))
+                """, String.class, workspaceId, cid));
         var selected = FanpageSheetBatchRows.select(all, pages, existing,typeColumn,multiMediaLive);
         int eligible = selected.groups().values().stream().mapToInt(List::size).sum();
         List<Imported> results = new ArrayList<>();

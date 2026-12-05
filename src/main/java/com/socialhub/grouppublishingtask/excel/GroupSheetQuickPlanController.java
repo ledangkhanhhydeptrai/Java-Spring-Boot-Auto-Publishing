@@ -531,7 +531,7 @@ public class GroupSheetQuickPlanController {
         List<Connection> connections = db.query("""
                         SELECT id, spreadsheet_id, tab_name, writeback_enabled
                           FROM google_sheet_connections
-                         WHERE workspace_id=? AND spreadsheet_id=? AND sync_status='SYNCED'
+                         WHERE workspace_id=? AND spreadsheet_id=? AND NOT threads_isolated AND sync_status='SYNCED'
                            AND (CAST(? AS uuid) IS NULL OR id=?)
                            AND (CAST(? AS text) IS NULL OR tab_gid=?)
                         """, (rs, n) -> new Connection(rs.getObject(1, UUID.class),

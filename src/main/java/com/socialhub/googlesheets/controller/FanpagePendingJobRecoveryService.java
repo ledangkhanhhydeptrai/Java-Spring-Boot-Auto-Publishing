@@ -88,7 +88,7 @@ public class FanpagePendingJobRecoveryService {
 
         var connections = db.query("""
                 SELECT g.id FROM google_sheet_connections g
-                WHERE g.workspace_id=? AND g.spreadsheet_id=? AND g.tab_gid=?
+                WHERE g.workspace_id=? AND g.spreadsheet_id=? AND g.tab_gid=? AND NOT g.threads_isolated
                   AND EXISTS (SELECT 1 FROM google_sheet_import_links l
                     WHERE l.connection_id=g.id AND l.workspace_id=g.workspace_id AND l.enabled)
                 FOR UPDATE OF g

@@ -506,8 +506,13 @@ public class GoogleSheetsWritebackService {
         int unchanged = 0;
         int conflicts = 0;
 
+        boolean sharedWithThreads = Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections c JOIN google_sheet_connections isolated
+                  ON isolated.spreadsheet_id=c.spreadsheet_id AND isolated.tab_gid=c.tab_gid
+                  WHERE c.id=? AND c.workspace_id=? AND isolated.threads_isolated)
+                """, Boolean.class, c.id(),c.workspaceId()));
         boolean doFb = "FACEBOOK_PAGE".equals(platform) || "ALL".equals(platform);
-        boolean doThreads = "THREADS".equals(platform) || "ALL".equals(platform);
+        boolean doThreads = !sharedWithThreads && ("THREADS".equals(platform) || "ALL".equals(platform));
         List<Candidate> selected = candidates.stream().filter(item ->
                         (doFb && item.facebookId() != null) ||
                                 (doThreads && looksLikeThreadsLink(item.threadsPublishedUrl())))
@@ -587,7 +592,7 @@ public class GoogleSheetsWritebackService {
                                 ? item.originalDate()
                                 : parseSheetDate(currentF);
 
-                if (!linksOnly && dateEligible
+                if (!linksOnly && !sharedWithThreads && dateEligible
                         && originalDay != null
                         && item.scheduledAt() != null
                         && item.publishedAt() != null) {
@@ -688,7 +693,7 @@ public class GoogleSheetsWritebackService {
                         hasFacebookEvidence || hasThreadsEvidence);
 
                 String note =
-                        linksOnly ? "Confirmed links + G; F preserved" : "Single status G (any platform); Threads H; Facebook I";
+                        (linksOnly || sharedWithThreads) ? "Confirmed links + G; F preserved" : "Single status G (any platform); Threads H; Facebook I";
 
                 if (!newF.equals(currentF)) {
                     note += "; overdue date F -> " + newF;

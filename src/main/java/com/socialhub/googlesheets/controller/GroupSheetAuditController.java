@@ -81,7 +81,7 @@ public class GroupSheetAuditController {
                 JOIN group_sheet_writeback_targets b ON b.connection_id=c.id AND b.workspace_id=c.workspace_id
                   AND b.spreadsheet_id=c.spreadsheet_id AND b.tab_name=c.tab_name
                 JOIN facebook_groups g ON g.id=b.facebook_group_id AND g.workspace_id=c.workspace_id
-                WHERE c.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=? AND c.sync_status='SYNCED'
+                WHERE c.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=? AND NOT c.threads_isolated AND c.sync_status='SYNCED'
                   AND g.external_group_id ~ '^[0-9]+$'
                   AND EXISTS(SELECT 1 FROM google_sheet_import_links l WHERE l.connection_id=c.id AND l.workspace_id=c.workspace_id AND l.enabled=TRUE)
                 """, (rs, n) -> new Target(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getString(3), rs.getString(4), rs.getString(5), rs.getBoolean(6)), workspaceId, m.group(1), gid);

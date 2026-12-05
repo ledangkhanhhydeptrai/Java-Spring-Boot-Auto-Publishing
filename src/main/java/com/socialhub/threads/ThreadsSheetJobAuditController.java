@@ -61,6 +61,9 @@ public class ThreadsSheetJobAuditController {
         var connections = db.query("""
                 SELECT c.id FROM google_sheet_connections c WHERE c.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=?
                   AND EXISTS(SELECT 1 FROM google_sheet_import_links l WHERE l.connection_id=c.id AND l.workspace_id=c.workspace_id AND l.enabled=TRUE)
+                  AND (c.threads_isolated OR NOT EXISTS(SELECT 1 FROM google_sheet_connections isolated
+                    WHERE isolated.workspace_id=c.workspace_id AND isolated.spreadsheet_id=c.spreadsheet_id
+                      AND isolated.tab_gid=c.tab_gid AND isolated.threads_isolated))
                 """, (rs, n) -> rs.getObject(1, UUID.class), workspaceId, m.group(1), gid);
         if (connections.size() != 1) throw conflict("Sheet must be registered and linked");
         UUID connection = connections.getFirst();

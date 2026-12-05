@@ -22,6 +22,36 @@ public class GoogleSheetsImportLinkService {
     public record Report(UUID connectionId, int linkedImports, long linkedRows,
                          List<LinkedImport> imports) {}
 
+    /** List imports in the current platform/source scope, not unrelated workspace imports. */
+    @Transactional(readOnly=true)
+    public List<LinkedImport> eligibleImports(UUID workspaceId, UUID connectionId) {
+        return db.query("""
+                WITH matched AS (
+                    SELECT e.id,e.file_name,e.imported_rows,r.id AS row_id,
+                           count(s.source_row_number) AS matches,min(s.source_row_number) AS sheet_row
+                    FROM google_sheet_connections c
+                    JOIN excel_imports e ON e.workspace_id=c.workspace_id AND e.imported_rows>0
+                    JOIN social_accounts a ON a.id=e.social_account_id AND a.workspace_id=e.workspace_id
+                    JOIN excel_import_rows r ON r.import_id=e.id
+                    LEFT JOIN posts p ON p.id=r.post_id AND p.workspace_id=e.workspace_id
+                    LEFT JOIN google_sheet_staged_rows s ON s.connection_id=c.id AND s.present_in_sheet
+                      AND s.content=p.content AND btrim(p.content)<>'' AND s.source_row_number BETWEEN 2 AND 10001
+                    WHERE c.workspace_id=? AND c.id=? AND c.sync_status='SYNCED'
+                      AND ((c.threads_isolated AND a.platform='THREADS') OR
+                           (NOT c.threads_isolated AND (a.platform='FACEBOOK_PAGE' OR NOT EXISTS(
+                               SELECT 1 FROM google_sheet_connections sibling WHERE sibling.workspace_id=c.workspace_id
+                                  AND sibling.spreadsheet_id=c.spreadsheet_id AND sibling.tab_gid=c.tab_gid AND sibling.threads_isolated))))
+                      AND NOT EXISTS(SELECT 1 FROM google_sheet_import_links l WHERE l.import_id=e.id AND l.connection_id<>c.id)
+                    GROUP BY e.id,e.file_name,e.imported_rows,r.id
+                )
+                SELECT id,file_name,imported_rows FROM matched
+                GROUP BY id,file_name,imported_rows
+                HAVING count(*)=imported_rows AND count(*) FILTER(WHERE matches=1)=imported_rows
+                   AND count(DISTINCT sheet_row) FILTER(WHERE matches=1)=imported_rows
+                ORDER BY id
+                """, (rs,n)->new LinkedImport(rs.getObject(1,UUID.class),rs.getString(2),rs.getInt(3)),workspaceId,connectionId);
+    }
+
     /** Call after import rows have been persisted (and flushed if using JPA). */
     @Transactional
     public Report linkImported(UUID workspaceId, UUID connectionId, List<UUID> importIds) {
@@ -35,6 +65,9 @@ public class GoogleSheetsImportLinkService {
                 .addValue("ids", importIds);
         var sql = new NamedParameterJdbcTemplate(db);
 
+        // Same lock as mode registration; fail fast rather than deadlock with a concurrent import.
+        if (!Boolean.TRUE.equals(db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))", Boolean.class, "sheet-draft:" + workspaceId)))
+            throw new ApiException(HttpStatus.CONFLICT, "Sheet import in progress");
         // Serialize concurrent link changes for this connection.
         var connections = sql.query("""
                 SELECT threads_isolated FROM google_sheet_connections
@@ -77,6 +110,17 @@ public class GoogleSheetsImportLinkService {
                 WHERE e.workspace_id=:workspace AND e.id IN (:ids)
                 """, params.addValue("count",imports.size()),Boolean.class)))
             throw new ApiException(HttpStatus.CONFLICT,"Independent connection is for Threads imports only");
+        if (!isolated && Boolean.TRUE.equals(sql.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections c JOIN google_sheet_connections sibling
+                  ON sibling.workspace_id=c.workspace_id AND sibling.spreadsheet_id=c.spreadsheet_id
+                   AND sibling.tab_gid=c.tab_gid AND sibling.threads_isolated
+                  WHERE c.id=:connection AND c.workspace_id=:workspace)
+                """, params, Boolean.class)) && !Boolean.TRUE.equals(sql.queryForObject("""
+                SELECT count(*) = :count FROM excel_imports e JOIN social_accounts a
+                  ON a.id=e.social_account_id AND a.workspace_id=e.workspace_id AND a.platform='FACEBOOK_PAGE'
+                WHERE e.workspace_id=:workspace AND e.id IN (:ids)
+                """, params.addValue("count",imports.size()),Boolean.class)))
+            throw new ApiException(HttpStatus.CONFLICT,"Shared source Facebook connection accepts Fanpage imports only");
         long expected = imports.stream().mapToLong(LinkedImport::importedRows).sum();
         // Local Excel row numbers are NOT Sheet row numbers. Require exactly one Sheet
         // row per imported post, and a one-to-one mapping across all selected imports.
