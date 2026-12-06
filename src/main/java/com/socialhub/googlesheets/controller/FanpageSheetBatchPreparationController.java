@@ -115,7 +115,7 @@ public class FanpageSheetBatchPreparationController {
         int typeColumn=-1;
         for (int first = 1; first <= 10002; first += 200) {
             int last = Math.min(10002, first + 199);
-            var response = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A" + first + ":M" + last));
+            var response = sheets.preview(workspaceId, new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A" + first + ":M" + last));
             for (var row : response.rows()) {
                 if (row.rowNumber() == 1) {
                     header = FanpageSheetBatchRows.header(row.cells());

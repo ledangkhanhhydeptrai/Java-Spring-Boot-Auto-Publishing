@@ -92,7 +92,7 @@ public class GroupSheetAuditController {
         List<SheetRow> rows = new ArrayList<>();
         for (int start = 1; start <= 10001; start += 200) {
             int end = Math.min(start + 199, 10002);
-            var page = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + target.tab() + "'!A" + start + ":L" + end));
+            var page = sheets.preview(workspaceId, new GoogleSheetsDto.PreviewRequest(url, "'" + target.tab() + "'!A" + start + ":L" + end));
             for (var row : page.rows()) {
                 var cells = row.cells();
                 if (row.rowNumber() == 1) {

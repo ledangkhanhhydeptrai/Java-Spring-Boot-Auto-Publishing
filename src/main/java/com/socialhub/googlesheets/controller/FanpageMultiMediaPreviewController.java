@@ -69,9 +69,9 @@ public class FanpageMultiMediaPreviewController {
             var c=conn.getFirst();
             if(c.tab()==null || c.tab().isBlank() || c.tab().length()>80 || c.tab().contains("'") || c.tab().contains("\r") || c.tab().contains("\n")) throw bad("Invalid Sheet tab");
             String prefix="'"+c.tab()+"'!";
-            var header=read(c.url(),prefix+"A1:M1",1);
+            var header=read(workspaceId, c.url(),prefix+"A1:M1",1);
             if(!FanpageSheetBatchRows.header(header)) throw bad("Unexpected Sheet header");
-            var cells=read(c.url(),prefix+"A"+row+":M"+row,row);
+            var cells=read(workspaceId, c.url(),prefix+"A"+row+":M"+row,row);
             return resolveCells(workspaceId,connectionId,row,header,cells);
         } catch(IllegalArgumentException e) { throw bad("Invalid media plan; check source format, media limits and authorized Drive roots"); }
         finally { lock.unlock(); }
@@ -107,8 +107,8 @@ public class FanpageMultiMediaPreviewController {
         }
         return Set.copyOf(roots);
     }
-    private List<String> read(String url,String range,int row) {
-        return sheets.preview(new GoogleSheetsDto.PreviewRequest(url,range)).rows().stream()
+    private List<String> read(UUID workspace, String url,String range,int row) {
+        return sheets.preview(workspace, new GoogleSheetsDto.PreviewRequest(url,range)).rows().stream()
                 .filter(r->r.rowNumber()==row).findFirst().orElseThrow(()->bad("Sheet row missing")).cells();
     }
     private static ApiException bad(String message) {return new ApiException(HttpStatus.BAD_REQUEST,message);}

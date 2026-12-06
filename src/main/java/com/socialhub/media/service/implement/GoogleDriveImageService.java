@@ -2,6 +2,7 @@
 package com.socialhub.media.service.implement;
 
 import org.springframework.stereotype.Service;
+import com.socialhub.media.drive.WorkspaceGoogleIdentityService;
 
 import java.io.IOException;
 import java.net.URI;
@@ -18,6 +19,11 @@ import java.util.stream.Collectors;
 
 @Service
 public class GoogleDriveImageService {
+    private final WorkspaceGoogleIdentityService identities;
+
+    public GoogleDriveImageService(WorkspaceGoogleIdentityService identities) {
+        this.identities = identities;
+    }
 
     private static final int MAX_IMAGE_BYTES =
             10 * 1024 * 1024;
@@ -31,6 +37,9 @@ public class GoogleDriveImageService {
             .build();
 
     public byte[] downloadImage(String sourceUrl) {
+        if (identities.mediaTestEnabled()) {
+            throw new IllegalStateException("Unscoped Drive image download is disabled in the isolated Workspace identity test; use the scoped media worker");
+        }
 
         String fileId = extractFileId(sourceUrl);
 

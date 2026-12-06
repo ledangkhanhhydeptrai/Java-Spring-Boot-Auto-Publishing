@@ -577,7 +577,7 @@ public class FanpageAutoStartService {
             blocks.add(1 + ((sheetRow - 1) / 200) * 200);
         }
         for (int first : blocks) {
-            var page = sheets.preview(new GoogleSheetsDto.PreviewRequest(t.url(), "'" + tab + "'!A" + first + ":M" + (first + 199)));
+            var page = sheets.preview(t.workspace(), new GoogleSheetsDto.PreviewRequest(t.url(), "'" + tab + "'!A" + first + ":M" + (first + 199)));
             for (var row : page.rows()) cells.put(row.rowNumber(), row.cells());
         }
         if (!FanpageSheetBatchRows.header(cells.get(1))) throw blocked("Header Sheet không đúng mẫu.");

@@ -77,7 +77,7 @@ public class GoogleSheetsDirectImportController {
         if (!slots.tryAcquire()) throw busy();
         try (var lease = MaintenanceGate.tryEnter()) {
             if (lease == null) throw maintenance();
-            return plan(workspaceId, input, read(input)).preview();
+            return plan(workspaceId, input, read(workspaceId, input)).preview();
         } finally { slots.release(); }
     }
 
@@ -90,7 +90,7 @@ public class GoogleSheetsDirectImportController {
         if (!slots.tryAcquire()) throw busy();
         try (var lease = MaintenanceGate.tryEnter()) {
             if (lease == null) throw maintenance();
-            Snapshot snapshot = read(input); // re-read the real Sheet; never trust client-submitted cells
+            Snapshot snapshot = read(workspaceId, input); // re-read the real Sheet; never trust client-submitted cells
             return transaction.execute(status -> {
                 access.admin(workspaceId);
                 Boolean lock = db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))",
@@ -174,12 +174,12 @@ public class GoogleSheetsDirectImportController {
                 ORDER BY id
                 """, (rs, n) -> rs.getObject(1, UUID.class), workspace));
     }
-    private Snapshot read(Input input) {
+    private Snapshot read(UUID workspace, Input input) {
         var gid = GID.matcher(input.url());
-        var bounds = sheets.gridBounds(input.url(), input.tab(), gid.find() ? gid.group(1) : null);
+        var bounds = sheets.gridBounds(workspace, input.url(), input.tab(), gid.find() ? gid.group(1) : null);
         String prefix = "'" + input.tab() + "'!";
         String lastColumn = String.valueOf((char) ('A' + Math.min(13, bounds.columnCount()) - 1));
-        var h = sheets.preview(new GoogleSheetsDto.PreviewRequest(input.url(), prefix + "A1:" + lastColumn + "1"));
+        var h = sheets.preview(workspace, new GoogleSheetsDto.PreviewRequest(input.url(), prefix + "A1:" + lastColumn + "1"));
         if (!input.sheetId().equals(h.spreadsheetId()) || h.rows().size() != 1 || h.rows().get(0).rowNumber() != 1)
             throw bad("Unexpected Sheet response or missing header");
         List<String> header = padded(h.rows().get(0).cells());
@@ -198,7 +198,7 @@ public class GoogleSheetsDirectImportController {
         // Scan every bounded block, including empty gaps; do not mistake a short block for EOF.
         for (int first = input.from(); first <= last; first += 200) {
             int end = Math.min(last, first + 199);
-            var rows = sheets.preview(new GoogleSheetsDto.PreviewRequest(input.url(), prefix + "A" + first + ":" + lastColumn + end));
+            var rows = sheets.preview(workspace, new GoogleSheetsDto.PreviewRequest(input.url(), prefix + "A" + first + ":" + lastColumn + end));
             if (!input.sheetId().equals(rows.spreadsheetId()) || rows.returnedRows() != rows.rows().size())
                 throw bad("Unexpected Sheet response");
             for (var row : rows.rows()) {

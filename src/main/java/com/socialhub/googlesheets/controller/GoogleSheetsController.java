@@ -22,6 +22,6 @@ public class GoogleSheetsController {
             @PathVariable UUID workspaceId,
             @Valid @RequestBody GoogleSheetsDto.PreviewRequest request) {
         access.admin(workspaceId);
-        return previewService.preview(request);
+        return previewService.preview(workspaceId, request);
     }
 }

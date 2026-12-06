@@ -16,6 +16,7 @@ import java.util.*;
 public class DriveMediaCenterService {
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
     private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry;
+    private final WorkspaceGoogleIdentityService identities;
     // Per-workspace exclusion, with bounded concurrency across workspaces in this JVM.
     private final DriveMediaAdmission admission=new DriveMediaAdmission(3,2);
     private DriveMediaAdmission.Lease admit(UUID workspace,boolean upload) {
@@ -34,7 +35,15 @@ public class DriveMediaCenterService {
     @Value("${app.media.drive-center.max-image-mb:10}") private int maxImage;
     @Value("${app.media.drive-center.max-video-mb:50}") private int maxVideo;
     @Value("${app.media.drive-center.max-total-mb:250}") private int maxTotal;
-    public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db,DriveRootRegistry registry){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;this.registry=registry;}
+    public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db,DriveRootRegistry registry,WorkspaceGoogleIdentityService identities){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;this.registry=registry;this.identities=identities;}
+    private GoogleDriveMediaClient client(UUID workspace){
+        return identities.mediaTestEnabled()?drive.withWorkspaceToken(()->identities.workspaceDriveToken(workspace)):drive;
+    }
+    boolean isolatedMediaTest(){return identities.mediaTestEnabled();}
+    private boolean readable(GoogleDriveMediaClient client,String id,String key){
+        var info=client.get(id,key);
+        return id.equals(info.id())&&!info.trashed()&&!"application/vnd.google-apps.shortcut".equals(info.mime())&&(DriveMediaPlan.FOLDER.equals(info.mime())||info.downloadable());
+    }
     public record Request(String first,String second,String fingerprint,boolean confirmUpload){}
     public record RowRequest(String fingerprint,boolean confirmUpload){}
     public record Item(String driveFileId,String name,String type,long size,String revision,String publicUrl,String status){}
@@ -56,14 +65,14 @@ public class DriveMediaCenterService {
         return scopedPlan(workspace,cells,limits());
     }
     /** Dedicated folder grants are inherited only after live ancestry verification. */
-    private Set<String> authorizedRoots(DriveRootRegistry.Grants grants,Cells cells){
+    private Set<String> authorizedRoots(UUID workspace,DriveRootRegistry.Grants grants,Cells cells){
         Set<String> authorized=new HashSet<>();
         for(String cell:new String[]{cells.first(),cells.second()}) if(cell!=null){
             if(cell.length()>65536)throw new IllegalArgumentException("Media cell too large");
             for(String raw:cell.split("\\R")) if(!raw.isBlank()){
                 var src=DriveMediaPlan.parse(raw.strip());
                 if(src.id()!=null){
-                    if(!DriveFolderGrant.allowed(src.id(),src.key(),grants.allowed(),grants.denied(),drive::lineage))
+                    if(!(isolatedMediaTest()?readable(client(workspace),src.id(),src.key()):DriveFolderGrant.allowed(src.id(),src.key(),grants.allowed(),grants.denied(),client(workspace)::lineage)))
                         throw new ApiException(HttpStatus.FORBIDDEN,"Drive source is outside the verified Workspace folder");
                     authorized.add(src.id());
                 }
@@ -72,16 +81,17 @@ public class DriveMediaCenterService {
         return Set.copyOf(authorized);
     }
     private DriveMediaPlan.Plan scopedPlan(UUID workspace,Cells cells,DriveMediaPlan.Limits bounds){
-        var grants=registry.grants(workspace);
-        Set<String> authorized=authorizedRoots(grants,cells);
+        var grants=isolatedMediaTest()?new DriveRootRegistry.Grants(Set.of(),Set.of()):registry.grants(workspace);
+        Set<String> authorized=authorizedRoots(workspace,grants,cells);
+        var scopedClient=client(workspace);
         // Never walk a child explicitly reserved/revoked even inside an otherwise authorized folder.
         DriveMediaPlan.Drive scoped=new DriveMediaPlan.Drive(){
             public DriveMediaPlan.FileInfo get(String id,String key){
                 if(grants.denied().contains(id))throw new ApiException(HttpStatus.FORBIDDEN,"Drive source reserved or revoked");
-                return drive.get(id,key);
+                return scopedClient.get(id,key);
             }
             public List<DriveMediaPlan.FileInfo> children(DriveMediaPlan.FileInfo folder){
-                var children=drive.children(folder);
+                var children=scopedClient.children(folder);
                 if(children.stream().anyMatch(child->grants.denied().contains(child.id())))
                     throw new ApiException(HttpStatus.FORBIDDEN,"Drive folder contains a reserved or revoked source");
                 return children;
@@ -93,9 +103,16 @@ public class DriveMediaCenterService {
     private void verifyAssetGrant(UUID workspace,DriveMediaPlan.Asset asset){
         if(asset.driveId()==null)return;
         var src=DriveMediaPlan.parse(asset.sourceUrl());
+        if(isolatedMediaTest()){
+            var c=client(workspace);
+            if(!readable(c,src.id(),src.key())||!readable(c,asset.driveId(),asset.resourceKey())||
+               !DriveFolderGrant.memberOf(asset.driveId(),asset.resourceKey(),src.id(),Set.of(),c::lineage))
+                throw new ApiException(HttpStatus.FORBIDDEN,"Workspace Google identity cannot verify media source or ancestry");
+            return;
+        }
         var grants=registry.grants(workspace);
-        if(!DriveFolderGrant.allowed(src.id(),src.key(),grants.allowed(),grants.denied(),drive::lineage)
-            || !DriveFolderGrant.memberOf(asset.driveId(),asset.resourceKey(),src.id(),grants.denied(),drive::lineage))
+        if(!DriveFolderGrant.allowed(src.id(),src.key(),grants.allowed(),grants.denied(),client(workspace)::lineage)
+            || !DriveFolderGrant.memberOf(asset.driveId(),asset.resourceKey(),src.id(),grants.denied(),client(workspace)::lineage))
             throw new ApiException(HttpStatus.FORBIDDEN,"Drive source permission changed");
     }
     /** Called only by the authenticated request/worker; no URL is an approval. */
@@ -103,13 +120,17 @@ public class DriveMediaCenterService {
         authorize(workspace);
         var src=DriveMediaPlan.parse(url);
         if(src.id()==null)throw new IllegalArgumentException("Drive URL required");
+        if(isolatedMediaTest()){
+            try{return readable(client(workspace),src.id(),src.key());}
+            catch(ApiException e){if(e.status==HttpStatus.FORBIDDEN)return false;throw e;}
+        }
         var grants=registry.grants(workspace);
-        return DriveFolderGrant.allowed(src.id(),src.key(),grants.allowed(),grants.denied(),drive::lineage);
+        return DriveFolderGrant.allowed(src.id(),src.key(),grants.allowed(),grants.denied(),client(workspace)::lineage);
     }
     /** Verify workspace approval without treating a submitted URL as authorization. */
     public void requireApprovedSources(UUID workspace,String first,String second){
         authorize(workspace);
-        authorizedRoots(registry.grants(workspace),new Cells(first,second));
+        authorizedRoots(workspace,isolatedMediaTest()?new DriveRootRegistry.Grants(Set.of(),Set.of()):registry.grants(workspace),new Cells(first,second));
     }
     public Result direct(UUID workspace,Request req,boolean convert) {
         authorize(workspace); if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
@@ -306,7 +327,7 @@ public class DriveMediaCenterService {
         var slot=admit(workspace,false);
         try(slot;var lease=MaintenanceGate.tryEnter()) {
             if(lease==null)throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
-            if(!containsDrive(first,second))return DriveMediaPlan.plan(first,second,Set.of(),drive,limits());
+            if(!containsDrive(first,second))return DriveMediaPlan.plan(first,second,Set.of(),client(workspace),limits());
             return plan(workspace,new Cells(first,second));
         }
     }
@@ -315,7 +336,7 @@ public class DriveMediaCenterService {
         authorize(workspace);
         if(asset==null||asset.driveId()==null)throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required");
         verifyAssetGrant(workspace,asset);
-        drive.verifyRevision(asset);
+        client(workspace).verifyRevision(asset);
     }
     public String convertPreparedAsset(UUID workspace,DriveMediaPlan.Asset asset,Set<String> verifiedSheetRoots) {
         authorize(workspace);
@@ -340,7 +361,7 @@ public class DriveMediaCenterService {
         };
     }
     private String lookupMapping(UUID workspace,DriveMediaPlan.Asset a){
-        return DrivePersistentMapping.lookup(mappingStore(),workspace,DriveMediaPlan.assetKey(workspace,a),()->{verifyAssetGrant(workspace,a);drive.verifyRevision(a);},u->validUrl(a.type(),u));
+        return DrivePersistentMapping.lookup(mappingStore(),workspace,DriveMediaPlan.assetKey(workspace,a),()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a);},u->validUrl(a.type(),u));
     }
     private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert) {
         verifyAssetGrant(workspace,a);
@@ -349,17 +370,17 @@ public class DriveMediaCenterService {
             String key=DriveMediaPlan.assetKey(workspace,a);
             // All authorized service-account media use the same workspace-scoped receipt keys.
             if(persistentMappingEnabled) {
-                var resolved=DrivePersistentMapping.resolve(mappingStore(),workspace,key,()->{verifyAssetGrant(workspace,a);drive.verifyRevision(a);},()->{
-                    byte[] bytes=drive.download(a);
+                var resolved=DrivePersistentMapping.resolve(mappingStore(),workspace,key,()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a);},()->{
+                    byte[] bytes=client(workspace).download(a);
                     return "IMAGE".equals(a.type())?cloudinary.uploadImage(bytes,key):cloudinary.uploadVideo(bytes,key);
                 },u->validUrl(a.type(),u));
                 return new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),resolved.url(),resolved.reused()?"REUSED_CACHE":"READY");
             }
-            drive.verifyRevision(a);
+            client(workspace).verifyRevision(a);
             url=cache.get(key);
             if(url!=null) status="REUSED_CACHE";
             else {
-                byte[] bytes=drive.download(a);
+                byte[] bytes=client(workspace).download(a);
                 url="IMAGE".equals(a.type())?cloudinary.uploadImage(bytes,key):cloudinary.uploadVideo(bytes,key);
                 if(!validUrl(a.type(),url)) throw new IllegalStateException("Cloudinary returned invalid delivery URL");
                 cache.put(key,url); status="READY";

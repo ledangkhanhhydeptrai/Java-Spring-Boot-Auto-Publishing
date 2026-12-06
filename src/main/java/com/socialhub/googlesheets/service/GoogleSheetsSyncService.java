@@ -64,10 +64,10 @@ public class GoogleSheetsSyncService {
             throw bad("tabName must be a valid tab label without apostrophes; max 80 characters");
         }
         // Validate credentials, access and the tab before persisting the connection.
-        sheets.preview(new GoogleSheetsDto.PreviewRequest(url, range(tab, 1, 2)));
+        sheets.preview(workspaceId, new GoogleSheetsDto.PreviewRequest(url, range(tab, 1, 2)));
         boolean independent = Boolean.TRUE.equals(req.threadsIsolated());
         if (independent && (tab == null || tab.isBlank())) throw bad("Specify an exact Sheet tab first");
-        if (tab != null) sheets.gridBounds(url, tab, gid);
+        if (tab != null) sheets.gridBounds(workspaceId, url, tab, gid);
         // New connection mode never changes an existing connection or enables writing.
         return Objects.requireNonNull(transaction.execute(tx -> {
             Boolean acquired = db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))", Boolean.class, "sheet-draft:" + workspaceId);
@@ -103,7 +103,7 @@ public class GoogleSheetsSyncService {
         Config before = config(workspaceId, connectionId);
         if (before.threadsIsolated()) return getConnection(workspaceId, connectionId);
         if (before.tabName() == null || before.tabName().isBlank()) throw bad("Specify an exact Sheet tab first");
-        sheets.gridBounds(before.url(), before.tabName(), before.tabGid());
+        sheets.gridBounds(before.workspaceId(), before.url(), before.tabName(), before.tabGid());
         return Objects.requireNonNull(transaction.execute(tx -> {
             Boolean acquired = db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))", Boolean.class, "sheet-draft:" + workspaceId);
             if (!Boolean.TRUE.equals(acquired)) throw new ApiException(HttpStatus.CONFLICT, "Sheet import in progress");
@@ -296,7 +296,7 @@ public class GoogleSheetsSyncService {
         String lastColumn="I";
         boolean headerSeen=false;
         if (cfg.threadsIsolated()) {
-            var bounds = sheets.gridBounds(cfg.url(),cfg.tabName(),cfg.tabGid());
+            var bounds = sheets.gridBounds(cfg.workspaceId(), cfg.url(),cfg.tabName(),cfg.tabGid());
             last = Math.min(2000,bounds.rowCount());
             if (bounds.columnCount()<8) throw bad("Sheet must contain columns A:H");
             if (bounds.columnCount()==8) lastColumn="H";
@@ -305,7 +305,7 @@ public class GoogleSheetsSyncService {
             int end = Math.min(last, start + PAGE_SIZE - 1);
             String requested=range(cfg.tabName(),start,end);
             if (cfg.threadsIsolated() && "H".equals(lastColumn)) requested=requested.replace(":I",":H");
-            var resp = sheets.preview(new GoogleSheetsDto.PreviewRequest(cfg.url(), requested));
+            var resp = sheets.preview(cfg.workspaceId(), new GoogleSheetsDto.PreviewRequest(cfg.url(), requested));
             if (cfg.threadsIsolated() && (!cfg.spreadsheetId().equals(resp.spreadsheetId()) || resp.returnedRows()!=resp.rows().size())) throw bad("Unexpected Sheet response");
             for (var row : resp.rows()) {
                 if (row.rowNumber() == 1) {

@@ -25,7 +25,7 @@ public class FanpageSheetConnectionService {
         if (spreadsheetId==null || !spreadsheetId.matches("[A-Za-z0-9_-]{20,}"))
             throw new ApiException(HttpStatus.BAD_REQUEST,"Link Google Sheets không hợp lệ.");
         String url="https://docs.google.com/spreadsheets/d/"+spreadsheetId+"/edit?gid="+gid;
-        String title=sheets.tabNameForGid(url,gid);
+        String title=sheets.tabNameForGid(workspace, url,gid);
         var c=sync.connect(workspace,new GoogleSheetsSyncDto.ConnectRequest(url,title,false));
         if (c.threadsIsolated()) throw new ApiException(HttpStatus.CONFLICT,"Sheet connection is in independent Threads mode");
         if (!workspace.equals(c.workspaceId()) || !spreadsheetId.equals(c.spreadsheetId())

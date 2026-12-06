@@ -5,6 +5,7 @@ import com.socialhub.response.ViDisplayTextSerializer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.socialhub.media.drive.WorkspaceGoogleIdentityService;
 import com.socialhub.common.ApiException;
 import com.socialhub.security.AccessService;
 import lombok.RequiredArgsConstructor;
@@ -40,6 +41,7 @@ public class GroupSheetWritebackController {
     private static final int MAX_BATCH = 10;
     private final JdbcTemplate db;
     private final ObjectMapper mapper;
+    private final WorkspaceGoogleIdentityService identities;
     private final AccessService access;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).build();
 
@@ -181,7 +183,7 @@ public class GroupSheetWritebackController {
         int written = 0, synced = 0, blocked = 0;
         List<Row> rows = new ArrayList<>();
         if (candidates.isEmpty()) return new Report(dryRun, 0, 0, 0, 0, List.of());
-        final String token = oauthToken();
+        final String token = oauthToken(workspaceId, !dryRun);
         final String requiredHeader = "Link Facebook Group";
         // Fail closed if column L was already used for user data or another group.
         String header = cell(readCells(c, 1, token), 11);
@@ -296,7 +298,9 @@ public class GroupSheetWritebackController {
         return m == null ? e.getClass().getSimpleName() : m.substring(0, Math.min(160, m.length()));
     }
 
-    private static String oauthToken() {
+    private String oauthToken(UUID workspace, boolean write) {
+        java.util.Objects.requireNonNull(workspace, "Workspace required");
+        if (identities.mediaTestEnabled()) return identities.workspaceSheetToken(workspace, write);
         try {
             GoogleCredentials c = GoogleCredentials.getApplicationDefault().createScoped(List.of(SCOPE));
             c.refreshIfExpired();

@@ -5,6 +5,7 @@ import com.socialhub.response.ViDisplayTextSerializer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.socialhub.media.drive.WorkspaceGoogleIdentityService;
 import com.socialhub.common.ApiException;
 import com.socialhub.facebookgroup.repository.FacebookGroupRepository;
 import com.socialhub.grouppublishingtask.entity.GroupPublishingTask;
@@ -63,6 +64,7 @@ public class GroupSheetQuickPlanController {
     private final FacebookGroupRepository groups;
     private final PostRepository posts;
     private final ObjectMapper mapper;
+    private final WorkspaceGoogleIdentityService identities;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
     public record Request(String sheetUrl, OffsetDateTime startAt, String previewToken, Boolean confirmSchedule,
@@ -168,7 +170,7 @@ public class GroupSheetQuickPlanController {
             db.queryForObject("SELECT pg_advisory_xact_lock(hashtext(?),hashtext(?))",
                     (rs, n) -> rs.getObject(1), workspaceId.toString(), initial.group().id().toString());
             Source src = source(workspaceId, request.sheetUrl(), initial.connection().id(), initial.group().id());
-            verifyLiveSheetContent(src);
+            verifyLiveSheetContent(workspaceId, src);
             Snapshot checked = snapshot(workspaceId, src, request);
             if (!sameHash(checked.result().previewToken(), request.previewToken()))
                 throw new ApiException(HttpStatus.CONFLICT,
@@ -327,7 +329,7 @@ public class GroupSheetQuickPlanController {
         GroupPlanSlots slots = new GroupPlanSlots(startAt, GROUP_ZONE, gap, dailyLimit, occupied);
         boolean sheetMode = Boolean.TRUE.equals(request.sheetSchedule());
         GroupSheetSchedulePolicy policy = sheetMode ? new GroupSheetSchedulePolicy(startAt, gap, dailyLimit, occupied) : null;
-        JsonNode live = sheetMode ? readSheetValues(src.connection(), src.mapped().getLast().sheet().row(), oauthToken()) : null;
+        JsonNode live = sheetMode ? readSheetValues(src.connection(), src.mapped().getLast().sheet().row(), oauthToken(workspaceId, false)) : null;
         if (sheetMode && !cell(sheetRow(live, 1), 11).isBlank() && !"Link Facebook Group".equals(cell(sheetRow(live, 1), 11)))
             throw new ApiException(HttpStatus.CONFLICT, "Cột L phải là Link Facebook Group hoặc để trống.");
         if (sheetMode && Boolean.TRUE.equals(db.queryForObject("""
@@ -479,7 +481,7 @@ public class GroupSheetQuickPlanController {
         if (posts.isEmpty() || posts.size() > 100)
             throw new ApiException(HttpStatus.CONFLICT, "Invalid Group batch scope");
         var src = source(workspace, url, connection, group);
-        var live = readSheetValues(src.connection(), src.mapped().getLast().sheet().row(), oauthToken());
+        var live = readSheetValues(src.connection(), src.mapped().getLast().sheet().row(), oauthToken(workspace, false));
         String header = cell(sheetRow(live, 1), 11);
         if (!header.isBlank() && !"Link Facebook Group".equals(header))
             throw new ApiException(HttpStatus.CONFLICT, "Cột L không phải Link Facebook Group");
@@ -637,8 +639,8 @@ public class GroupSheetQuickPlanController {
         return new Source(conn, targets.getFirst(), List.copyOf(unique));
     }
 
-    private void verifyLiveSheetContent(Source src) {
-        String token = oauthToken();
+    private void verifyLiveSheetContent(UUID workspace, Source src) {
+        String token = oauthToken(workspace, false);
         JsonNode live = readSheetValues(src.connection(), src.mapped().getLast().sheet().row(), token);
         for (Mapped m : src.mapped()) {
             if (!m.sheet().content().equals(cell(sheetRow(live, m.sheet().row()), 1))) {
@@ -666,7 +668,7 @@ public class GroupSheetQuickPlanController {
                 """, Boolean.class, workspaceId, c.id(), target.id(), c.spreadsheetId(), c.tabName())))
             throw new ApiException(HttpStatus.CONFLICT,
                     "Column L requires a matching saved Sheet-Group binding; no cells written");
-        String token = oauthToken();
+        String token = oauthToken(workspaceId, !preview);
         // A single batch read also checks actual Sheet content, not only cached staging.
         int maxRow = source.mapped().getLast().sheet().row();
         JsonNode values = readSheetValues(c, maxRow, token);
@@ -808,7 +810,9 @@ public class GroupSheetQuickPlanController {
                 Pattern.quote(groupId) + "/(?:posts|permalink)/(?:[0-9]+|pfbid[A-Za-z0-9]+)/?");
     }
 
-    private static String oauthToken() {
+    private String oauthToken(UUID workspace, boolean write) {
+        Objects.requireNonNull(workspace, "Workspace required");
+        if (identities.mediaTestEnabled()) return identities.workspaceSheetToken(workspace, write);
         try {
             GoogleCredentials credentials = GoogleCredentials.getApplicationDefault().createScoped(List.of(SCOPE));
             credentials.refreshIfExpired();

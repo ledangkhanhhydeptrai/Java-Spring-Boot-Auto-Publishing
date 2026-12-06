@@ -271,7 +271,7 @@ public class Sh26BulkDraftService {
         if (!gid.find()) throw bad("Google Sheets URL must include gid");
         String expectedGid = gid.group(1);
         while (gid.find()) if (!expectedGid.equals(gid.group(1))) throw bad("Conflicting gid values");
-        String tab = googleSheets.tabNameForGid(request.spreadsheetUrl(), expectedGid);
+        String tab = googleSheets.tabNameForGid(workspaceId, request.spreadsheetUrl(), expectedGid);
         if (!tab.equals(request.tabName()))
             throw bad("URL gid does not match the tab previewed; check tab name and URL");
         Map<String, SocialAccount> targets = new LinkedHashMap<>();
@@ -299,7 +299,7 @@ public class Sh26BulkDraftService {
         int rows = 0, images = 0, videos = 0, reels = 0;
         boolean ended = false;
         for (int first = 1; first <= SELECTED_MAX_ROWS; first += PAGE_SIZE) {
-            var response = googleSheets.preview(new GoogleSheetsDto.PreviewRequest(request.spreadsheetUrl(),
+            var response = googleSheets.preview(workspaceId, new GoogleSheetsDto.PreviewRequest(request.spreadsheetUrl(),
                     "'" + tab + "'!A" + first + ":L" + (first + PAGE_SIZE - 1)));
             if (first == 1) requireHeaders(response.rows());
             for (var row : response.rows()) {
@@ -480,7 +480,7 @@ public class Sh26BulkDraftService {
         int rows = 0, images = 0, videos = 0, reels = 0;
         for (int first = 1; first <= 1201; first += PAGE_SIZE) {
             int last = first + PAGE_SIZE - 1;
-            var response = googleSheets.preview(new GoogleSheetsDto.PreviewRequest(request.spreadsheetUrl(),
+            var response = googleSheets.preview(workspaceId, new GoogleSheetsDto.PreviewRequest(request.spreadsheetUrl(),
                     "'Trang tính1'!A" + first + ":I" + last));
             if (first == 1) requireHeaders(response.rows());
             for (var row : response.rows()) {

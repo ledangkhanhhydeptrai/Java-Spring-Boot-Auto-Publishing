@@ -474,7 +474,7 @@ public class FanpagePilotControlController {
             throw bad();
         var media = db.query("SELECT media_type,source_url,public_url FROM post_media WHERE post_id=? ORDER BY display_order,id FOR UPDATE",
                 (rs, n) -> new FanpageTestAllocation.Media(rs.getString(1), rs.getString(2), rs.getString(3)), source.postId());
-        var page = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + source.tab() + "'!A1:L3"));
+        var page = sheets.preview(w, new GoogleSheetsDto.PreviewRequest(url, "'" + source.tab() + "'!A1:L3"));
         if (!FanpageTestAllocation.matches(source, page.rows(), media))
             throw blocked("Dòng thử nghiệm không khớp nguồn, trạng thái, ngày hoặc media. Không gửi bài.");
         var policy = FanpageSchedulePolicy.read(db, w, c);
@@ -528,7 +528,7 @@ public class FanpagePilotControlController {
         for (int first : blocks) {
             if (System.nanoTime() - started > java.util.concurrent.TimeUnit.SECONDS.toNanos(90))
                 throw blocked("Đọc Sheet quá thời gian kiểm tra; chưa bắt đầu.");
-            var page = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A" + first + ":M" + (first + 199)));
+            var page = sheets.preview(workspace, new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A" + first + ":M" + (first + 199)));
             for (var row : page.rows())
                 if (cells.putIfAbsent(row.rowNumber(), row.cells()) != null) throw blocked("Dòng Sheet trùng.");
         }

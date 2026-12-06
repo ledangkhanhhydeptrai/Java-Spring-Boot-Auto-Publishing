@@ -113,7 +113,7 @@ public class FanpageFreshTestImport {
         var synced = sync.syncNow(workspace, connection);
         if (!"SYNCED".equals(synced.status()) || synced.readRows() != 1 || synced.notPublishable() != 0)
             throw blocked("Chỉ nghiệm thu trên tab mới có đúng một bài chưa đăng.");
-        var rows = sheets.preview(new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A1:L3")).rows();
+        var rows = sheets.preview(workspace, new GoogleSheetsDto.PreviewRequest(url, "'" + tab + "'!A1:L3")).rows();
         List<String> row = validate(rows);
         if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM posts WHERE workspace_id=? AND content=?)", Boolean.class, workspace, cell(row, 1))))
             throw blocked("Nội dung đã tồn tại trong DB; không tự nhập lại.");

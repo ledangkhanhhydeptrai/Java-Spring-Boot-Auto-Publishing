@@ -23,11 +23,20 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
     private final HttpClient http;
     private final ObjectMapper mapper;
     private GoogleCredentials credentials;
+    private final java.util.function.Supplier<String> scopedToken;
     public GoogleDriveMediaClient(){
         this.http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NEVER).build();
-        this.mapper=new ObjectMapper();
+        this.mapper=new ObjectMapper();this.scopedToken=null;
+    }
+    private GoogleDriveMediaClient(HttpClient http,ObjectMapper mapper,java.util.function.Supplier<String> scopedToken){
+        this.http=http;this.mapper=mapper;this.scopedToken=Objects.requireNonNull(scopedToken);
+    }
+    GoogleDriveMediaClient withWorkspaceToken(java.util.function.Supplier<String> token){
+        return new GoogleDriveMediaClient(http,mapper,token);
     }
     private synchronized String token() {
+        // Scoped credential failures propagate; never switch to the default identity.
+        if(scopedToken!=null){String value=scopedToken.get();if(value==null||value.isBlank())throw new IllegalStateException("Workspace Drive credentials unavailable");return value;}
         try {
             if(credentials==null) credentials=GoogleCredentials.getApplicationDefault().createScoped(List.of("https://www.googleapis.com/auth/drive.readonly"));
             credentials.refreshIfExpired();
@@ -48,6 +57,8 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
         CompletableFuture<HttpResponse<byte[]>> future=http.sendAsync(request,info->new BoundedSubscriber(limit));
         try {
             var response=future.get(seconds,TimeUnit.SECONDS);
+            if(scopedToken!=null&&(response.statusCode()==403||response.statusCode()==404))
+                throw new com.socialhub.common.ApiException(org.springframework.http.HttpStatus.FORBIDDEN,"Workspace identity cannot read or download Drive source; check sharing and API configuration");
             if(response.statusCode()!=200) throw new IllegalStateException("Drive API HTTP "+response.statusCode()+"; check shared access/API/quota");
             return response.body();
         } catch(InterruptedException e) { future.cancel(true); Thread.currentThread().interrupt(); throw new IllegalStateException("Drive request interrupted"); }

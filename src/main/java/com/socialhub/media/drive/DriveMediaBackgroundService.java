@@ -178,7 +178,7 @@ public class DriveMediaBackgroundService {
         try{
             access.owner(work.workspace());
             if(!media.sourceAuthorized(work.workspace(),work.url())){
-                state="WAITING";note="Source is outside a verified Workspace folder; share and enroll the folder once";
+                state="WAITING";note=media.isolatedMediaTest()?"Share this source with the Workspace Google identity; verify Google API access":"Source is outside a verified Workspace folder; share and enroll the folder once";
             }else{
                 var plan=media.restore(work.workspace(),new DriveMediaCenterService.Request(work.url(),"",null,false));
                 if(!plan.items().stream().allMatch(i->i.publicUrl()!=null)){

@@ -3,6 +3,7 @@ package com.socialhub.googlesheets.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.socialhub.media.drive.WorkspaceGoogleIdentityService;
 import com.socialhub.common.ApiException;
 import com.socialhub.googlesheets.dto.GoogleSheetsDto;
 import org.springframework.http.HttpStatus;
@@ -18,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -40,12 +42,14 @@ public class GoogleSheetsPreviewService {
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
     private final ObjectMapper mapper;
+    private final WorkspaceGoogleIdentityService identities;
 
-    public GoogleSheetsPreviewService(ObjectMapper mapper) {
+    public GoogleSheetsPreviewService(ObjectMapper mapper, WorkspaceGoogleIdentityService identities) {
         this.mapper = mapper;
+        this.identities = identities;
     }
 
-    public GoogleSheetsDto.Preview preview(GoogleSheetsDto.PreviewRequest request) {
+    public GoogleSheetsDto.Preview preview(UUID workspace, GoogleSheetsDto.PreviewRequest request) {
         String spreadsheetId = spreadsheetId(request.spreadsheetUrl());
         String range = request.range() == null || request.range().isBlank()
                 ? "A1:H30" : request.range().trim();
@@ -64,7 +68,7 @@ public class GoogleSheetsPreviewService {
                     "Preview supports at most 200 rows and columns A..Z per request");
         }
 
-        String token = readToken();
+        String token = readToken(workspace);
 
         String endpoint = "https://sheets.googleapis.com/v4/spreadsheets/"
                 + spreadsheetId + "/values/" + encode(range)
@@ -119,7 +123,7 @@ public class GoogleSheetsPreviewService {
     /**
      * Resolve the exact URL gid, never the first tab by default. Read-only metadata request.
      */
-    public String tabNameForGid(String url, String gid) {
+    public String tabNameForGid(UUID workspace, String url, String gid) {
         if (gid == null || !gid.matches("[0-9]{1,10}")) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
         }
@@ -127,14 +131,14 @@ public class GoogleSheetsPreviewService {
         if (numeric > Integer.MAX_VALUE || !Long.toString(numeric).equals(gid)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
         }
-        return exactTab(readMetadata(url), numeric);
+        return exactTab(readMetadata(workspace, url), numeric);
     }
 
     public record GridBounds(int rowCount, int columnCount) {}
 
     /** Read actual grid dimensions so direct import can scan sparse rows safely. */
-    public GridBounds gridBounds(String url, String tab, String gid) {
-        JsonNode metadata = readMetadata(url);
+    public GridBounds gridBounds(UUID workspace, String url, String tab, String gid) {
+        JsonNode metadata = readMetadata(workspace, url);
         if (gid != null) {
             if (!gid.matches("[0-9]{1,10}"))
                 throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid Sheet gid");
@@ -157,13 +161,13 @@ public class GoogleSheetsPreviewService {
         return found;
     }
 
-    private JsonNode readMetadata(String url) {
+    private JsonNode readMetadata(UUID workspace, String url) {
         String id = spreadsheetId(url);
         String endpoint = "https://sheets.googleapis.com/v4/spreadsheets/" + id
                 + "?fields=" + encode("sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)))");
         try {
             var req = HttpRequest.newBuilder(URI.create(endpoint))
-                    .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + readToken())
+                    .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + readToken(workspace))
                     .header("Accept", "application/json").GET().build();
             var response = http.send(req, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 403) throw new ApiException(HttpStatus.FORBIDDEN,
@@ -203,7 +207,9 @@ public class GoogleSheetsPreviewService {
         return found;
     }
 
-    private static String readToken() {
+    private String readToken(UUID workspace) {
+        java.util.Objects.requireNonNull(workspace, "Workspace required");
+        if (identities.mediaTestEnabled()) return identities.workspaceSheetToken(workspace, false);
         try {
             GoogleCredentials credentials = GoogleCredentials.getApplicationDefault()
                     .createScoped(List.of(READONLY_SCOPE));

@@ -65,7 +65,7 @@ public class FanpageMultiMediaRunService {
         for(int row:rows){if(row<2||row>10001)throw blocked("Invalid Sheet row");blocks.add(1+((row-1)/200)*200);}
         Map<Integer,List<String>> out=new HashMap<>();
         for(int first:blocks){
-            var response=sheets.preview(new GoogleSheetsDto.PreviewRequest(url,"'"+tab+"'!A"+first+":M"+(first+199)));
+            var response=sheets.preview(w, new GoogleSheetsDto.PreviewRequest(url,"'"+tab+"'!A"+first+":M"+(first+199)));
             for(var row:response.rows())if(out.putIfAbsent(row.rowNumber(),row.cells())!=null)throw blocked("Duplicate Sheet row");
         }
         if(!FanpageSheetBatchRows.header(out.get(1)))throw blocked("Invalid Sheet header");

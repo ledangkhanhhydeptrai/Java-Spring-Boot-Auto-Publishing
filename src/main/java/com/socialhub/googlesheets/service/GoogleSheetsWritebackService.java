@@ -3,6 +3,7 @@ package com.socialhub.googlesheets.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.socialhub.media.drive.WorkspaceGoogleIdentityService;
 import com.socialhub.common.ApiException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -47,6 +48,7 @@ public class GoogleSheetsWritebackService {
     private static final DateTimeFormatter SHEET_DATE = DateTimeFormatter.ofPattern("dd/MM/uuuu");
     private final JdbcTemplate db;
     private final ObjectMapper mapper;
+    private final WorkspaceGoogleIdentityService identities;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
     @Value("${app.google-sheets.writeback-worker-enabled:false}")
@@ -249,7 +251,7 @@ public class GoogleSheetsWritebackService {
                 ORDER BY f.source_row LIMIT 10 FOR UPDATE OF f
                 """,(rs,n)->new MultiReceipt(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getInt(3),rs.getString(4),rs.getString(5),rs.getInt(6)),workspace,id,exactJob,exactJob);
             if(pending.isEmpty())return 0;
-            var token=oauthToken();
+            var token=oauthToken(c.workspaceId(), true);
             try {
                 var selected=pending.stream().map(p->new Candidate(p.row(),p.content(),null,null,null,null,null,null,null)).toList();
                 var live=readBatch(c,selected,token);validateHeaders(live.getOrDefault(1,List.of()));
@@ -295,7 +297,7 @@ public class GoogleSheetsWritebackService {
     /** Backfill G only when live content and an already-written URL match DB evidence.
      * Never alter H/I/F/L or block new writeback because an old row was edited. */
     private Report reconcileExistingStatus(Connection c, List<Candidate> batch) {
-        final String token = oauthToken();
+        final String token = oauthToken(c.workspaceId(), true);
         try {
             var live = readBatch(c, batch, token);
             validateHeaders(live.getOrDefault(1, List.of()));
@@ -517,7 +519,7 @@ public class GoogleSheetsWritebackService {
                         (doFb && item.facebookId() != null) ||
                                 (doThreads && looksLikeThreadsLink(item.threadsPublishedUrl())))
                 .limit(limit).toList();
-        final String token = oauthToken();
+        final String token = oauthToken(c.workspaceId(), !dryRun);
         final Map<Integer, List<String>> live;
         try {
             live = readBatch(c, selected, token);
@@ -907,7 +909,9 @@ public class GoogleSheetsWritebackService {
 
     private GoogleCredentials cachedCredentials;
 
-    private synchronized String oauthToken() {
+    private synchronized String oauthToken(UUID workspace, boolean write) {
+        Objects.requireNonNull(workspace, "Workspace required");
+        if (identities.mediaTestEnabled()) return identities.workspaceSheetToken(workspace, write);
         try {
             if (cachedCredentials == null) cachedCredentials = GoogleCredentials.getApplicationDefault()
                     .createScoped(List.of(SHEETS_SCOPE));
