@@ -6,7 +6,7 @@ import com.socialhub.googlesheets.service.GoogleSheetsPreviewService;
 import com.socialhub.googlesheets.service.SheetPlatformStatus;
 import com.socialhub.maintenance.MaintenanceGate;
 import com.socialhub.media.drive.DriveMediaPlan;
-import com.socialhub.media.drive.GoogleDriveMediaClient;
+import com.socialhub.media.drive.DriveMediaCenterService;
 import com.socialhub.security.AccessService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -22,22 +22,12 @@ public class FanpageMultiMediaPreviewController {
     private final AccessService access;
     private final JdbcTemplate db;
     private final GoogleSheetsPreviewService sheets;
-    private final GoogleDriveMediaClient drive;
+    private final DriveMediaCenterService drive;
     private final FanpageMediaPreparationService preparation;
     private final ReentrantLock lock = new ReentrantLock();
     @Value("${app.facebook.sheet-run.multi-media-preview-enabled:false}") private boolean enabled;
-    @Value("${app.media.drive-center.enabled:false}") private boolean driveEnabled;
-    @Value("${app.facebook.sheet-run.multi-media-sheet-drive-roots-enabled:false}") private boolean sheetRootsEnabled;
-    @Value("${app.media.drive-center.workspace-id:}") private String allowedWorkspace;
-    @Value("${app.media.drive-center.allowed-root-ids:}") private String allowedRoots;
-    @Value("${app.media.drive-center.max-files:100}") private int maxFiles;
-    @Value("${app.media.drive-center.max-entries:1000}") private int maxEntries;
-    @Value("${app.media.drive-center.max-depth:10}") private int maxDepth;
-    @Value("${app.media.drive-center.max-image-mb:10}") private int maxImage;
-    @Value("${app.media.drive-center.max-video-mb:50}") private int maxVideo;
-    @Value("${app.media.drive-center.max-total-mb:250}") private int maxTotal;
     @Value("${FACEBOOK_MAX_IMAGES_PER_POST:10}") private int maxImages;
-    public FanpageMultiMediaPreviewController(AccessService access, JdbcTemplate db, GoogleSheetsPreviewService sheets, GoogleDriveMediaClient drive, FanpageMediaPreparationService preparation) {
+    public FanpageMultiMediaPreviewController(AccessService access, JdbcTemplate db, GoogleSheetsPreviewService sheets, DriveMediaCenterService drive, FanpageMediaPreparationService preparation) {
         this.access=access; this.db=db; this.sheets=sheets; this.drive=drive; this.preparation=preparation;
     }
     private record Sheet(String url, String tab) {}
@@ -101,14 +91,7 @@ public class FanpageMultiMediaPreviewController {
             String first=FanpageSheetBatchRows.cell(cells,3), second=FanpageSheetBatchRows.cell(cells,4);
             List<DriveMediaPlan.Asset> assets=List.of(); String sourceHash=DriveMediaPlan.sha256(""); long bytes=0; int ignored=0;
             if(!first.isBlank() || !second.isBlank()) {
-                Set<String> roots=new HashSet<>();
-                if(driveEnabled && workspaceId.toString().equals(allowedWorkspace.strip())) {
-                    if(sheetRootsEnabled) roots.addAll(sourceRoots(first,second));
-                    for(String root:allowedRoots.split(",")) if(!root.isBlank()) {
-                        if(!DriveMediaPlan.validId(root.strip())) throw bad("Invalid configured Drive root"); roots.add(root.strip());
-                    }
-                }
-                var media=DriveMediaPlan.plan(first,second,roots,drive,new DriveMediaPlan.Limits(maxFiles,maxEntries,maxDepth,maxImage*1048576L,maxVideo*1048576L,maxTotal*1048576L));
+                var media=drive.planForFanpage(workspaceId,first,second);
                 assets=media.assets(); sourceHash=media.fingerprint(); bytes=media.bytes(); ignored=media.ignored().size();
             }
             UUID account=matching.getFirst().id();

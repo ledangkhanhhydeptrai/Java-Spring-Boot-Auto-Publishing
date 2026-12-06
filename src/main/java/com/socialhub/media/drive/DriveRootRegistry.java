@@ -19,9 +19,6 @@ public class DriveRootRegistry {
     public DriveRootRegistry(JdbcTemplate db, AccessService access, org.springframework.transaction.PlatformTransactionManager tm) { this.db=db; this.access=access; this.tx=new org.springframework.transaction.support.TransactionTemplate(tm); }
     private static final int MAX_BATCH = 100;
     private static final int MAX_ROOTS = 4000;
-    @Value("${app.media.drive-center.workspace-id:}") private String configuredWorkspace;
-    @Value("${app.media.drive-center.allowed-root-ids:}") private String configuredRoots;
-    @Value("${app.media.drive-center.additional-workspace-roots:}") private String additionalRoots;
     public record Request(String url) {}
     public record BatchRequest(List<String> urls) {}
     public record BatchItem(int index, String status) {}
@@ -35,6 +32,15 @@ public class DriveRootRegistry {
     }
     public List<Root> list(UUID workspace) {
         check(workspace);
+        var direct=directRoots(workspace);
+        var grants=grants(workspace);
+        Map<String,String> statuses=new TreeMap<>();
+        for(Root root:direct)statuses.put(root.rootId(),root.status());
+        for(String id:grants.allowed())statuses.put(id,"APPROVED");
+        for(var root:direct)if(grants.denied().contains(root.rootId()) && !"REVOKED".equals(root.status()))statuses.put(root.rootId(),"BLOCKED");
+        return statuses.entrySet().stream().map(e->new Root(e.getKey(),e.getValue())).toList();
+    }
+    private List<Root> directRoots(UUID workspace) {
         return db.query("SELECT root_id,status FROM drive_workspace_root_requests WHERE workspace_id=? ORDER BY requested_at,root_id",(rs,n)->new Root(rs.getString(1),rs.getString(2)),workspace);
     }
     public List<Root> request(UUID workspace, Request request) {
@@ -49,6 +55,7 @@ public class DriveRootRegistry {
             // Serialize registration for each workspace and bound the number of requests.
             return tx.execute(status -> {
             db.queryForObject("SELECT id FROM workspaces WHERE id=? FOR UPDATE", UUID.class,workspace);
+            if(grants(workspace).allowed().contains(root))return list(workspace);
             db.update("""
                 INSERT INTO drive_workspace_root_requests(workspace_id,root_id,requested_by)
                 SELECT ?,?,? WHERE (SELECT count(*) FROM drive_workspace_root_requests WHERE workspace_id=?)<4000
@@ -65,9 +72,6 @@ public class DriveRootRegistry {
         check(workspace);
         if(request==null || request.urls()==null || request.urls().isEmpty() || request.urls().size()>MAX_BATCH)
             throw new ApiException(HttpStatus.BAD_REQUEST,"Drive source batch must contain 1–100 URLs");
-        Map<UUID,Set<String>> configured;
-        try { configured=DriveWorkspaceRoots.parse(configuredWorkspace,configuredRoots,additionalRoots); }
-        catch(IllegalArgumentException e) { throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Invalid Drive workspace configuration"); }
         List<String> ids=new ArrayList<>();
         for(String url:request.urls()) {
             String id=null;
@@ -81,10 +85,9 @@ public class DriveRootRegistry {
             return tx.execute(status -> {
                 db.queryForObject("SELECT id FROM workspaces WHERE id=? FOR UPDATE", UUID.class,workspace);
                 Map<String,String> current=new HashMap<>();
-                for(Root root:list(workspace))current.put(root.rootId(),root.status());
-                Set<String> allowed=DriveRootPolicy.effective(workspace,configured,approved(workspace));
-                Set<String> reserved=new HashSet<>();
-                configured.forEach((id,roots)->{if(!workspace.equals(id))reserved.addAll(roots);});
+                for(Root root:directRoots(workspace))current.put(root.rootId(),root.status());
+                Grants grants=grants(workspace);
+                Set<String> allowed=grants.allowed(), reserved=grants.denied();
                 List<BatchItem> result=new ArrayList<>();
                 for(int i=0;i<ids.size();i++) {
                     String id=ids.get(i), state;
@@ -109,21 +112,20 @@ public class DriveRootRegistry {
     }
     record Grants(Set<String> allowed, Set<String> denied) {}
     Grants grants(UUID workspace) {
-        Map<UUID,Set<String>> configured;
-        try {configured=DriveWorkspaceRoots.parse(configuredWorkspace,configuredRoots,additionalRoots);}
-        catch(IllegalArgumentException e){throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Invalid Drive workspace configuration");}
-        Set<String> allowed=new HashSet<>(DriveRootPolicy.effective(workspace,configured,approved(workspace)));
-        Set<String> denied=new HashSet<>();
-        configured.forEach((id,roots)->{if(!id.equals(workspace))denied.addAll(roots);});
-        if(installed()) denied.addAll(db.queryForList("""
-            SELECT root_id FROM drive_workspace_root_requests
-            WHERE (workspace_id<>? AND status='APPROVED') OR (workspace_id=? AND status='REVOKED')
-            """,String.class,workspace,workspace));
-        allowed.removeAll(denied);
-        return new Grants(Set.copyOf(allowed),Set.copyOf(denied));
-    }
-    Set<String> approved(UUID workspace) {
-        if(!installed()) return Set.of(); // legacy deployment compatibility
-        return Set.copyOf(db.queryForList("SELECT root_id FROM drive_workspace_root_requests WHERE workspace_id=? AND status='APPROVED'",String.class,workspace));
+        // One statement means no split snapshot between direct rights and delegations.
+        var entries=db.query("""
+            SELECT r.root_id,
+              r.workspace_id=? AND r.status='APPROVED',
+              r.workspace_id<>? AND r.status='APPROVED',
+              r.workspace_id=? AND r.status='REVOKED',
+              s.target_workspace_id IS NOT NULL AND s.revoked_at IS NULL AND r.status='APPROVED',
+              s.target_workspace_id IS NOT NULL AND (s.revoked_at IS NOT NULL OR r.status<>'APPROVED')
+            FROM drive_workspace_root_requests r
+            LEFT JOIN drive_workspace_shared_roots s ON s.source_workspace_id=r.workspace_id
+                AND s.root_id=r.root_id AND s.target_workspace_id=?
+            WHERE r.status='APPROVED' OR (r.workspace_id=? AND r.status='REVOKED') OR s.target_workspace_id IS NOT NULL
+            """,(rs,n)->new DriveGrantPolicy.Entry(rs.getString(1),rs.getBoolean(2),rs.getBoolean(3),rs.getBoolean(4),rs.getBoolean(5),rs.getBoolean(6)),workspace,workspace,workspace,workspace,workspace);
+        var effective=DriveGrantPolicy.resolve(entries);
+        return new Grants(effective.allowed(),effective.denied());
     }
 }

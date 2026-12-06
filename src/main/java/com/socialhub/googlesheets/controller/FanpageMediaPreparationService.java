@@ -60,6 +60,7 @@ public class FanpageMediaPreparationService {
                 if(asset==null||!item.type().equals(asset.type())||asset.driveId()==null) throw blocked("Saved asset does not match source");
                 if(bytes>0 && ("VIDEO".equals(asset.type())||bytes+asset.size()>30L*1048576)) break;
                 bytes+=asset.size();
+                drive.verifyPreparedAsset(source.workspace(),asset);
                 String url=cache(source.workspace(),item.key(),item.type());
                 if(url==null) {
                     try { url=drive.convertPreparedAsset(source.workspace(),asset,FanpageMultiMediaPreviewController.sourceRoots(source.first(),source.second())); }

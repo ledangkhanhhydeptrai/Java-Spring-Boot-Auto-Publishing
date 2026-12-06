@@ -28,10 +28,6 @@ public class DriveMediaCenterService {
     @Value("${app.media.drive-center.persistent-mapping-enabled:false}") private boolean persistentMappingEnabled;
     @Value("${app.media.drive-center.persistent-threads-import-enabled:false}") private boolean persistentThreadsImportEnabled;
     @Value("${app.media.drive-center.enabled:false}") private boolean enabled;
-    @Value("${app.facebook.sheet-run.multi-media-sheet-drive-roots-enabled:false}") private boolean sheetRootsEnabled;
-    @Value("${app.media.drive-center.workspace-id:}") private String allowedWorkspace;
-    @Value("${app.media.drive-center.allowed-root-ids:}") private String allowedRoots;
-    @Value("${app.media.drive-center.additional-workspace-roots:}") private String additionalWorkspaceRoots;
     @Value("${app.media.drive-center.max-files:100}") private int maxFiles;
     @Value("${app.media.drive-center.max-entries:1000}") private int maxEntries;
     @Value("${app.media.drive-center.max-depth:10}") private int maxDepth;
@@ -143,6 +139,24 @@ public class DriveMediaCenterService {
         if(!persistentMappingEnabled)throw new ApiException(HttpStatus.FORBIDDEN,"Persistent Drive mapping not enabled");
         return execute(workspace,new Cells(req.first(),req.second()),null,false,false,false,true);
     }
+    public record RestoreStatus(String state,Result plan,String note) {}
+    /** One source, read-only; missing source permission is a normal result. Role denial stays 403. */
+    public RestoreStatus restoreStatus(UUID workspace,Request req) {
+        authorize(workspace);
+        if(!persistentMappingEnabled)throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Persistent Drive mapping not enabled");
+        if(req==null||req.first()==null||req.first().length()>2048||req.first().contains("\n")||req.first().contains("\r")||(req.second()!=null&&!req.second().isBlank()))
+            throw new ApiException(HttpStatus.BAD_REQUEST,"One Drive source required");
+        try { if(DriveMediaPlan.parse(req.first().strip()).id()==null)throw new IllegalArgumentException(); }
+        catch(IllegalArgumentException e){throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid Drive source URL");}
+        try {
+            var restored=execute(workspace,new Cells(req.first(),""),null,false,false,false,true);
+            boolean ready=!restored.items().isEmpty() && restored.items().stream().allMatch(i->i.publicUrl()!=null);
+            return new RestoreStatus(ready?"READY":"MISSING",ready?restored:null,ready?null:"Media mapping not yet available");
+        } catch(ApiException e) {
+            if(e.status!=HttpStatus.FORBIDDEN)throw e;
+            return new RestoreStatus("WAITING",null,"Source is outside a verified Workspace grant or access was revoked");
+        }
+    }
     /** Opt-in for service-account mappings; source approval is rechecked for every row. */
     private boolean mappedThreadsImport(UUID workspace){
         if(!enabled||!persistentMappingEnabled||!persistentThreadsImportEnabled)return false;
@@ -204,13 +218,6 @@ public class DriveMediaCenterService {
             return DriveThreadsImportRules.validate(out,explicitType);
         }catch(ApiException e){throw e;}catch(IllegalArgumentException e){throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid Threads media: "+e.getMessage());}
         catch(RuntimeException e){log.warn("[DRIVE IMPORT] Resolution failed: {}",e.getClass().getSimpleName());throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Could not verify current Drive mapping; preview again before import");}
-    }
-    private Set<String> roots(UUID workspace) {
-        try {
-            var configured=DriveWorkspaceRoots.parse(allowedWorkspace,allowedRoots,additionalWorkspaceRoots);
-            var roots=DriveRootPolicy.effective(workspace,configured,registry.approved(workspace));
-            return Set.copyOf(roots);
-        } catch(IllegalArgumentException e) { throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Invalid Drive workspace configuration"); }
     }
     private void authorize(UUID workspace) {
         access.admin(workspace);
@@ -292,21 +299,33 @@ public class DriveMediaCenterService {
         catch(IllegalArgumentException e){throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid or unauthorized Drive source or batch cursor");}
         catch(RuntimeException e){log.warn("[DRIVE SOURCE BATCH] Failed: {}",e.getClass().getSimpleName());throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Drive source batch failed; check permissions and retry");}
     }
-    /** Internal entry for the Fanpage preparation ledger. The caller re-resolves a live, authorized Sheet plan. */
+    /** Metadata-only plan for the Fanpage ledger. Same authorization as interactive media. */
+    public DriveMediaPlan.Plan planForFanpage(UUID workspace,String first,String second) {
+        access.admin(workspace);
+        if(containsDrive(first,second))authorize(workspace);
+        var slot=admit(workspace,false);
+        try(slot;var lease=MaintenanceGate.tryEnter()) {
+            if(lease==null)throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
+            if(!containsDrive(first,second))return DriveMediaPlan.plan(first,second,Set.of(),drive,limits());
+            return plan(workspace,new Cells(first,second));
+        }
+    }
+    /** Verify even cached Fanpage receipts; a Sheet link is never an authorization. */
+    public void verifyPreparedAsset(UUID workspace,DriveMediaPlan.Asset asset) {
+        authorize(workspace);
+        if(asset==null||asset.driveId()==null)throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required");
+        verifyAssetGrant(workspace,asset);
+        drive.verifyRevision(asset);
+    }
     public String convertPreparedAsset(UUID workspace,DriveMediaPlan.Asset asset,Set<String> verifiedSheetRoots) {
         authorize(workspace);
-        // Keep the existing Fanpage pilot limited to its configured workspace.
-        if(!workspace.toString().equals(allowedWorkspace.strip()))
-            throw new ApiException(HttpStatus.FORBIDDEN,"Fanpage Drive preparation is not enabled for this workspace");
-        if(asset==null||asset.driveId()==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required");
-        var root=DriveMediaPlan.parse(asset.sourceUrl());
-        if(root.id()==null||(!roots(workspace).contains(root.id()) && !(sheetRootsEnabled && workspace.toString().equals(allowedWorkspace.strip()) && verifiedSheetRoots!=null && verifiedSheetRoots.contains(root.id()))))
-            throw new ApiException(HttpStatus.FORBIDDEN,"Drive root not authorized");
+        if(asset==null||asset.driveId()==null)throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required");
+        var src=DriveMediaPlan.parse(asset.sourceUrl());
+        if(src.id()==null||verifiedSheetRoots==null||!verifiedSheetRoots.contains(src.id()))throw new ApiException(HttpStatus.FORBIDDEN,"Source does not match verified Sheet row");
         var slot=admit(workspace,true);
         try(slot;var lease=MaintenanceGate.tryEnter()) {
-            if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
-            // The caller supplies a freshly resolved, authorized Fanpage source.
-            return toItem(workspace,asset,true,true).publicUrl();
+            if(lease==null)throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
+            return toItem(workspace,asset,true).publicUrl();
         }
     }
     private DrivePersistentMapping.Store mappingStore(){
@@ -324,16 +343,13 @@ public class DriveMediaCenterService {
         return DrivePersistentMapping.lookup(mappingStore(),workspace,DriveMediaPlan.assetKey(workspace,a),()->{verifyAssetGrant(workspace,a);drive.verifyRevision(a);},u->validUrl(a.type(),u));
     }
     private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert) {
-        return toItem(workspace,a,convert,false);
-    }
-    private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert,boolean legacyVerifiedFanpage) {
-        if(!legacyVerifiedFanpage)verifyAssetGrant(workspace,a);
+        verifyAssetGrant(workspace,a);
         String url=a.publicUrl(); String status=url!=null?"DIRECT":"PLANNED";
         if(convert&&url==null) {
             String key=DriveMediaPlan.assetKey(workspace,a);
             // All authorized service-account media use the same workspace-scoped receipt keys.
             if(persistentMappingEnabled) {
-                var resolved=DrivePersistentMapping.resolve(mappingStore(),workspace,key,()->{if(!legacyVerifiedFanpage)verifyAssetGrant(workspace,a);drive.verifyRevision(a);},()->{
+                var resolved=DrivePersistentMapping.resolve(mappingStore(),workspace,key,()->{verifyAssetGrant(workspace,a);drive.verifyRevision(a);},()->{
                     byte[] bytes=drive.download(a);
                     return "IMAGE".equals(a.type())?cloudinary.uploadImage(bytes,key):cloudinary.uploadVideo(bytes,key);
                 },u->validUrl(a.type(),u));
