@@ -107,6 +107,21 @@ public class DriveRootRegistry {
             });
         }
     }
+    record Grants(Set<String> allowed, Set<String> denied) {}
+    Grants grants(UUID workspace) {
+        Map<UUID,Set<String>> configured;
+        try {configured=DriveWorkspaceRoots.parse(configuredWorkspace,configuredRoots,additionalRoots);}
+        catch(IllegalArgumentException e){throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Invalid Drive workspace configuration");}
+        Set<String> allowed=new HashSet<>(DriveRootPolicy.effective(workspace,configured,approved(workspace)));
+        Set<String> denied=new HashSet<>();
+        configured.forEach((id,roots)->{if(!id.equals(workspace))denied.addAll(roots);});
+        if(installed()) denied.addAll(db.queryForList("""
+            SELECT root_id FROM drive_workspace_root_requests
+            WHERE (workspace_id<>? AND status='APPROVED') OR (workspace_id=? AND status='REVOKED')
+            """,String.class,workspace,workspace));
+        allowed.removeAll(denied);
+        return new Grants(Set.copyOf(allowed),Set.copyOf(denied));
+    }
     Set<String> approved(UUID workspace) {
         if(!installed()) return Set.of(); // legacy deployment compatibility
         return Set.copyOf(db.queryForList("SELECT root_id FROM drive_workspace_root_requests WHERE workspace_id=? AND status='APPROVED'",String.class,workspace));

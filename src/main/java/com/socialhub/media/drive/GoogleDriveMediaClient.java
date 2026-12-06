@@ -65,6 +65,21 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
         long size=-1; String raw=nullable(n,"size"); if(raw!=null) size=Long.parseLong(raw);
         return new DriveMediaPlan.FileInfo(id,nullable(n,"resourceKey"),name,mime,size,nullable(n,"version"),nullable(n,"md5Checksum"),n.path("capabilities").path("canDownload").asBoolean(false),n.path("trashed").asBoolean(false),nullable(n,"driveId"));
     }
+    /** Parent links are read live, never accepted from a request. Only a single parent is supported. */
+    DriveFolderGrant.Node lineage(String id,String key) {
+        if(!DriveMediaPlan.validId(id)) throw new IllegalArgumentException("Invalid Drive ID");
+        JsonNode n=json(BASE+"/"+id+"?supportsAllDrives=true&fields="+enc("id,mimeType,trashed,parents,resourceKey"),id,key);
+        if(!id.equals(nullable(n,"id")) || n.path("trashed").asBoolean(false))
+            throw new IllegalArgumentException("Invalid or trashed Drive entry");
+        JsonNode parents=n.get("parents"); String parent=null;
+        if(parents!=null) {
+            if(!parents.isArray() || parents.size()>1) throw new IllegalArgumentException("Ambiguous Drive parent");
+            if(parents.size()==1) {parent=parents.get(0).asText();if(!DriveMediaPlan.validId(parent))throw new IllegalArgumentException("Invalid Drive parent");}
+        }
+        String mime=nullable(n,"mimeType"); if(mime==null || "application/vnd.google-apps.shortcut".equals(mime))
+            throw new IllegalArgumentException("Unsupported Drive shortcut or metadata");
+        return new DriveFolderGrant.Node(id,parent,DriveMediaPlan.FOLDER.equals(mime));
+    }
     @Override public DriveMediaPlan.FileInfo get(String id,String key) {
         if(!DriveMediaPlan.validId(id)) throw new IllegalArgumentException("Invalid Drive ID");
         return info(json(BASE+"/"+id+"?supportsAllDrives=true&fields="+enc(FIELDS),id,key));
