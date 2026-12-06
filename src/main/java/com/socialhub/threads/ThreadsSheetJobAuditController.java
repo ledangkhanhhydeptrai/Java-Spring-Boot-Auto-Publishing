@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
 @RestController
 @RequestMapping("/api/workspaces/{workspaceId}/threads/sheet-job-audit")
 public class ThreadsSheetJobAuditController {
-    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
+    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
     static final ZoneId ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
     private final JdbcTemplate db;

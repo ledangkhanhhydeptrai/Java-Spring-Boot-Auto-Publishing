@@ -51,7 +51,7 @@ public class FanpagePilotControlController {
     private EntityManager entityManager;
     private final ExcelAutoPublishService planner;
     private final boolean testAllocation;
-    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
+    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
 
     public FanpagePilotControlController(JdbcTemplate db, AccessService access,

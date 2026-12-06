@@ -39,7 +39,7 @@ import java.util.regex.Pattern;
 public class GoogleSheetsDirectImportController {
     private static final int MAX_ROW = 2000, MAX_BATCH = 50, MAX_CELL = 32767;
     private static final int MAX_CHARS = 4_000_000;
-    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,200})(?:[/\\?#].*)?$");
+    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,200})(?:[/\\?#].*)?$");
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
     private final AccessService access;
     private final GoogleSheetsPreviewService sheets;
@@ -253,10 +253,13 @@ public class GoogleSheetsDirectImportController {
             boolean hasDrive = DriveMediaCenterService.containsDrive(c.get(3),c.get(4));
             try {
                 checkMedia(c.get(3),c.get(4),c.get(12),hasDrive);
-                if (hasDrive && drive.beginThreadsImport(workspace) == null)
-                    throw new IllegalArgumentException("Chưa bật Persistent Mapping hoặc chưa kết nối Drive");
+                if (hasDrive) {
+                    if (drive.beginThreadsImport(workspace) == null)
+                        throw new IllegalArgumentException("Chưa bật Persistent Mapping");
+                    drive.requireApprovedSources(workspace,c.get(3),c.get(4));
+                }
             } catch (IllegalArgumentException ex) {
-                blocked++; findings.add(finding(n,body,"BLOCKED","Media không hợp lệ hoặc chưa có kết nối Mapping phù hợp")); continue;
+                blocked++; findings.add(finding(n,body,"BLOCKED","Media không hợp lệ, nguồn Drive chưa được duyệt hoặc Mapping chưa bật")); continue;
             }
             if (hasDrive) driveRows++;
             selected.add(row);

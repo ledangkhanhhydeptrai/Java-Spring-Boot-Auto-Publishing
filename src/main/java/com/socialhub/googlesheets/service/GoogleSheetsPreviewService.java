@@ -26,7 +26,7 @@ public class GoogleSheetsPreviewService {
     private static final String READONLY_SCOPE =
             "https://www.googleapis.com/auth/spreadsheets.readonly";
     private static final Pattern SHEET_URL = Pattern.compile(
-            "^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})" +
+            "^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})" +
                     "(?:[/\\?#].*)?$");
     // Bounded A1 notation, optional tab name. Supports e.g. A1:H30 or 'Bảng 1'!A1:H30.
     private static final Pattern RANGE = Pattern.compile(
@@ -226,7 +226,7 @@ public class GoogleSheetsPreviewService {
         Matcher match = SHEET_URL.matcher(url.trim());
         if (!match.matches()) {
             throw new ApiException(HttpStatus.BAD_REQUEST,
-                    "Only https://docs.google.com/spreadsheets/d/{id}/edit URLs are accepted");
+                    "Paste a valid Google Sheets URL (including account-specific /u/N/ links)");
         }
         return match.group(1);
     }

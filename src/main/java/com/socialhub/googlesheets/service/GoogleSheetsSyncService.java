@@ -29,7 +29,7 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class GoogleSheetsSyncService {
     private static final Pattern SHEET_URL = Pattern.compile(
-            "^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$"
+            "^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$"
     );
     private static final Pattern GID = Pattern.compile("(?:[?#&])gid=([0-9]+)");
     private static final int PAGE_SIZE = 200;

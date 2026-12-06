@@ -20,7 +20,7 @@ import java.text.Normalizer;
 @RestController
 @RequestMapping("/api/workspaces/{workspaceId}/group/sheet-audit")
 public class GroupSheetAuditController {
-    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
+    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
     private final JdbcTemplate db;
     private final AccessService access;

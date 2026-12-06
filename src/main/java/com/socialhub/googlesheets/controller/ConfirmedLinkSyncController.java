@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
 @ConditionalOnProperty(prefix = "app.runtime", name = "role", havingValue = "api", matchIfMissing = true)
 @RequestMapping("/api/workspaces/{workspaceId}/google-sheets/confirmed-link-sync")
 public class ConfirmedLinkSyncController {
-    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
+    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
     private final AccessService access;
     private final ConfirmedLinkSyncService sync;

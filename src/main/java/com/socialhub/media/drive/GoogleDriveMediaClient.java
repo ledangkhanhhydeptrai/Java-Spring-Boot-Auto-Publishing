@@ -23,16 +23,11 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
     private final HttpClient http;
     private final ObjectMapper mapper;
     private GoogleCredentials credentials;
-    private final java.util.function.Supplier<String> scopedToken;
     public GoogleDriveMediaClient(){
         this.http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NEVER).build();
-        this.mapper=new ObjectMapper();this.scopedToken=null;
+        this.mapper=new ObjectMapper();
     }
-    private GoogleDriveMediaClient(HttpClient http,ObjectMapper mapper,java.util.function.Supplier<String> scopedToken){this.http=http;this.mapper=mapper;this.scopedToken=Objects.requireNonNull(scopedToken);}
-    public GoogleDriveMediaClient withToken(java.util.function.Supplier<String> token){return new GoogleDriveMediaClient(http,mapper,token);}
-
     private synchronized String token() {
-        if(scopedToken!=null)return scopedToken.get();
         try {
             if(credentials==null) credentials=GoogleCredentials.getApplicationDefault().createScoped(List.of("https://www.googleapis.com/auth/drive.readonly"));
             credentials.refreshIfExpired();

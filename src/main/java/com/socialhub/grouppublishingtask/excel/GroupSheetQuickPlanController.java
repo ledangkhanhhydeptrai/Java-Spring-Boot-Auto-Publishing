@@ -820,18 +820,19 @@ public class GroupSheetQuickPlanController {
     }
 
     private static String parseSheetId(String link) {
-        if (link == null || link.isBlank())
+        if (link == null || link.isBlank() || link.length() > 2048)
             throw new ApiException(HttpStatus.BAD_REQUEST, "Google Sheets link is required");
         try {
             URI uri = URI.create(link.trim());
             if (!"https".equalsIgnoreCase(uri.getScheme()) ||
-                    !"docs.google.com".equalsIgnoreCase(uri.getHost()))
+                    !"docs.google.com".equalsIgnoreCase(uri.getHost()) || uri.getUserInfo() != null || uri.getPort() != -1)
                 throw new IllegalArgumentException("Expected HTTPS docs.google.com");
-            String[] segments = uri.getPath().split("/");
-            if (segments.length < 4 || !"spreadsheets".equals(segments[1]) ||
-                    !"d".equals(segments[2]) || !ID.matcher(segments[3]).matches())
+            String[] segments = uri.getRawPath().split("/");
+            int offset = segments.length >= 6 && "u".equals(segments[2]) && segments[3].matches("[0-9]+") ? 2 : 0;
+            if (segments.length < 4 + offset || !"spreadsheets".equals(segments[1]) ||
+                    !"d".equals(segments[2 + offset]) || !ID.matcher(segments[3 + offset]).matches())
                 throw new IllegalArgumentException("Invalid Google Sheets URL path");
-            return segments[3];
+            return segments[3 + offset];
         } catch (IllegalArgumentException e) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid Google Sheets URL");
         }

@@ -29,7 +29,7 @@ import com.socialhub.excelimport.service.implement.ExpiredExcelAllocation;
 @RestController
 @RequestMapping("/api/workspaces/{workspaceId}/fanpage/sheet-audit")
 public class FanpageSheetAuditController {
-    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
+    private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
     private static final ZoneId VN = ZoneId.of("Asia/Ho_Chi_Minh");
     private final JdbcTemplate db;
