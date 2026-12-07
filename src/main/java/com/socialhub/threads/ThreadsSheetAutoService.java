@@ -31,6 +31,9 @@ import java.util.regex.Pattern;
 public class ThreadsSheetAutoService {
     private static final ZoneId VN = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final int LIMIT = 100;
+    // Existing local planning cap; never increase the configured cap or provider limits.
+    @Value("${app.threads.multi-plan.max-per-24-hours:50}")
+    private int planningCeiling = 50;
     private final JdbcTemplate db;
     private final AccessService access;
     private final GoogleSheetsSyncService sync;
@@ -89,6 +92,9 @@ public class ThreadsSheetAutoService {
                              UUID existingJob, OffsetDateTime existingSchedule) {
     }
 
+    private record ExistingPending(UUID id, boolean pristine) {
+    }
+
     private record Due(UUID job, UUID imported, int row, String content, String hash, String mediaHash) {
     }
 
@@ -139,6 +145,9 @@ public class ThreadsSheetAutoService {
             throw conflict("Tab chưa đồng bộ và liên kết import hợp lệ, hoặc chế độ ghi kết quả chưa sẵn sàng.");
         UUID actor = access.userId();
         tx.executeWithoutResult(t -> {
+            // Serialize starts across workspace aliases before acquiring a workspace lock.
+            db.query("SELECT pg_advisory_xact_lock(hashtext(?))", (rs,n)->1,
+                    "threads-sheet-auto-start-identity");
             lockWorkspace(w);
             var choices = accounts(w);
             var selected = allAccounts ? choices : choices.stream()
@@ -146,8 +155,8 @@ public class ThreadsSheetAutoService {
             if (selected.isEmpty()) throw conflict("Không có tài khoản Threads đủ điều kiện.");
             int accepted = 0;
             for (var target : selected) {
-                if (exists("SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_runs WHERE account_id=? AND connection_id<>? AND state IN ('QUEUED','PREPARING','RUNNING'))", target.id(), c)) {
-                    if (!allAccounts) throw conflict("Tài khoản đang chạy tab khác.");
+                if (otherActiveIdentity(w, c, target.id())) {
+                    if (!allAccounts) throw conflict("Tài khoản Threads thực tế đã có Auto Run đang hoạt động. Tạm dừng run đó trước.");
                     continue;
                 }
                 db.update("""
@@ -162,6 +171,51 @@ public class ThreadsSheetAutoService {
             if (accepted == 0) throw conflict("Tất cả tài khoản đủ điều kiện đang chạy tab khác.");
         });
         return status(w, url);
+    }
+
+    private boolean otherActiveIdentity(UUID w, UUID c, UUID account) {
+        return exists("""
+                SELECT EXISTS(SELECT 1 FROM social_accounts target
+                  JOIN social_accounts alias ON alias.platform=target.platform
+                    AND alias.external_account_id=target.external_account_id
+                  JOIN threads_sheet_auto_runs rr ON rr.account_id=alias.id AND rr.workspace_id=alias.workspace_id
+                  WHERE target.id=? AND target.workspace_id=? AND target.platform='THREADS'
+                    AND (rr.account_id<>target.id OR rr.connection_id<>?)
+                    AND rr.state IN ('QUEUED','PREPARING','RUNNING'))
+                """,account,w,c);
+    }
+
+    private boolean otherAliasOutstanding(UUID w, UUID account) {
+        return exists("""
+                SELECT EXISTS(SELECT 1 FROM social_accounts target
+                  JOIN social_accounts alias ON alias.platform=target.platform
+                    AND alias.external_account_id=target.external_account_id AND alias.id<>target.id
+                  JOIN publishing_jobs j ON j.social_account_id=alias.id
+                  WHERE target.id=? AND target.workspace_id=? AND target.platform='THREADS'
+                    AND j.status IN ('PENDING','PROCESSING','RETRY','NEEDS_REVIEW'))
+                """,account,w);
+    }
+
+    private boolean rollingLimitReached(Run r) {
+        // Count attempts (not just success), plus confirmed publications without a recent attempt.
+        // All local records of the same external identity share this conservative local cap.
+        Long recent = db.queryForObject("""
+                WITH jobs AS MATERIALIZED (
+                  SELECT j.id,j.status,j.published_at FROM social_accounts target
+                  JOIN social_accounts alias ON alias.platform=target.platform
+                    AND alias.external_account_id=target.external_account_id
+                  JOIN publishing_jobs j ON j.social_account_id=alias.id
+                  WHERE target.id=? AND target.workspace_id=? AND target.platform='THREADS'
+                ), attempts AS MATERIALIZED (
+                  SELECT pa.publishing_job_id FROM publishing_attempts pa JOIN jobs j ON j.id=pa.publishing_job_id
+                  WHERE pa.started_at>now()-interval '24 hours'
+                )
+                SELECT (SELECT count(*) FROM attempts) +
+                       (SELECT count(*) FROM jobs j WHERE j.status='PUBLISHED'
+                          AND j.published_at>now()-interval '24 hours'
+                          AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.publishing_job_id=j.id))
+                """,Long.class,r.account(),r.workspace());
+        return recent==null || recent>=Math.min(LIMIT,planningCeiling);
     }
 
     private void lockWorkspace(UUID w) {
@@ -184,7 +238,7 @@ public class ThreadsSheetAutoService {
                 SELECT r.id,r.account_id,a.display_name,r.state,r.message,r.scanned,r.skipped,count(j.id),
                   count(j.id) FILTER(WHERE j.status='PENDING'),count(j.id) FILTER(WHERE j.status='PROCESSING'),
                   count(j.id) FILTER(WHERE j.status='PUBLISHED'),count(j.id) FILTER(WHERE j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NOT NULL),
-                  count(j.id) FILTER(WHERE j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now())) OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at) OR (j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL)),
+                  count(j.id) FILTER(WHERE j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now())) OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at) OR (j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL)) + coalesce(max(unmapped.total),0),
                   min(greatest(j.scheduled_at, pace.last_attempt + interval '5 minutes')) FILTER (
                     WHERE r.state='RUNNING' AND j.status='PENDING' AND j.scheduled_at IS NOT NULL),
                   max(j.published_at) FILTER (WHERE j.status='PUBLISHED'),
@@ -205,6 +259,14 @@ public class ThreadsSheetAutoService {
                     AND same_account.external_account_id=a.external_account_id
                     AND pa.started_at>now()-interval '5 minutes'
                 ) pace ON true
+                LEFT JOIN LATERAL (
+                  SELECT count(*) AS total FROM publishing_jobs uj JOIN posts up ON up.id=uj.post_id
+                  WHERE uj.social_account_id=r.account_id AND up.workspace_id=r.workspace_id AND uj.status='PENDING'
+                    AND NOT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs um WHERE um.job_id=uj.id)
+                    AND EXISTS(SELECT 1 FROM excel_import_rows er JOIN google_sheet_import_links il ON il.import_id=er.import_id
+                      JOIN excel_imports ei ON ei.id=il.import_id AND ei.workspace_id=il.workspace_id
+                      WHERE er.post_id=up.id AND il.workspace_id=r.workspace_id AND il.connection_id=r.connection_id AND il.enabled)
+                ) unmapped ON true
                 WHERE r.workspace_id=? AND r.connection_id=?
                 GROUP BY r.id,a.display_name,pace.last_attempt ORDER BY a.display_name,r.account_id
                 """, (r, n) -> new AccountStatus(r.getObject(1, UUID.class), r.getObject(2, UUID.class), r.getString(3), r.getString(4), r.getString(5), r.getInt(6), r.getInt(7), r.getLong(8), r.getLong(9), r.getLong(10), r.getLong(11), r.getLong(12), r.getLong(13), isoInstant(r, 14), isoInstant(r, 15), r.getLong(16)), w, c);
@@ -303,6 +365,10 @@ public class ThreadsSheetAutoService {
             access.admin(r.workspace());
             if (accounts(r.workspace()).stream().noneMatch(a -> a.id().equals(r.account())))
                 throw conflict("Threads token hết hạn hoặc tài khoản ngắt kết nối.");
+            if (otherActiveIdentity(r.workspace(),r.connection(),r.account())) {
+                update(r,"PAUSED","Tài khoản Threads thực tế đã có Auto Run khác hoạt động; giữ nguyên job.");
+                return;
+            }
             if (exists("""
                     SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id WHERE m.run_id=?
                     AND (j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at) OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now()))
@@ -320,6 +386,10 @@ public class ThreadsSheetAutoService {
                         WHERE m.run_id=? AND j.status='PENDING' AND j.scheduled_at<=now() ORDER BY j.scheduled_at,j.id LIMIT 1
                         """, (rs, n) -> new Due(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getInt(3), rs.getString(4), rs.getString(5), rs.getString(6)), r.id());
                 if (due.isEmpty()) return;
+                if (rollingLimitReached(r)) {
+                    update(r,"RUNNING","Đã đạt giới hạn cục bộ trong 24 giờ của tài khoản Threads thực tế; giữ nguyên lịch và chờ đủ điều kiện.");
+                    return;
+                }
                 // Overdue jobs must not be sent back-to-back after a pause or restart.
                 // This is an additional pacing check; the atomic admission guard remains authoritative.
                 if (exists("""
@@ -381,8 +451,14 @@ public class ThreadsSheetAutoService {
         // The cycle holds the existing cross-instance advisory lock; the row locks below
         // additionally serialize adoption against publishing claims.
         var existing = db.query("""
-                SELECT j.id FROM publishing_jobs j
-                JOIN posts p ON p.id=j.post_id AND p.workspace_id=?
+                SELECT j.id,(j.attempt_count=0 AND j.scheduled_at IS NOT NULL
+                    AND j.processing_started_at IS NULL AND j.locked_until IS NULL
+                    AND j.next_retry_at IS NULL AND j.last_error IS NULL AND j.external_post_id IS NULL
+                    AND j.published_at IS NULL AND j.published_url IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id)
+                    AND NOT EXISTS(SELECT 1 FROM publishing_reviews pr WHERE pr.publishing_job_id=j.id)
+                    AND NOT EXISTS(SELECT 1 FROM campaign_jobs cj WHERE cj.publishing_job_id=j.id)) IS TRUE AS pristine
+                FROM publishing_jobs j JOIN posts p ON p.id=j.post_id AND p.workspace_id=?
                 WHERE j.social_account_id=? AND j.status='PENDING'
                   AND NOT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m WHERE m.job_id=j.id)
                   AND EXISTS(SELECT 1 FROM excel_import_rows er
@@ -391,7 +467,7 @@ public class ThreadsSheetAutoService {
                     WHERE er.post_id=p.id AND l.workspace_id=p.workspace_id
                       AND l.connection_id=? AND l.enabled)
                 ORDER BY j.id FOR UPDATE OF j
-                """, (rs,n)->rs.getObject(1,UUID.class), r.workspace(), r.account(), r.connection());
+                """, (rs,n)->new ExistingPending(rs.getObject(1,UUID.class),rs.getBoolean(2)), r.workspace(), r.account(), r.connection());
         // Only use exact, unique, approved Post matches. H must be blank; D/E and F must match stored data.
         var candidates = db.query("""
                 WITH linked AS (
@@ -454,10 +530,11 @@ public class ThreadsSheetAutoService {
         var valid = candidates.stream().filter(ThreadsSheetAutoService::dateMatches).toList();
         if (!existing.isEmpty()) {
             var adopt = valid.stream().filter(c -> c.existingJob()!=null).toList();
-            if (existing.size()>LIMIT || !exactAdoption(existing, adopt))
-                throw conflict("Có " + existing.size() + " job PENDING đã liên kết Sheet; chỉ " + adopt.size()
-                        + " job khớp nguồn và đủ điều kiện tiếp nhận. Cần đối soát lịch, nội dung, media, link hoặc dòng đã được phân bổ; không tự gửi lại.");
-            // All target jobs are locked and validated; do not silently adopt a subset.
+            if (existing.size()>LIMIT || !validAdoptionSubset(existing, adopt))
+                throw conflict("Có " + existing.size() + " job PENDING chưa có mapping; " + adopt.size()
+                        + " job khớp nguồn. Cần đối soát các job còn lại; không tự gửi lại hoặc xóa job.");
+            // Only a unique, pristine subset can be adopted. Unmatched rows remain untouched,
+            // counted as review, never sent by this worker and never used to create replacement jobs.
             for (var c : adopt) {
                 db.update("INSERT INTO threads_sheet_auto_jobs(job_id,run_id,import_id,source_row,row_hash,content,media_hash,scheduled_at) VALUES (?,?,?,?,?,?,?,?)",
                         c.existingJob(), r.id(), c.imported(), c.row(), c.hash(), c.content(), c.mediaHash(), c.existingSchedule());
@@ -465,9 +542,13 @@ public class ThreadsSheetAutoService {
             db.update("UPDATE threads_sheet_auto_runs SET scanned=?,skipped=? WHERE id=?", scanned, Math.max(0,scanned-adopt.size()), r.id());
             if (!independent(r.workspace(),r.connection()) && !links.status(r.workspace(),r.connection()).enabled())
                 links.set(r.workspace(),r.connection(),true);
-            update(r,"RUNNING","Đã tiếp nhận " + adopt.size() + " job PENDING hợp lệ; giữ nguyên lịch đăng và không tạo job trùng.");
+            update(r,"RUNNING","Đã tiếp nhận " + adopt.size() + " job PENDING hợp lệ; "
+                    + (existing.size()-adopt.size()) + " job chưa có mapping cần đối soát. Giữ nguyên lịch đăng.");
             return;
         }
+        // Do not plan a fresh batch under another local alias with outstanding work.
+        if (otherAliasOutstanding(r.workspace(),r.account()))
+            throw conflict("Tài khoản Threads thực tế còn job ở một kết nối khác. Hoàn tất hoặc đối soát trước khi lập lịch mới.");
         // Never turn a previously scheduled row into a new job.
         valid = valid.stream().filter(c -> c.existingJob()==null).toList();
         // Rebalance only unassigned, eligible rows. Persisted jobs are never moved.
@@ -495,11 +576,11 @@ public class ThreadsSheetAutoService {
         selected.forEach(x -> allowed.add(x.post()));
         // Planner requires a start strictly more than five minutes ahead, including confirmation.
         var start = ZonedDateTime.now(VN).plusMinutes(6).withNano(0);
-        var request = new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, 100, true, false, null);
+        var request = new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, Math.min(LIMIT,planningCeiling), true, false, null);
         var preview = bridge.planScoped(r.workspace(), request, allowed);
         if (preview.eligible() == 0)
             throw conflict("Không có lịch hợp lệ trong đợt: " + preview.rows().stream().filter(x -> "BLOCKED".equals(x.action())).limit(3).map(x -> x.note()).toList());
-        var confirmed = bridge.planScoped(r.workspace(), new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, 100, false, true, preview.previewToken()), allowed);
+        var confirmed = bridge.planScoped(r.workspace(), new ExcelThreadsBridgeService.MultiRequest(ids, r.account(), start.toLocalDate(), start.toLocalTime(), 5, Math.min(LIMIT,planningCeiling), false, true, preview.previewToken()), allowed);
         if (confirmed.created() != preview.eligible() || confirmed.created() > LIMIT)
             throw conflict("Kết quả tạo job không khớp preview; rollback.");
         Map<UUID, Candidate> byPost = new HashMap<>();
@@ -593,15 +674,19 @@ public class ThreadsSheetAutoService {
         return List.copyOf(selected);
     }
 
-    // Exact set equality and unique row/job assignments, not merely equal counts.
-    private static boolean exactAdoption(List<UUID> expected, List<Candidate> candidates) {
-        if (expected.size()!=candidates.size()) return false;
+    // An unambiguous nonempty subset of the locked pristine jobs; never permit foreign jobs.
+    private static boolean validAdoptionSubset(List<ExistingPending> expected, List<Candidate> candidates) {
+        if (candidates.isEmpty() || candidates.size()>expected.size() || expected.size()>LIMIT) return false;
+        Set<UUID> allowed=new HashSet<>();
+        for (var job : expected)
+            if (!job.pristine() || !allowed.add(job.id())) return false;
         Set<UUID> jobs=new HashSet<>();
         Set<Integer> rows=new HashSet<>();
         for (var c : candidates) {
-            if (c.existingJob()==null || c.existingSchedule()==null || !jobs.add(c.existingJob()) || !rows.add(c.row())) return false;
+            if (c.existingJob()==null || c.existingSchedule()==null || !allowed.contains(c.existingJob())
+                    || !jobs.add(c.existingJob()) || !rows.add(c.row())) return false;
         }
-        return jobs.equals(new HashSet<>(expected));
+        return true;
     }
 
     private static boolean dateMatches(Candidate c) {
