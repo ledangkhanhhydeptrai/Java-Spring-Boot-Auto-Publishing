@@ -286,9 +286,36 @@ public class ThreadsSheetAutoService {
                         WHERE m.run_id=? AND j.status='PENDING' AND j.scheduled_at<=now() ORDER BY j.scheduled_at,j.id LIMIT 1
                         """, (rs, n) -> new Due(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class), rs.getInt(3), rs.getString(4), rs.getString(5), rs.getString(6)), r.id());
                 if (due.isEmpty()) return;
+                // Overdue jobs must not be sent back-to-back after a pause or restart.
+                // This is an additional pacing check; the atomic admission guard remains authoritative.
+                if (exists("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM social_accounts target
+                            JOIN social_accounts a ON a.platform=target.platform
+                                AND a.external_account_id=target.external_account_id
+                            JOIN publishing_jobs j ON j.social_account_id=a.id
+                            JOIN publishing_attempts pa ON pa.publishing_job_id=j.id
+                            WHERE target.id=? AND target.workspace_id=? AND target.platform='THREADS'
+                              AND pa.started_at>clock_timestamp()-interval '5 minutes'
+                        )
+                        """, r.account(), r.workspace())) {
+                    update(r, "RUNNING", "Đang chờ khoảng cách an toàn giữa hai lượt gửi Threads.");
+                    return;
+                }
                 refresh(r);
                 Due d = due.getFirst();
-                var result = publisher.publishScheduledSheet(d.job(), new ThreadsPublishingService.SheetSnapshot(d.imported(), r.connection(), d.row(), d.hash(), r.account(), d.content(), d.mediaHash()), r.id());
+                ThreadsPublishingController.Result result;
+                try {
+                    result = publisher.publishScheduledSheet(d.job(), new ThreadsPublishingService.SheetSnapshot(d.imported(), r.connection(), d.row(), d.hash(), r.account(), d.content(), d.mediaHash()), r.id());
+                } catch (ApiException ex) {
+                    // The claim transaction rolls back on this exact local admission denial,
+                    // before an attempt is recorded or any Threads publish request is sent.
+                    if (ex.status == HttpStatus.CONFLICT && "Threads admission blocked: COOLDOWN".equals(ex.getMessage())) {
+                        update(r, "RUNNING", "Đang chờ hết COOLDOWN; không gửi lại bài đã đăng.");
+                        return;
+                    }
+                    throw ex;
+                }
                 if (!"PUBLISHED".equals(result.status()) || result.publishedUrl() == null || result.publishedUrl().isBlank())
                     throw conflict("Kết quả gửi Threads cần đối soát; không tự gửi lại.");
                 if (!isolated) links.syncPublishedThreadsJob(d.job());
