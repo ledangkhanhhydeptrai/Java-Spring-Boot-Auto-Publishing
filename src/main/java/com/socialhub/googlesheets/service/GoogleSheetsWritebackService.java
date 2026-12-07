@@ -789,6 +789,116 @@ public class GoogleSheetsWritebackService {
     }
 
 
+    // Explicit operator opt-in for exactly one existing Workspace/connection.
+    // Do not change the independent publishing mode or enable the legacy writer.
+    @Value("${app.google-sheets.threads-source-writeback-target:}")
+    private String threadsSourceWritebackTarget;
+    private int threadsSourceWritebackCursor = 1;
+
+    private record IsolatedReceipt(int row, String content, String hash, String externalId, String url) { }
+
+    @Scheduled(initialDelayString = "${app.google-sheets.threads-source-writeback-initial-delay-ms:30000}",
+            fixedDelayString = "${app.google-sheets.threads-source-writeback-delay-ms:60000}")
+    public void syncIsolatedThreadsSource() {
+        if (threadsSourceWritebackTarget == null || threadsSourceWritebackTarget.isBlank()) return;
+        try (var lease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
+            if (lease == null) return;
+            String[] target = threadsSourceWritebackTarget.strip().split("/", -1);
+            if (target.length != 2) throw new IllegalArgumentException("Expected Workspace UUID/connection UUID");
+            UUID workspace = UUID.fromString(target[0]);
+            UUID id = UUID.fromString(target[1]);
+            synchronized (writeLock) {
+                syncIsolatedThreadsSource(workspace, id);
+            }
+        } catch (Exception ex) {
+            log.warn("[THREADS SOURCE WRITEBACK] deferred: {}", ex.getClass().getSimpleName());
+        }
+    }
+
+    private void syncIsolatedThreadsSource(UUID workspace, UUID id) throws Exception {
+        // Keep the existing independent-mode invariant (writeback_enabled=false).
+        var configs = db.query("""
+                SELECT id,workspace_id,spreadsheet_id,tab_name,tab_gid
+                FROM google_sheet_connections WHERE id=? AND workspace_id=?
+                  AND threads_isolated AND NOT writeback_enabled AND sync_status='SYNCED'
+                """, (rs,n) -> new String[]{rs.getString(3),rs.getString(4),rs.getString(5)}, id,workspace);
+        if (configs.size()!=1) return;
+        String[] config=configs.getFirst();
+        Connection c=new Connection(id,workspace,config[0],config[1]);
+        // Only receipts from the exact persisted Auto Run mapping; never infer row offsets.
+        var receipts=db.query("""
+                SELECT m.source_row,m.content,m.row_hash,j.external_post_id,j.published_url
+                FROM threads_sheet_auto_jobs m
+                JOIN threads_sheet_auto_runs r ON r.id=m.run_id
+                JOIN publishing_jobs j ON j.id=m.job_id AND j.social_account_id=r.account_id
+                JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=r.workspace_id AND a.platform='THREADS'
+                JOIN posts p ON p.id=j.post_id AND p.workspace_id=r.workspace_id AND p.content=m.content
+                JOIN excel_imports e ON e.id=m.import_id AND e.workspace_id=r.workspace_id
+                JOIN google_sheet_import_links l ON l.connection_id=r.connection_id AND l.workspace_id=r.workspace_id AND l.import_id=e.id AND l.enabled
+                JOIN google_sheet_staged_rows s ON s.connection_id=r.connection_id AND s.source_row_number=m.source_row
+                  AND s.present_in_sheet AND s.content=m.content AND s.row_hash=m.row_hash
+                WHERE r.workspace_id=? AND r.connection_id=? AND j.status='PUBLISHED' AND j.published_at IS NOT NULL
+                  AND nullif(btrim(j.external_post_id),'') IS NOT NULL AND nullif(btrim(j.published_url),'') IS NOT NULL
+                  AND m.source_row BETWEEN 2 AND 10001
+                  AND EXISTS(SELECT 1 FROM excel_import_rows x WHERE x.import_id=e.id AND x.post_id=p.id)
+                  AND (SELECT count(*) FROM google_sheet_staged_rows z WHERE z.connection_id=r.connection_id AND z.present_in_sheet AND z.content=m.content)=1
+                  AND NOT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs z JOIN threads_sheet_auto_runs zr ON zr.id=z.run_id
+                      WHERE zr.connection_id=r.connection_id AND z.source_row=m.source_row AND z.job_id<>m.job_id)
+                  AND NOT EXISTS(SELECT 1 FROM google_sheet_writeback_audit w WHERE w.connection_id=r.connection_id
+                      AND w.source_row_number=m.source_row AND w.platform='THREADS' AND w.external_post_id=j.external_post_id AND w.published_url=j.published_url)
+                ORDER BY (m.source_row<=?),m.source_row LIMIT 50
+                """, (rs,n)->new IsolatedReceipt(rs.getInt(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5)),workspace,id,threadsSourceWritebackCursor);
+        if(receipts.isEmpty()) return;
+        threadsSourceWritebackCursor=receipts.getLast().row();
+        if(receipts.stream().map(IsolatedReceipt::row).distinct().count()!=receipts.size()) {
+            log.warn("[THREADS SOURCE WRITEBACK] ambiguous mapping connection={}",id); return;
+        }
+        String token=oauthToken(workspace,true);
+        // Verify the exact tab ID and name before touching a cell.
+        var request=HttpRequest.newBuilder(URI.create(base(c)+"?fields=sheets(properties(sheetId,title))"))
+                .timeout(Duration.ofSeconds(15)).header("Authorization","Bearer "+token).GET().build();
+        var response=http.send(request,HttpResponse.BodyHandlers.ofString());
+        if(response.statusCode()!=200) throw new IllegalStateException("Source Sheet metadata unavailable");
+        int matches=0;
+        for(JsonNode sheet:mapper.readTree(response.body()).path("sheets")) {
+            JsonNode properties=sheet.path("properties");
+            if(config[2].equals(properties.path("sheetId").asText()) && Objects.equals(c.tabName(),properties.path("title").asText())) matches++;
+        }
+        if(matches!=1) throw new IllegalStateException("Source tab changed");
+        var selected=receipts.stream().map(x->new Candidate(x.row(),x.content(),null,null,x.externalId(),x.url(),null,null,null)).toList();
+        var live=readBatch(c,selected,token);
+        var formulas=readBatch(c,selected,token,"FORMULA");
+        validateHeaders(live.getOrDefault(1,List.of()));
+        var updates=new ArrayList<Map<String,Object>>();
+        var accepted=new ArrayList<IsolatedReceipt>();
+        int conflicts=0;
+        for(var receipt:receipts) {
+            var cells=live.getOrDefault(receipt.row(),List.of());
+            var raw=formulas.getOrDefault(receipt.row(),List.of());
+            String fingerprint=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(ThreadsIndependentSource.hashInput(cell(cells,1).trim(),cell(cells,2).trim(),cell(cells,3).trim(),cell(cells,4).trim(),cell(cells,5).trim()).getBytes(StandardCharsets.UTF_8)));
+            String g=cell(cells,6),h=cell(cells,7);
+            if(!SheetPlatformStatus.threadsLink(receipt.url()) || !receipt.hash().equals(fingerprint)
+                || (!h.isBlank() && !h.equals(receipt.url()))
+                || cell(raw,6).startsWith("=") || cell(raw,7).startsWith("=")
+                || !("Chưa đăng".equals(g) || "Đã đăng".equals(g))) {
+                conflicts++;
+                log.warn("[THREADS SOURCE WRITEBACK] row={} requires review connection={}",receipt.row(),id);
+                continue;
+            }
+            if(h.isBlank()) updates.add(valueRange(c,"H"+receipt.row(),receipt.url()));
+            if("Chưa đăng".equals(g)) updates.add(valueRange(c,"G"+receipt.row(),"Đã đăng"));
+            accepted.add(receipt);
+        }
+        if(!Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections WHERE id=? AND workspace_id=?
+                    AND spreadsheet_id=? AND tab_name=? AND tab_gid=? AND threads_isolated AND NOT writeback_enabled AND sync_status='SYNCED')
+                """,Boolean.class,id,workspace,config[0],config[1],config[2]))) throw new IllegalStateException("Source connection changed");
+        sendUpdates(c,updates,token);
+        for(var receipt:accepted) audit(c,receipt.row(),"THREADS",receipt.externalId(),receipt.url());
+        log.info("[THREADS SOURCE WRITEBACK] connection={} confirmed={} cellsWritten={} conflicts={}",id,accepted.size(),updates.size(),conflicts);
+    }
+
     private void audit(Connection c, int row, String platform, String externalId, String url) {
         db.update("""
                 INSERT INTO google_sheet_writeback_audit(connection_id,source_row_number,platform,external_post_id,published_url)
@@ -829,13 +939,17 @@ public class GoogleSheetsWritebackService {
     }
 
     private Map<Integer, List<String>> readBatch(Connection c, List<Candidate> selected, String token) throws Exception {
+        return readBatch(c, selected, token, "FORMATTED_VALUE");
+    }
+
+    private Map<Integer, List<String>> readBatch(Connection c, List<Candidate> selected, String token, String renderOption) throws Exception {
         if (c.tabName() == null || c.tabName().isBlank())
             throw new IllegalStateException("Explicit Sheet tab required");
         List<Span> spans = planSpans(selected.stream().map(Candidate::row).toList());
         Map<Integer, List<String>> result = new HashMap<>();
         for (int offset = 0; offset < spans.size(); offset += RANGES_PER_REQUEST) {
             List<Span> batch = spans.subList(offset, Math.min(offset + RANGES_PER_REQUEST, spans.size()));
-            StringBuilder path = new StringBuilder(base(c) + "/values:batchGet?valueRenderOption=FORMATTED_VALUE&majorDimension=ROWS");
+            StringBuilder path = new StringBuilder(base(c) + "/values:batchGet?valueRenderOption=" + renderOption + "&majorDimension=ROWS");
             for (Span span : batch)
                 path.append("&ranges=").append(encode(tab(c) + "A" + span.first() + ":M" + span.last()));
             HttpRequest request = HttpRequest.newBuilder(URI.create(path.toString())).timeout(Duration.ofSeconds(30))
