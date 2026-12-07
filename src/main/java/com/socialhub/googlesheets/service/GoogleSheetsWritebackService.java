@@ -31,7 +31,8 @@ import java.util.*;
  * Two-platform, opt-in Google Sheets writeback.
  * F = actual publish day only for overdue rescheduled published jobs (Facebook preferred).
  * G = common published status (at least one platform). H = Threads URL; I = Facebook URL.
- * Never creates or modifies J/K status columns; user data there is preserved.
+ * The opt-in isolated source writer uses the existing unique Threads status header in J:M.
+ * Other legacy writers do not create or modify J/K status columns.
  * Only DB-published jobs linked to the same imported Post and matching Sheet content are eligible.
  * No posts, jobs, queues or publishing APIs are created/called here.
  */
@@ -300,14 +301,16 @@ public class GoogleSheetsWritebackService {
         final String token = oauthToken(c.workspaceId(), true);
         try {
             var live = readBatch(c, batch, token);
-            validateHeaders(live.getOrDefault(1, List.of()));
+            var header = live.getOrDefault(1, List.of());
+            validateHeaders(header);
+            boolean separateThreadsStatus = hasThreadsStatusHeader(header);
             var updates = new ArrayList<Map<String,Object>>();
             for (Candidate item : batch) {
                 var existing = live.getOrDefault(item.row(), List.of());
                 if (!cell(existing, 1).equals(item.content())) continue;
                 String fb = facebookUrl(item), th = item.threadsPublishedUrl();
                 boolean confirmed = (fb != null && fb.equals(cell(existing, 8)))
-                        || (looksLikeThreadsLink(th) && th.equals(cell(existing, 7)));
+                        || (!separateThreadsStatus && looksLikeThreadsLink(th) && th.equals(cell(existing, 7)));
                 String g = cell(existing, 6);
                 String next = SheetPlatformStatus.confirmedStatus(g, confirmed);
                 if (!next.equals(g)) updates.add(valueRange(c, "G" + item.row(), next));
@@ -692,10 +695,13 @@ public class GoogleSheetsWritebackService {
                 boolean hasFacebookEvidence = fbPublished && fbUrl != null && fbUrl.equals(newI);
                 boolean hasThreadsEvidence = threadsPublished && threadsUrl != null && threadsUrl.equals(newH);
                 String newG = SheetPlatformStatus.confirmedStatus(currentG,
-                        hasFacebookEvidence || hasThreadsEvidence);
+                        hasFacebookEvidence || (!sharedWithThreads
+                                && !hasThreadsStatusHeader(live.getOrDefault(1, List.of())) && hasThreadsEvidence));
 
                 String note =
-                        (linksOnly || sharedWithThreads) ? "Confirmed links + G; F preserved" : "Single status G (any platform); Threads H; Facebook I";
+                        (sharedWithThreads || hasThreadsStatusHeader(live.getOrDefault(1, List.of())))
+                                ? "G is Facebook status; Threads H; Facebook I"
+                                : (linksOnly ? "Confirmed links + G; F preserved" : "Single status G (any platform); Threads H; Facebook I");
 
                 if (!newF.equals(currentF)) {
                     note += "; overdue date F -> " + newF;
@@ -868,7 +874,10 @@ public class GoogleSheetsWritebackService {
         var selected=receipts.stream().map(x->new Candidate(x.row(),x.content(),null,null,x.externalId(),x.url(),null,null,null)).toList();
         var live=readBatch(c,selected,token);
         var formulas=readBatch(c,selected,token,"FORMULA");
-        validateHeaders(live.getOrDefault(1,List.of()));
+        var header=live.getOrDefault(1,List.of());
+        validateHeaders(header);
+        int threadsStatusIndex=requiredThreadsStatusIndex(header);
+        String threadsStatusColumn=String.valueOf((char)('A'+threadsStatusIndex));
         var updates=new ArrayList<Map<String,Object>>();
         var accepted=new ArrayList<IsolatedReceipt>();
         int conflicts=0;
@@ -877,17 +886,17 @@ public class GoogleSheetsWritebackService {
             var raw=formulas.getOrDefault(receipt.row(),List.of());
             String fingerprint=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
                 .digest(ThreadsIndependentSource.hashInput(cell(cells,1).trim(),cell(cells,2).trim(),cell(cells,3).trim(),cell(cells,4).trim(),cell(cells,5).trim()).getBytes(StandardCharsets.UTF_8)));
-            String g=cell(cells,6),h=cell(cells,7);
+            String threadsStatus=cell(cells,threadsStatusIndex),h=cell(cells,7);
             if(!SheetPlatformStatus.threadsLink(receipt.url()) || !receipt.hash().equals(fingerprint)
                 || (!h.isBlank() && !h.equals(receipt.url()))
-                || cell(raw,6).startsWith("=") || cell(raw,7).startsWith("=")
-                || !("Chưa đăng".equals(g) || "Đã đăng".equals(g))) {
+                || cell(raw,threadsStatusIndex).startsWith("=") || cell(raw,7).startsWith("=")
+                || !(threadsStatus.isBlank() || "Chưa đăng".equals(threadsStatus) || "Đã đăng".equals(threadsStatus))) {
                 conflicts++;
                 log.warn("[THREADS SOURCE WRITEBACK] row={} requires review connection={}",receipt.row(),id);
                 continue;
             }
             if(h.isBlank()) updates.add(valueRange(c,"H"+receipt.row(),receipt.url()));
-            if("Chưa đăng".equals(g)) updates.add(valueRange(c,"G"+receipt.row(),"Đã đăng"));
+            if(!"Đã đăng".equals(threadsStatus)) updates.add(valueRange(c,threadsStatusColumn+receipt.row(),"Đã đăng"));
             accepted.add(receipt);
         }
         if(!Boolean.TRUE.equals(db.queryForObject("""
@@ -921,6 +930,24 @@ public class GoogleSheetsWritebackService {
         String facebook = normalizedHeader(cell(header, 8));
         if (!facebook.isBlank() && !"link facebook".equals(facebook))
             throw new IllegalStateException("Unexpected column I; no write");
+    }
+
+    // The existing reader fetches A:M. Never guess a missing or ambiguous status column.
+    private static boolean hasThreadsStatusHeader(List<String> header) {
+        return header.stream().anyMatch(value -> value != null
+                && "trang thai threads".equals(normalizedHeader(value)));
+    }
+
+    private static int requiredThreadsStatusIndex(List<String> header) {
+        int result=-1;
+        for (int i=0;i<header.size();i++) {
+            if (!"trang thai threads".equals(normalizedHeader(cell(header,i)))) continue;
+            if (result!=-1 || i<9 || i>12)
+                throw new IllegalStateException("Ambiguous or misplaced Threads status header; no write");
+            result=i;
+        }
+        if(result==-1) throw new IllegalStateException("Missing Threads status header in J:M; no write");
+        return result;
     }
 
     private record Span(int first, int last) {
