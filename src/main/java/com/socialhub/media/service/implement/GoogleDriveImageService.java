@@ -36,6 +36,13 @@ public class GoogleDriveImageService {
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
+    public boolean workspaceRoutingActive(){return identities.workspaceRoutingActive();}
+
+    public void requireLegacyAllowed(java.util.UUID workspace){
+        if(identities.workspaceIdentityEnabled(workspace))
+            throw new IllegalStateException("Use the Workspace-scoped Drive media worker for this source");
+    }
+
     public byte[] downloadImage(String sourceUrl) {
         if (identities.mediaTestEnabled()) {
             throw new IllegalStateException("Unscoped Drive image download is disabled in the isolated Workspace identity test; use the scoped media worker");

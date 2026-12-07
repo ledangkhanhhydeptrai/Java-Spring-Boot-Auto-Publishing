@@ -104,6 +104,12 @@ public class MediaProcessingServiceImpl implements MediaProcessingService {
                     processingStatus = "REUSED";
                     message = "Reused direct Cloudinary image";
                 } else {
+                    if (googleDrive.workspaceRoutingActive()) {
+                        UUID workspaceId = transactionTemplate.execute(status -> postRepository.findById(postId)
+                                .map(post -> post.getWorkspace().getId())
+                                .orElseThrow(() -> new IllegalStateException("Post not found")));
+                        googleDrive.requireLegacyAllowed(Objects.requireNonNull(workspaceId, "Workspace required"));
+                    }
                     List<String> existingUrls = mediaRepository.findUploadedUrlsBySourceUrl(
                             sourceUrl, PageRequest.of(0, 1));
                     if (!existingUrls.isEmpty()

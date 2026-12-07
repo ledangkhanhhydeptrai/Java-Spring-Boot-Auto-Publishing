@@ -43,9 +43,39 @@ public class WorkspaceGoogleIdentityService {
     @Value("${app.group.sheet-auto.enabled:false}") private boolean groupAutoEnabled;
     @Value("${app.google-sheets.private-results.enabled:false}") private boolean privateResultsEnabled;
     @Value("${app.google-sheets.private-results.worker-enabled:false}") private boolean privateResultsWorkerEnabled;
+    @Value("${app.google.workspace-identity.live-workspaces:}") private String liveWorkspaceConfig;
+    private Set<UUID> liveWorkspaces=Set.of();
+    @Value("${app.google.workspace-identity.automatic-enabled:false}") private boolean automaticEnabled;
     @jakarta.annotation.PostConstruct
     void validateTestMode(){
+        if(liveWorkspaceConfig!=null&&!liveWorkspaceConfig.isBlank()){
+            Set<UUID> parsed=new HashSet<>();
+            for(String value:liveWorkspaceConfig.split(",",-1)){
+                String id=value.strip();
+                UUID uuid=UUID.fromString(id);
+                if(!uuid.toString().equalsIgnoreCase(id))throw new IllegalArgumentException("Invalid Workspace identity allowlist");
+                parsed.add(uuid);
+            }
+            liveWorkspaces=Set.copyOf(parsed);
+            if(mediaTest||!enabled||bootstrapFile.isBlank()||project.isBlank())
+                throw new IllegalStateException("Workspace identity live allowlist requires a configured pilot and disabled isolated test mode");
+        }
+        if(automaticEnabled&&(mediaTest||!enabled||bootstrapFile.isBlank()||project.isBlank()))
+            throw new IllegalStateException("Automatic Workspace identities require configured pilot credentials and disabled isolated mode");
         if(mediaTest) requireMediaTest();
+    }
+    public boolean workspaceIdentityEnabled(UUID workspace){
+        Objects.requireNonNull(workspace,"Workspace required");
+        return mediaTest||automaticEnabled||liveWorkspaces.contains(workspace);
+    }
+    public boolean workspaceRoutingActive(){return mediaTest||automaticEnabled||!liveWorkspaces.isEmpty();}
+    private boolean pilotAvailable(UUID workspace){
+        return enabled&&(automaticEnabled||liveWorkspaces.isEmpty()||liveWorkspaces.contains(workspace));
+    }
+    private void requireWorkspaceMode(UUID workspace){
+        if(mediaTest){requireMediaTest();return;}
+        if(!enabled||!workspaceIdentityEnabled(workspace))
+            throw fail(HttpStatus.SERVICE_UNAVAILABLE,"Workspace identity is not enabled for this Workspace");
     }
     private record CachedToken(String value,java.time.Instant expires) {}
     private record SheetTokenKey(UUID workspace, boolean write) {}
@@ -63,15 +93,15 @@ public class WorkspaceGoogleIdentityService {
     }
     /** Server-internal only. The media service and its persisted worker check the Workspace role. */
     String workspaceDriveToken(UUID workspace){
-        requireMediaTest(); access.admin(workspace);
+        requireWorkspaceMode(workspace); access.admin(workspace);
         synchronized(driveTokens){
             var existing=driveTokens.get(workspace);
             if(existing!=null&&existing.expires().isAfter(java.time.Instant.now().plusSeconds(120)))return existing.value();
             if(!slots.tryAcquire())throw fail(HttpStatus.TOO_MANY_REQUESTS,"Identity service busy; retry later");
             try{
                 String email=email(workspace),boot=bootstrapToken();
-                String unique=verifiedUniqueId(workspace,email,boot);
-                if(unique==null)throw fail(HttpStatus.FORBIDDEN,"Create the Workspace Google identity and share the source first");
+                String unique=resolveUniqueId(workspace,email,boot,automaticEnabled);
+                if(unique==null)throw fail(HttpStatus.CONFLICT,"Workspace Google identity not ready; check identity and retry");
                 Reply r=call(TOKEN+enc(unique)+":generateAccessToken","POST",boot,Map.of("scope",List.of(DRIVE),"lifetime","600s"),null);
                 upstream(r);JsonNode n=json(r);String value=n.path("accessToken").asText();
                 java.time.Instant expires;
@@ -90,7 +120,7 @@ public class WorkspaceGoogleIdentityService {
      * The mode remains restricted to an isolated non-publishing test instance.
      */
     public String workspaceSheetToken(UUID workspace, boolean write){
-        requireMediaTest();
+        requireWorkspaceMode(workspace);
         Objects.requireNonNull(workspace,"Workspace required");
         var key=new SheetTokenKey(workspace,write);
         synchronized(sheetTokens){
@@ -100,8 +130,8 @@ public class WorkspaceGoogleIdentityService {
         if(!slots.tryAcquire())throw fail(HttpStatus.TOO_MANY_REQUESTS,"Identity service busy; retry later");
         try{
             String account=email(workspace),boot=bootstrapToken();
-            String unique=verifiedUniqueId(workspace,account,boot);
-            if(unique==null)throw fail(HttpStatus.FORBIDDEN,"Create the Workspace Google identity and share the Sheet first");
+            String unique=resolveUniqueId(workspace,account,boot,automaticEnabled&&!write);
+            if(unique==null)throw fail(HttpStatus.CONFLICT,"Workspace Google identity not ready; check identity and share the Sheet first");
             String scope=write?"https://www.googleapis.com/auth/spreadsheets":SHEET;
             Reply r=call(TOKEN+enc(unique)+":generateAccessToken","POST",boot,Map.of("scope",List.of(scope),"lifetime","600s"),null);
             upstream(r);
@@ -127,7 +157,7 @@ public class WorkspaceGoogleIdentityService {
     private static ApiException fail(HttpStatus status,String message){return new ApiException(status,message);}
     private static String enc(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
     private String email(UUID w){
-        if(!enabled||bootstrapFile.isBlank())throw fail(HttpStatus.SERVICE_UNAVAILABLE,"Workspace identity pilot not configured");
+        if(!pilotAvailable(w)||bootstrapFile.isBlank())throw fail(HttpStatus.SERVICE_UNAVAILABLE,"Workspace identity pilot not configured");
         try{return WorkspaceGoogleIdentityName.email(w,project);}catch(IllegalArgumentException e){throw fail(HttpStatus.SERVICE_UNAVAILABLE,"Invalid identity project configuration");}
     }
     private synchronized String bootstrapToken(){
@@ -181,28 +211,39 @@ public class WorkspaceGoogleIdentityService {
         }finally{slots.release();}
     }
     public Status status(UUID workspace){return guarded(workspace,()->{
-        if(!enabled)return new Status("DISABLED",null);
+        if(!pilotAvailable(workspace))return new Status("DISABLED",null);
         String email=email(workspace);
         return new Status(exists(workspace,email,bootstrapToken())?"CREATED":"NOT_CREATED",email);
     });}
+    /** Called inside an admitted operation. Only owners can create; existing credentials
+     * retain the caller's previously verified request/job authorization. No legacy fallback. */
+    private String resolveUniqueId(UUID workspace,String account,String token,boolean createIfMissing){
+        String unique=verifiedUniqueId(workspace,account,token);
+        if(unique!=null||!createIfMissing)return unique;
+        access.owner(workspace);
+        try(var lease=MaintenanceGate.tryEnter()){
+            if(lease==null)throw fail(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
+            if(!creation.tryAcquire())throw fail(HttpStatus.TOO_MANY_REQUESTS,"Another identity is being provisioned");
+            try{
+                unique=verifiedUniqueId(workspace,account,token);
+                if(unique!=null)return unique;
+                long now=System.nanoTime();
+                if(lastCreate!=0&&now-lastCreate<TimeUnit.SECONDS.toNanos(5))throw fail(HttpStatus.TOO_MANY_REQUESTS,"Provisioning rate limit; retry later");
+                lastCreate=now;
+                Reply r=call(IAM+project+"/serviceAccounts","POST",token,Map.of("accountId",WorkspaceGoogleIdentityName.accountId(workspace),"serviceAccount",Map.of("displayName","SocialHub Workspace","description",marker(workspace))),null);
+                if(r.code()!=200&&r.code()!=201&&r.code()!=409)throw fail(HttpStatus.SERVICE_UNAVAILABLE,"Google account creation failed (HTTP "+r.code()+")");
+                // Verify the account marker even after a concurrent creation/409.
+                return verifiedUniqueId(workspace,account,token);
+            }finally{creation.release();}
+        }
+    }
     public Status provision(UUID workspace){return guarded(workspace,()->{
         String email=email(workspace),token=bootstrapToken();
-        if(exists(workspace,email,token))return new Status("CREATED",email);
-        if(!creation.tryAcquire())throw fail(HttpStatus.TOO_MANY_REQUESTS,"Another identity is being provisioned");
-        try{
-            if(exists(workspace,email,token))return new Status("CREATED",email);
-            long now=System.nanoTime();
-            if(lastCreate!=0&&now-lastCreate<TimeUnit.SECONDS.toNanos(5))throw fail(HttpStatus.TOO_MANY_REQUESTS,"Provisioning rate limit; retry later");
-            lastCreate=now;
-            Reply r=call(IAM+project+"/serviceAccounts","POST",token,Map.of("accountId",WorkspaceGoogleIdentityName.accountId(workspace),"serviceAccount",Map.of("displayName","SocialHub Workspace","description",marker(workspace))),null);
-            if(r.code()!=200&&r.code()!=201&&r.code()!=409)throw fail(HttpStatus.SERVICE_UNAVAILABLE,"Google account creation failed (HTTP "+r.code()+")");
-            // IAM propagation may lag; do not recreate or fall back to another identity.
-            return new Status(exists(workspace,email,token)?"CREATED":"PROVISIONING",email);
-        }finally{creation.release();}
+        return new Status(resolveUniqueId(workspace,email,token,true)==null?"PROVISIONING":"CREATED",email);
     });}
     private String scopedToken(UUID w,String email,String scope){
         String boot=bootstrapToken();
-        String unique=verifiedUniqueId(w,email,boot);
+        String unique=resolveUniqueId(w,email,boot,automaticEnabled);
         if(unique==null)throw fail(HttpStatus.CONFLICT,"Create the Workspace identity first");
         Reply r=call(TOKEN+enc(unique)+":generateAccessToken","POST",boot,Map.of("scope",List.of(scope),"lifetime","600s"),null);
         upstream(r);String token=json(r).path("accessToken").asText();

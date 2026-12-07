@@ -812,7 +812,7 @@ public class GroupSheetQuickPlanController {
 
     private String oauthToken(UUID workspace, boolean write) {
         Objects.requireNonNull(workspace, "Workspace required");
-        if (identities.mediaTestEnabled()) return identities.workspaceSheetToken(workspace, write);
+        if (identities.workspaceIdentityEnabled(workspace)) return identities.workspaceSheetToken(workspace, write);
         try {
             GoogleCredentials credentials = GoogleCredentials.getApplicationDefault().createScoped(List.of(SCOPE));
             credentials.refreshIfExpired();

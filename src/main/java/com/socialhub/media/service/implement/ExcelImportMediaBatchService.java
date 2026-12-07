@@ -208,6 +208,7 @@ public class ExcelImportMediaBatchService {
                         url = sourceUrl.trim();
                         resultStatus = "REUSED";
                     } else {
+                        googleDrive.requireLegacyAllowed(workspaceId);
                         url = urlCache.get(sourceUrl);
                         if (url == null) {
                             List<String> existing = mediaRepository.findUploadedUrlsBySourceUrl(

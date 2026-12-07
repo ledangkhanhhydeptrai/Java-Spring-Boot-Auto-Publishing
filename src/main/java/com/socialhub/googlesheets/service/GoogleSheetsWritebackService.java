@@ -911,7 +911,7 @@ public class GoogleSheetsWritebackService {
 
     private synchronized String oauthToken(UUID workspace, boolean write) {
         Objects.requireNonNull(workspace, "Workspace required");
-        if (identities.mediaTestEnabled()) return identities.workspaceSheetToken(workspace, write);
+        if (identities.workspaceIdentityEnabled(workspace)) return identities.workspaceSheetToken(workspace, write);
         try {
             if (cachedCredentials == null) cachedCredentials = GoogleCredentials.getApplicationDefault()
                     .createScoped(List.of(SHEETS_SCOPE));

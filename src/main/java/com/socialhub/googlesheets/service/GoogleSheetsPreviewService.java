@@ -209,7 +209,7 @@ public class GoogleSheetsPreviewService {
 
     private String readToken(UUID workspace) {
         java.util.Objects.requireNonNull(workspace, "Workspace required");
-        if (identities.mediaTestEnabled()) return identities.workspaceSheetToken(workspace, false);
+        if (identities.workspaceIdentityEnabled(workspace)) return identities.workspaceSheetToken(workspace, false);
         try {
             GoogleCredentials credentials = GoogleCredentials.getApplicationDefault()
                     .createScoped(List.of(READONLY_SCOPE));

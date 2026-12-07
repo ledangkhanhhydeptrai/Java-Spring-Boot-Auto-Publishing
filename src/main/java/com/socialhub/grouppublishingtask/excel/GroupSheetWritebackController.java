@@ -300,7 +300,7 @@ public class GroupSheetWritebackController {
 
     private String oauthToken(UUID workspace, boolean write) {
         java.util.Objects.requireNonNull(workspace, "Workspace required");
-        if (identities.mediaTestEnabled()) return identities.workspaceSheetToken(workspace, write);
+        if (identities.workspaceIdentityEnabled(workspace)) return identities.workspaceSheetToken(workspace, write);
         try {
             GoogleCredentials c = GoogleCredentials.getApplicationDefault().createScoped(List.of(SCOPE));
             c.refreshIfExpired();

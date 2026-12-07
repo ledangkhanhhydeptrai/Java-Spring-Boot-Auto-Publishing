@@ -37,9 +37,9 @@ public class DriveMediaCenterService {
     @Value("${app.media.drive-center.max-total-mb:250}") private int maxTotal;
     public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db,DriveRootRegistry registry,WorkspaceGoogleIdentityService identities){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;this.registry=registry;this.identities=identities;}
     private GoogleDriveMediaClient client(UUID workspace){
-        return identities.mediaTestEnabled()?drive.withWorkspaceToken(()->identities.workspaceDriveToken(workspace)):drive;
+        return identities.workspaceIdentityEnabled(workspace)?drive.withWorkspaceToken(()->identities.workspaceDriveToken(workspace)):drive;
     }
-    boolean isolatedMediaTest(){return identities.mediaTestEnabled();}
+    boolean workspaceIdentityMode(UUID workspace){return identities.workspaceIdentityEnabled(workspace);}
     private boolean readable(GoogleDriveMediaClient client,String id,String key){
         var info=client.get(id,key);
         return id.equals(info.id())&&!info.trashed()&&!"application/vnd.google-apps.shortcut".equals(info.mime())&&(DriveMediaPlan.FOLDER.equals(info.mime())||info.downloadable());
@@ -72,7 +72,7 @@ public class DriveMediaCenterService {
             for(String raw:cell.split("\\R")) if(!raw.isBlank()){
                 var src=DriveMediaPlan.parse(raw.strip());
                 if(src.id()!=null){
-                    if(!(isolatedMediaTest()?readable(client(workspace),src.id(),src.key()):DriveFolderGrant.allowed(src.id(),src.key(),grants.allowed(),grants.denied(),client(workspace)::lineage)))
+                    if(!(workspaceIdentityMode(workspace)?readable(client(workspace),src.id(),src.key()):DriveFolderGrant.allowed(src.id(),src.key(),grants.allowed(),grants.denied(),client(workspace)::lineage)))
                         throw new ApiException(HttpStatus.FORBIDDEN,"Drive source is outside the verified Workspace folder");
                     authorized.add(src.id());
                 }
@@ -81,7 +81,7 @@ public class DriveMediaCenterService {
         return Set.copyOf(authorized);
     }
     private DriveMediaPlan.Plan scopedPlan(UUID workspace,Cells cells,DriveMediaPlan.Limits bounds){
-        var grants=isolatedMediaTest()?new DriveRootRegistry.Grants(Set.of(),Set.of()):registry.grants(workspace);
+        var grants=workspaceIdentityMode(workspace)?new DriveRootRegistry.Grants(Set.of(),Set.of()):registry.grants(workspace);
         Set<String> authorized=authorizedRoots(workspace,grants,cells);
         var scopedClient=client(workspace);
         // Never walk a child explicitly reserved/revoked even inside an otherwise authorized folder.
@@ -103,7 +103,7 @@ public class DriveMediaCenterService {
     private void verifyAssetGrant(UUID workspace,DriveMediaPlan.Asset asset){
         if(asset.driveId()==null)return;
         var src=DriveMediaPlan.parse(asset.sourceUrl());
-        if(isolatedMediaTest()){
+        if(workspaceIdentityMode(workspace)){
             var c=client(workspace);
             if(!readable(c,src.id(),src.key())||!readable(c,asset.driveId(),asset.resourceKey())||
                !DriveFolderGrant.memberOf(asset.driveId(),asset.resourceKey(),src.id(),Set.of(),c::lineage))
@@ -120,7 +120,7 @@ public class DriveMediaCenterService {
         authorize(workspace);
         var src=DriveMediaPlan.parse(url);
         if(src.id()==null)throw new IllegalArgumentException("Drive URL required");
-        if(isolatedMediaTest()){
+        if(workspaceIdentityMode(workspace)){
             try{return readable(client(workspace),src.id(),src.key());}
             catch(ApiException e){if(e.status==HttpStatus.FORBIDDEN)return false;throw e;}
         }
@@ -130,7 +130,7 @@ public class DriveMediaCenterService {
     /** Verify workspace approval without treating a submitted URL as authorization. */
     public void requireApprovedSources(UUID workspace,String first,String second){
         authorize(workspace);
-        authorizedRoots(workspace,isolatedMediaTest()?new DriveRootRegistry.Grants(Set.of(),Set.of()):registry.grants(workspace),new Cells(first,second));
+        authorizedRoots(workspace,workspaceIdentityMode(workspace)?new DriveRootRegistry.Grants(Set.of(),Set.of()):registry.grants(workspace),new Cells(first,second));
     }
     public Result direct(UUID workspace,Request req,boolean convert) {
         authorize(workspace); if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
