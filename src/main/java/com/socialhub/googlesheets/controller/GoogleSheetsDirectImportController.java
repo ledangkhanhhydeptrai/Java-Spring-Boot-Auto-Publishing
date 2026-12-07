@@ -39,6 +39,12 @@ import java.util.regex.Pattern;
 public class GoogleSheetsDirectImportController {
     private static final int MAX_ROW = 2000, MAX_BATCH = 50, MAX_CELL = 32767;
     private static final int MAX_CHARS = 4_000_000;
+    private static final long APPROVAL_REUSE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    private static final org.slf4j.Logger log =
+            org.slf4j.LoggerFactory.getLogger(GoogleSheetsDirectImportController.class);
+    private static long elapsedMs(long started) {
+        return java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+    }
     private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,200})(?:[/\\?#].*)?$");
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
     private final AccessService access;
@@ -90,8 +96,12 @@ public class GoogleSheetsDirectImportController {
         if (!slots.tryAcquire()) throw busy();
         try (var lease = MaintenanceGate.tryEnter()) {
             if (lease == null) throw maintenance();
+            long started = System.nanoTime();
             Snapshot snapshot = read(workspaceId, input); // re-read the real Sheet; never trust client-submitted cells
-            return transaction.execute(status -> {
+            log.info("[SHEET IMPORT PERF] stage=read workspace={} rows={} ms={}",
+                    workspaceId, snapshot.rows().size(), elapsedMs(started));
+            long transactionStarted = System.nanoTime();
+            ExcelImportDto.View imported = transaction.execute(status -> {
                 access.admin(workspaceId);
                 Boolean lock = db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))",
                         Boolean.class, "sheet-draft:" + workspaceId);
@@ -101,20 +111,30 @@ public class GoogleSheetsDirectImportController {
                     throw conflict("Connected Threads accounts changed; preview again");
                 if (independent(workspaceId,input.sheetId(),input.tab(),input.url()) != input.threadsIsolated())
                     throw conflict("Sheet mode changed; preview again");
+                long planStarted = System.nanoTime();
                 Plan plan = plan(workspaceId, input, snapshot);
                 Preview preview = plan.preview();
+                log.info("[SHEET IMPORT PERF] stage=plan workspace={} eligible={} driveRows={} ms={}",
+                        workspaceId, preview.eligible(), preview.driveRows(), elapsedMs(planStarted));
                 if (!preview.fingerprint().equals(request.fingerprint()))
                     throw conflict("Sheet or import eligibility changed; preview again");
                 if (preview.blocked() > 0 || preview.eligible() == 0)
                     throw conflict("No eligible draft import; review blocked rows");
                 if (preview.driveRows() > 0 && drive.beginThreadsImport(workspaceId) == null)
                     throw conflict("Persistent Drive mapping is required");
+                long workbookStarted = System.nanoTime();
                 MultipartFile file = workbook(input, snapshot.header(), plan.selected());
+                log.info("[SHEET IMPORT PERF] stage=workbook workspace={} ms={}",
+                        workspaceId, elapsedMs(workbookStarted));
                 // No controller auto-plan or mock-start: only the transactional draft service.
+                long importStarted = System.nanoTime();
                 ExcelImportDto.View result = importer.importExcel(workspaceId, file, input.account(), input.time());
+                log.info("[SHEET IMPORT PERF] stage=import workspace={} imported={} ms={}",
+                        workspaceId, result.importedRows(), elapsedMs(importStarted));
                 if (!Objects.equals(result.importedRows(), preview.eligible()) || !Objects.equals(result.skippedRows(), 0))
                     throw conflict("Import eligibility changed; transaction rolled back");
                 // Fail closed if a binding disappeared and legacy import tried to retain an unconverted Drive URL.
+                long bindingStarted = System.nanoTime();
                 for (var row : plan.selected()) {
                     String first = row.cells().get(3), second = row.cells().get(4);
                     if (!DriveMediaCenterService.containsDrive(first,second)) continue;
@@ -132,8 +152,13 @@ public class GoogleSheetsDirectImportController {
                     if (!Boolean.TRUE.equals(mapped))
                         throw conflict("Persistent media binding missing; transaction rolled back");
                 }
+                log.info("[SHEET IMPORT PERF] stage=binding-audit workspace={} ms={}",
+                        workspaceId, elapsedMs(bindingStarted));
                 return result;
             });
+            log.info("[SHEET IMPORT PERF] stage=complete workspace={} transactionMs={} totalMs={}",
+                    workspaceId, elapsedMs(transactionStarted), elapsedMs(started));
+            return imported;
         } finally { slots.release(); }
     }
 
@@ -196,9 +221,10 @@ public class GoogleSheetsDirectImportController {
         Set<Integer> seen = new HashSet<>(); int chars = 0;
         int last = Math.min(input.to(), bounds.rowCount());
         // Scan every bounded block, including empty gaps; do not mistake a short block for EOF.
-        for (int first = input.from(); first <= last; first += 200) {
-            int end = Math.min(last, first + 199);
-            var rows = sheets.preview(workspace, new GoogleSheetsDto.PreviewRequest(input.url(), prefix + "A" + first + ":" + lastColumn + end));
+        int block = GoogleSheetsPreviewService.DIRECT_IMPORT_SCAN_ROWS;
+        for (int first = input.from(); first <= last; first += block) {
+            int end = Math.min(last, first + block - 1);
+            var rows = sheets.directImportScan(workspace, new GoogleSheetsDto.PreviewRequest(input.url(), prefix + "A" + first + ":" + lastColumn + end));
             if (!input.sheetId().equals(rows.spreadsheetId()) || rows.returnedRows() != rows.rows().size())
                 throw bad("Unexpected Sheet response");
             for (var row : rows.rows()) {
@@ -220,6 +246,8 @@ public class GoogleSheetsDirectImportController {
         var selected = new ArrayList<GoogleSheetsDto.SheetRow>();
         var findings = new ArrayList<Finding>();
         Set<String> contentSeen = new HashSet<>();
+        // Successful approvals only, confined to this planning call (preview or confirm).
+        Map<List<String>,Long> approvedSources = new HashMap<>();
         int skipped = 0, blocked = 0, driveRows = 0;
         for (var row : snapshot.rows()) {
             if (selected.size() >= MAX_BATCH) break;
@@ -256,7 +284,13 @@ public class GoogleSheetsDirectImportController {
                 if (hasDrive) {
                     if (drive.beginThreadsImport(workspace) == null)
                         throw new IllegalArgumentException("Chưa bật Persistent Mapping");
-                    drive.requireApprovedSources(workspace,c.get(3),c.get(4));
+                    List<String> sources = List.of(c.get(3), c.get(4));
+                    long now = System.nanoTime();
+                    Long checkedAt = approvedSources.get(sources);
+                    if (checkedAt == null || now - checkedAt >= APPROVAL_REUSE_NANOS) {
+                        drive.requireApprovedSources(workspace,c.get(3),c.get(4));
+                        approvedSources.put(sources, now);
+                    }
                 }
             } catch (IllegalArgumentException ex) {
                 blocked++; findings.add(finding(n,body,"BLOCKED","Media không hợp lệ, nguồn Drive chưa được duyệt hoặc Mapping chưa bật")); continue;

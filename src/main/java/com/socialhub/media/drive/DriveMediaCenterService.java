@@ -198,12 +198,31 @@ public class DriveMediaCenterService {
     public final class ThreadsImportSession {
         private final UUID workspace;
         private int sources,assets;
+        // Exact source URL, same workspace, same authenticated import only.
+        // Short reuse window bounds stale Drive metadata; a new import starts empty.
+        private final Map<String, VerifiedImportSource> sourcePlans = new HashMap<>();
         private ThreadsImportSession(UUID workspace){this.workspace=workspace;}
+        private VerifiedImportSource sourcePlan(String source) {
+            long now = System.nanoTime();
+            var cached = sourcePlans.get(source);
+            if (cached != null && now - cached.checkedAtNanos() < IMPORT_REUSE_NANOS)
+                return cached;
+            var plan = scopedPlan(workspace, new Cells(source, ""),
+                    new DriveMediaPlan.Limits(Math.min(maxFiles,20),maxEntries,maxDepth,
+                            maxImage*1048576L,maxVideo*1048576L,maxTotal*1048576L));
+            var fresh = new VerifiedImportSource(plan, now, new HashMap<>());
+            sourcePlans.put(source, fresh);
+            return fresh;
+        }
         public List<DriveThreadsImportRules.Asset> resolve(String first,String second,String type){
             return resolveThreadsImport(this,first,second,type);
         }
     }
-    /** Resolve each original D/E source in order. All files must have a current, verified receipt.
+    private static final long IMPORT_REUSE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    private record VerifiedImportSource(DriveMediaPlan.Plan plan, long checkedAtNanos,
+                                        Map<String,String> verifiedUrls) {}
+
+    /** Resolve each original D/E source in order. All files must have a verified receipt.
         No downloads/uploads, no batch mutation. Folder expansion is bounded by the existing Threads limit. */
     private List<DriveThreadsImportRules.Asset> resolveThreadsImport(ThreadsImportSession session,String first,String second,String explicitType){
         UUID workspace=session.workspace;
@@ -220,8 +239,8 @@ public class DriveMediaCenterService {
                     // Do not silently accept an unbounded synchronous import requiring thousands of provider calls.
                     if(++session.sources>200)throw new ApiException(HttpStatus.BAD_REQUEST,"Mapped Threads import pilot supports at most 200 source links per file; transaction not imported");
                     if(++ordinal>20)throw new IllegalArgumentException("Threads supports at most 20 media sources");
-                    var plan=scopedPlan(workspace,new Cells(source,""),
-                        new DriveMediaPlan.Limits(Math.min(maxFiles,20),maxEntries,maxDepth,maxImage*1048576L,maxVideo*1048576L,maxTotal*1048576L));
+                    var resolvedSource = session.sourcePlan(source);
+                    var plan = resolvedSource.plan();
                     if(!plan.ignored().isEmpty())throw new IllegalArgumentException("Folder contains unsupported entries; review before import");
                     totalBytes=Math.addExact(totalBytes,plan.bytes());
                     if(totalBytes>maxTotal*1048576L)throw new IllegalArgumentException("Total media bytes exceed configured limit");
@@ -229,7 +248,20 @@ public class DriveMediaCenterService {
                         if(++session.assets>400)throw new ApiException(HttpStatus.BAD_REQUEST,"Mapped Threads import pilot supports at most 400 media per file; transaction not imported");
                         String key=a.driveId()==null?null:DriveMediaPlan.assetKey(workspace,a);
                         if(!unique.add(key==null?"url:"+a.publicUrl():key))throw new IllegalArgumentException("Duplicate media in one Threads post");
-                        String url=key==null?a.publicUrl():lookupMapping(workspace,a);
+                        String url;
+                        if (key == null) {
+                            url = a.publicUrl();
+                        } else {
+                            // Only reuse successful lookups from a recent verification of this exact source.
+                            // Do not share cache across workspaces, users, imports or source aliases.
+                            var verified = resolvedSource.verifiedUrls();
+                            boolean recent = System.nanoTime() - resolvedSource.checkedAtNanos() < IMPORT_REUSE_NANOS;
+                            url = recent ? verified.get(key) : null;
+                            if (url == null) {
+                                url = lookupMapping(workspace, a);
+                                if (url != null && recent) verified.put(key, url);
+                            }
+                        }
                         if(url==null)throw new ApiException(HttpStatus.CONFLICT,"Convert all Drive media in Preview before importing Threads");
                         out.add(new DriveThreadsImportRules.Asset(source,url,a.type(),key,ordinal));
                         if(out.size()>20)throw new IllegalArgumentException("Threads supports at most 20 media");

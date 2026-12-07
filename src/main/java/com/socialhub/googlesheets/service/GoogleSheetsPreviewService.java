@@ -35,6 +35,8 @@ public class GoogleSheetsPreviewService {
             "^(?:(?:'[^'\\r\\n]{1,80}'|[A-Za-z0-9 _-]{1,80})!)?" +
                     "([A-Za-z]{1,2})([1-9][0-9]{0,5}):([A-Za-z]{1,2})([1-9][0-9]{0,5})$");
     private static final int MAX_ROWS = 200;
+    // Internal direct-import scan only. The interactive preview API remains capped at 200.
+    public static final int DIRECT_IMPORT_SCAN_ROWS = 500;
     private static final int MAX_COLUMNS = 26;
 
     private final HttpClient http = HttpClient.newBuilder()
@@ -50,6 +52,16 @@ public class GoogleSheetsPreviewService {
     }
 
     public GoogleSheetsDto.Preview preview(UUID workspace, GoogleSheetsDto.PreviewRequest request) {
+        return readValues(workspace, request, MAX_ROWS, MAX_COLUMNS);
+    }
+
+    /** Server-side import reader only; never exposed as an expanded interactive preview. */
+    public GoogleSheetsDto.Preview directImportScan(UUID workspace, GoogleSheetsDto.PreviewRequest request) {
+        return readValues(workspace, request, DIRECT_IMPORT_SCAN_ROWS, 13);
+    }
+
+    private GoogleSheetsDto.Preview readValues(UUID workspace, GoogleSheetsDto.PreviewRequest request,
+                                              int maxRows, int maxColumns) {
         String spreadsheetId = spreadsheetId(request.spreadsheetUrl());
         String range = request.range() == null || request.range().isBlank()
                 ? "A1:H30" : request.range().trim();
@@ -62,10 +74,12 @@ public class GoogleSheetsPreviewService {
         int endCol = col(match.group(3));
         int startRow = Integer.parseInt(match.group(2));
         int endRow = Integer.parseInt(match.group(4));
-        if (endRow < startRow || endRow - startRow + 1 > MAX_ROWS ||
-                endCol < startCol || endCol > MAX_COLUMNS) {
+        if (endRow < startRow || endRow - startRow + 1 > maxRows ||
+                endCol < startCol || endCol > maxColumns) {
             throw new ApiException(HttpStatus.BAD_REQUEST,
-                    "Preview supports at most 200 rows and columns A..Z per request");
+                    maxRows == MAX_ROWS
+                            ? "Preview supports at most 200 rows and columns A..Z per request"
+                            : "Direct import scan supports at most 500 rows and columns A..M per request");
         }
 
         String token = readToken(workspace);
