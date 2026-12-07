@@ -389,6 +389,58 @@ public class ThreadsSheetAutoService {
         update(r, "RUNNING", "Đã tạo " + confirmed.created() + " job trong đợt; " + confirmed.blocked() + " dòng bị chặn lịch. Worker chỉ gửi job của tab này khi đến giờ.");
     }
 
+    // Read-only diagnostics scoped to the current connection/workspace.
+    // Counts are not eligibility promises: all existing publishing gates remain in force.
+    public record Readiness(long linkedPosts, long draft, long approvedReady, long notApproved,
+                            long dateMismatch, long stagedRows, boolean workerConfigured, String summary) {}
+
+    // Does not sync, approve, create jobs or publish. Uses the latest persisted Sheet snapshot.
+    public Readiness preflight(UUID workspaceId, String url) {
+        access.admin(workspaceId);
+        return readiness(workspaceId, resolve(workspaceId, url));
+    }
+
+    private Readiness readiness(UUID workspaceId, UUID connectionId) {
+        var counts = db.query("""
+                SELECT count(DISTINCT p.id),
+                       count(DISTINCT p.id) FILTER (WHERE p.status='DRAFT'),
+                       count(DISTINCT p.id) FILTER (WHERE p.status IN ('READY','SCHEDULED')
+                           AND p.approval_status='APPROVED'),
+                       count(DISTINCT p.id) FILTER (WHERE p.approval_status IS DISTINCT FROM 'APPROVED')
+                FROM google_sheet_import_links l
+                JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
+                JOIN excel_import_rows er ON er.import_id=e.id
+                JOIN posts p ON p.id=er.post_id AND p.workspace_id=e.workspace_id
+                WHERE l.workspace_id=? AND l.connection_id=? AND l.enabled
+                """, (rs, i) -> new long[]{rs.getLong(1),rs.getLong(2),rs.getLong(3),rs.getLong(4)},
+                workspaceId, connectionId).getFirst();
+        var pairs = db.query("""
+                SELECT DISTINCT p.id,s.source_publish_date,er.source_publish_date,e.publish_time
+                FROM google_sheet_import_links l
+                JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
+                JOIN excel_import_rows er ON er.import_id=e.id
+                JOIN posts p ON p.id=er.post_id AND p.workspace_id=e.workspace_id
+                JOIN google_sheet_staged_rows s ON s.connection_id=l.connection_id
+                    AND s.present_in_sheet AND s.content=p.content
+                WHERE l.workspace_id=? AND l.connection_id=? AND l.enabled
+                """, (rs, i) -> new DateCheck(rs.getObject(1, UUID.class), rs.getString(2),
+                rs.getObject(3, LocalDate.class), rs.getObject(4, LocalTime.class)),
+                workspaceId, connectionId);
+        long mismatched = pairs.stream().filter(p -> !dateMatches(p.sheetDate(), p.importedDate(), p.time()))
+                .map(DateCheck::post).distinct().count();
+        Long stagedRows = db.queryForObject("""
+                SELECT count(*) FROM google_sheet_staged_rows
+                WHERE connection_id=? AND present_in_sheet
+                """, Long.class, connectionId);
+        String summary = "Post liên kết: " + counts[0] + "; DRAFT: " + counts[1]
+                + "; READY/SCHEDULED + APPROVED: " + counts[2] + "; chưa APPROVED: " + counts[3]
+                + "; Post có ngày F không khớp hoặc thiếu: " + mismatched + ".";
+        return new Readiness(counts[0], counts[1], counts[2], counts[3], mismatched,
+                Objects.requireNonNull(stagedRows), configured, summary);
+    }
+
+    private record DateCheck(UUID post, String sheetDate, LocalDate importedDate, LocalTime time) {}
+
     private record AccountLoad(UUID account, long existing) {
     }
 
@@ -417,13 +469,17 @@ public class ThreadsSheetAutoService {
     }
 
     private static boolean dateMatches(Candidate c) {
-        if (c.importedDate() == null || c.time() == null || c.date() == null) return false;
-        String[] parts = c.date().trim().split("[ T]", 2);
+        return dateMatches(c.date(), c.importedDate(), c.time());
+    }
+
+    private static boolean dateMatches(String date, LocalDate importedDate, LocalTime time) {
+        if (importedDate == null || time == null || date == null) return false;
+        String[] parts = date.trim().split("[ T]", 2);
         for (String format : List.of("d/M/uuuu", "d-M-uuuu", "uuuu-MM-dd"))
             try {
                 LocalDate d = LocalDate.parse(parts[0], DateTimeFormatter.ofPattern(format).withResolverStyle(ResolverStyle.STRICT));
-                if (!d.equals(c.importedDate())) return false;
-                return parts.length == 1 || LocalTime.parse(parts[1], DateTimeFormatter.ofPattern("H:mm[:ss]").withResolverStyle(ResolverStyle.STRICT)).equals(c.time());
+                if (!d.equals(importedDate)) return false;
+                return parts.length == 1 || LocalTime.parse(parts[1], DateTimeFormatter.ofPattern("H:mm[:ss]").withResolverStyle(ResolverStyle.STRICT)).equals(time);
             } catch (DateTimeException ignored) {
             }
         return false;
