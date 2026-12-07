@@ -29,6 +29,8 @@ import java.util.regex.Pattern;
 @RestController
 @RequestMapping("/api/workspaces/{workspaceId}/fanpage/sheet-preparation")
 public class FanpageSheetBatchPreparationController {
+    @org.springframework.beans.factory.annotation.Value("${app.facebook.sheet-run.source-target:}")
+    private String sourceTarget;
     @org.springframework.beans.factory.annotation.Value("${app.facebook.sheet-run.multi-media-live-enabled:false}") private boolean multiMediaLive;
     private final AccessService access;
     private final JdbcTemplate db;
@@ -139,7 +141,8 @@ public class FanpageSheetBatchPreparationController {
                        AND sibling.tab_gid=c.tab_gid AND sibling.threads_isolated
                       WHERE c.id=? AND c.workspace_id=p.workspace_id AND NOT c.threads_isolated))
                 """, String.class, workspaceId, cid));
-        var selected = FanpageSheetBatchRows.select(all, pages, existing,typeColumn,multiMediaLive);
+        var selected = FanpageSheetBatchRows.select(all, pages, existing,typeColumn,multiMediaLive,
+                FanpageSheetBatchRows.configuredTarget(sourceTarget,workspaceId,cid));
         int eligible = selected.groups().values().stream().mapToInt(List::size).sum();
         List<Imported> results = new ArrayList<>();
         int preparedRows = 0;

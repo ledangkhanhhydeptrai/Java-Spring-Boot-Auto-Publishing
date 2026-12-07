@@ -33,6 +33,8 @@ import java.util.regex.Pattern;
 @RestController
 @RequestMapping("/api/workspaces/{workspaceId}/fanpage/pilot-control")
 public class FanpagePilotControlController {
+    @org.springframework.beans.factory.annotation.Value("${app.facebook.sheet-run.source-target:}")
+    private String sourceTarget;
     private final JdbcTemplate db;
     private final AccessService access;
     private final UUID pilot;
@@ -537,13 +539,13 @@ public class FanpagePilotControlController {
                 (rs, i) -> new FanpageSheetBatchRows.Page(rs.getObject(1, UUID.class), rs.getString(2)), workspace);
         for (var job : jobs) {
             var sourceRow = cells.get(job.row());
-            String topic = FanpageSheetBatchRows.topic(FanpageSheetBatchRows.cell(sourceRow, 2));
             if (!com.socialhub.googlesheets.service.SheetPlatformStatus.fanpageEligible(FanpageSheetBatchRows.cell(sourceRow,6), FanpageSheetBatchRows.cell(sourceRow,7), FanpageSheetBatchRows.cell(sourceRow,8), FanpageSheetBatchRows.cell(sourceRow,11)))
                 throw blocked("Dòng đã có link Facebook hoặc trạng thái không rõ; cần đối soát.");
             var typedRefs=db.query("SELECT source_url,public_url,media_type FROM post_media WHERE post_id=(SELECT post_id FROM publishing_jobs WHERE id=?) ORDER BY display_order,id",
                 (rs,i)->new String[]{rs.getString(1),rs.getString(2),rs.getString(3)},job.id());
             if (!FanpageSheetBatchRows.matchesMedia(cells.get(1), sourceRow, typedRefs)) throw blocked("Loại media không khớp tại dòng "+job.row());
-            var targets = pages.stream().filter(p -> FanpageSheetBatchRows.norm(p.name()).equals(topic)).toList();
+            var targets = FanpageSheetBatchRows.matchingPages(pages,FanpageSheetBatchRows.cell(sourceRow,2),
+                    FanpageSheetBatchRows.configuredTarget(sourceTarget,workspace,connection));
             if (targets.size() != 1 || !targets.getFirst().id().equals(job.accountId()))
                 throw blocked("Topic hoặc trạng thái G không khớp tại dòng " + job.row() + "; không bắt đầu.");
             var refs = db.query("SELECT source_url,public_url FROM post_media WHERE post_id=(SELECT post_id FROM publishing_jobs WHERE id=?) ORDER BY display_order,id",

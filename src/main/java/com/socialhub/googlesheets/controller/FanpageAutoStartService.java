@@ -31,6 +31,8 @@ import java.util.regex.Pattern;
  */
 @Service
 public class FanpageAutoStartService {
+    @org.springframework.beans.factory.annotation.Value("${app.facebook.sheet-run.source-target:}")
+    private String sourceTarget;
     private static final int LIMIT = 10000;
     private static final ZoneId VN = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
@@ -601,9 +603,12 @@ public class FanpageAutoStartService {
                 throw blocked("Dòng " + sheetRow + " không có ánh xạ nguồn duy nhất.");
             Source a = source.getFirst();
             String topic = FanpageSheetBatchRows.topic(FanpageSheetBatchRows.cell(v, 2));
-            var targets = accounts.stream().filter(x -> FanpageSheetBatchRows.norm(x.name()).equals(topic)).toList();
+            var targets = FanpageSheetBatchRows.matchingPages(accounts,FanpageSheetBatchRows.cell(v,2),
+                    FanpageSheetBatchRows.configuredTarget(sourceTarget,t.workspace(),connection));
             if (!a.postId().equals(row.postId()) || !a.account().equals(plan.socialAccountId()) || targets.size() != 1 || !targets.getFirst().id().equals(a.account())
-                    || !Objects.equals(a.content(), FanpageSheetBatchRows.cell(v, 1)) || !FanpageSheetBatchRows.topic(Objects.toString(a.topic(), "")).equals(topic)
+                    || !Objects.equals(a.content(), FanpageSheetBatchRows.cell(v, 1)) || !(FanpageSheetBatchRows.configuredTarget(sourceTarget,t.workspace(),connection)==null
+                        ? FanpageSheetBatchRows.topic(Objects.toString(a.topic(), "")).equals(topic)
+                        : Objects.toString(a.topic(), "").trim().equals(FanpageSheetBatchRows.cell(v,2)))
                     || !com.socialhub.googlesheets.service.SheetPlatformStatus.fanpageEligible(FanpageSheetBatchRows.cell(v,6), FanpageSheetBatchRows.cell(v,7), FanpageSheetBatchRows.cell(v,8), FanpageSheetBatchRows.cell(v,11))
                     || !com.socialhub.googlesheets.service.SheetPlatformStatus.fanpageEligible(a.sourceStatus(), a.sourceUrl(), "", "") || !Set.of("IMPORTED", "AUTO_BLOCKED").contains(a.processingStatus()))
                 throw blocked("Dòng " + sheetRow + " đã thay đổi nội dung, Topic, trạng thái hoặc link.");

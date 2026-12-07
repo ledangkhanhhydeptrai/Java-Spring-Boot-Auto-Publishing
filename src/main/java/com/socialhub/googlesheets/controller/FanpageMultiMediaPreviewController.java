@@ -19,6 +19,8 @@ import java.util.concurrent.locks.ReentrantLock;
 @RestController
 @RequestMapping("/api/workspaces/{workspaceId}/fanpage/multi-media")
 public class FanpageMultiMediaPreviewController {
+    @org.springframework.beans.factory.annotation.Value("${app.facebook.sheet-run.source-target:}")
+    private String sourceTarget;
     private final AccessService access;
     private final JdbcTemplate db;
     private final GoogleSheetsPreviewService sheets;
@@ -80,13 +82,14 @@ public class FanpageMultiMediaPreviewController {
         access.admin(workspaceId);
         if(!enabled || row<2 || row>10001 || !FanpageSheetBatchRows.header(header)) throw bad("Invalid or disabled Fanpage media source");
         try {
-            String content=FanpageSheetBatchRows.cell(cells,1), topic=FanpageSheetBatchRows.topic(FanpageSheetBatchRows.cell(cells,2));
+            String content=FanpageSheetBatchRows.cell(cells,1);
             String f=FanpageSheetBatchRows.cell(cells,5);
             if(!FanpageSheetBatchRows.dateValid(f)) throw bad("Invalid Sheet date");
             if(!SheetPlatformStatus.fanpageEligible(FanpageSheetBatchRows.cell(cells,6),FanpageSheetBatchRows.cell(cells,7),FanpageSheetBatchRows.cell(cells,8),FanpageSheetBatchRows.cell(cells,11))) throw bad("Row is not eligible for Fanpage preview");
             var accounts=db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='FACEBOOK_PAGE' AND status='CONNECTED'",
                     (r,n)->new FanpageSheetBatchRows.Page(r.getObject(1,UUID.class),r.getString(2)),workspaceId);
-            var matching=accounts.stream().filter(a->FanpageSheetBatchRows.norm(a.name()).equals(topic)).toList();
+            var matching=FanpageSheetBatchRows.matchingPages(accounts,FanpageSheetBatchRows.cell(cells,2),
+                    FanpageSheetBatchRows.configuredTarget(sourceTarget,workspaceId,connectionId));
             if(matching.size()!=1) throw bad("Topic does not identify one connected Fanpage");
             String first=FanpageSheetBatchRows.cell(cells,3), second=FanpageSheetBatchRows.cell(cells,4);
             List<DriveMediaPlan.Asset> assets=List.of(); String sourceHash=DriveMediaPlan.sha256(""); long bytes=0; int ignored=0;

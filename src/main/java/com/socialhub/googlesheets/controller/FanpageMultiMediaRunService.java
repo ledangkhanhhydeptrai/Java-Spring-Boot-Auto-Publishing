@@ -26,6 +26,8 @@ import java.util.function.BooleanSupplier;
 /** The existing authorized Start orchestrator calls this service; it never calls Meta. */
 @Service
 public class FanpageMultiMediaRunService {
+    @org.springframework.beans.factory.annotation.Value("${app.facebook.sheet-run.source-target:}")
+    private String sourceTarget;
     private static final ZoneId VN=ZoneId.of("Asia/Ho_Chi_Minh");
     private static final int RUN_LIMIT=10000;
     private final JdbcTemplate db;
@@ -147,13 +149,13 @@ public class FanpageMultiMediaRunService {
               AND NOT (j.status='PENDING' AND EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id AND b.bulk_run_id=CAST(? AS uuid)))
             """,(rs,n)->rs.getObject(1,OffsetDateTime.class).toInstant(),account,start.atZone(VN).toLocalDate().minusDays(1).atStartOfDay(VN).toOffsetDateTime(),excludeRun));
     }
-    private void verifyLive(UUID w,Map<Integer,List<String>> live,List<LiveRow> rows){
+    private void verifyLive(UUID w,UUID c,Map<Integer,List<String>> live,List<LiveRow> rows){
         var pages=db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='FACEBOOK_PAGE' AND status='CONNECTED'",(rs,n)->new FanpageSheetBatchRows.Page(rs.getObject(1,UUID.class),rs.getString(2)),w);
         for(var row:rows){
             var source=live.get(row.row());
             if(source==null||!row.hash().equals(FanpageMediaSource.hash(live.get(1),source))||!SheetPlatformStatus.fanpageEligible(FanpageSheetBatchRows.cell(source,6),FanpageSheetBatchRows.cell(source,7),FanpageSheetBatchRows.cell(source,8),FanpageSheetBatchRows.cell(source,11)))throw blocked("Sheet content, media, date or status changed at row "+row.row());
-            String topic=FanpageSheetBatchRows.topic(FanpageSheetBatchRows.cell(source,2));
-            var targets=pages.stream().filter(a->FanpageSheetBatchRows.norm(a.name()).equals(topic)).toList();
+            var targets=FanpageSheetBatchRows.matchingPages(pages,FanpageSheetBatchRows.cell(source,2),
+                    FanpageSheetBatchRows.configuredTarget(sourceTarget,w,c));
             if(targets.size()!=1||!targets.getFirst().id().equals(row.account()))throw blocked("Page changed at row "+row.row());
         }
     }
@@ -164,7 +166,7 @@ public class FanpageMultiMediaRunService {
         var live=cells(w,c,url,prepared.stream().map(Prepared::row).toList());
         List<Parent> parents=new ArrayList<>();
         for(var item:prepared){var p=parent(w,c,item.id());if(p.row()!=item.row()||p.count()!=item.count())throw blocked("Prepared source changed");parents.add(p);}
-        verifyLive(w,live,parents.stream().map(p->new LiveRow(p.row(),p.account(),p.hash())).toList());
+        verifyLive(w,c,live,parents.stream().map(p->new LiveRow(p.row(),p.account(),p.hash())).toList());
         var policy=FanpageSchedulePolicy.read(db,w,c);
         Instant base=ZonedDateTime.now(VN).plusMinutes(21).truncatedTo(ChronoUnit.MINUTES).toInstant();
         Map<UUID,List<Instant>> used=new HashMap<>();List<UUID> result=new ArrayList<>();
@@ -215,7 +217,7 @@ public class FanpageMultiMediaRunService {
                AND j.processing_started_at IS NULL AND j.locked_until IS NULL AND j.next_retry_at IS NULL))
             """,Long.class,run,w,c));
         if(total<1||total>RUN_LIMIT||valid!=total||linked.isEmpty())throw blocked("Multi-media run contains invalid, attempted or missing parts");
-        verifyLive(w,cells(w,c,url,linked.stream().map(LiveRow::row).toList()),linked);
+        verifyLive(w,c,cells(w,c,url,linked.stream().map(LiveRow::row).toList()),linked);
     }
     /** Only a disabled existing run, only never-attempted pending parts, no changes to published jobs. */
     void repack(UUID w,UUID c,UUID run){
