@@ -66,7 +66,8 @@ public class SocialSheetWorkflowController {
                                      String previewToken) {
     }
 
-    public record StartRequest(String spreadsheetUrl, boolean confirmStart) {
+    public record StartRequest(String spreadsheetUrl, boolean confirmStart, List<UUID> expectedPageAccountIds) {
+        public StartRequest(String spreadsheetUrl,boolean confirmStart) {this(spreadsheetUrl,confirmStart,null);}
     }
 
     private static ApiException bad(String message) {
@@ -112,7 +113,7 @@ public class SocialSheetWorkflowController {
     public FanpageAutoStartService.Status fanpageStart(@PathVariable UUID workspaceId, @RequestBody StartRequest r) {
         access.admin(workspaceId);
         if (r == null || !r.confirmStart()) throw bad("confirmStart=true bắt buộc");
-        return autoStart.start(workspaceId, r.spreadsheetUrl());
+        return autoStart.start(workspaceId, r.spreadsheetUrl(),r.expectedPageAccountIds());
     }
 
     @PostMapping("/fanpage/auto-status")

@@ -44,6 +44,16 @@ public final class FanpageSheetRunScope {
         if (c == null || !Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM google_sheet_connections WHERE id=? AND workspace_id=? AND NOT threads_isolated)
                 """,Boolean.class,c,w))) return null;
+        // If explicit routing was authorized, reject any later links outside that selection.
+        if (Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections c JOIN fanpage_auto_start t
+                  ON t.workspace_id=c.workspace_id AND t.sheet_url=
+                    'https://docs.google.com/spreadsheets/d/'||c.spreadsheet_id||'/edit?gid='||c.tab_gid
+                  JOIN google_sheet_import_links l ON l.connection_id=c.id AND l.workspace_id=c.workspace_id AND l.enabled
+                  JOIN excel_imports e ON e.id=l.import_id AND e.workspace_id=l.workspace_id
+                  WHERE c.id=? AND c.workspace_id=? AND t.selected_page_ids<>''
+                    AND (e.social_account_id IS NULL OR NOT (e.social_account_id::text=ANY(string_to_array(t.selected_page_ids,',')))))
+                """,Boolean.class,c,w))) return null;
         if (!automatic(workspace, page)) {
             Scope fixed = parse(workspace, page);
             return fixed != null && fixed.workspace().equals(w) ? fixed : null;

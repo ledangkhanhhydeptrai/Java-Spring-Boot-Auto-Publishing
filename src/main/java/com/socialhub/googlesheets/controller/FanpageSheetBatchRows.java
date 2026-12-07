@@ -28,28 +28,21 @@ public final class FanpageSheetBatchRows {
         var matcher=NAME.matcher(value.trim());
         return value.startsWith("[")?(matcher.find()?norm(matcher.group(1)):""):norm(value);
     }
-    /** Optional admin-configured default for exactly one workspace and Sheet connection. */
-    static UUID configuredTarget(String config, UUID workspace, UUID connection) {
-        if (config == null || config.isBlank()) return null;
-        String[] parts = config.trim().split("/", -1);
-        if (parts.length != 3) throw new IllegalArgumentException("Invalid Fanpage source target scope");
-        UUID w = UUID.fromString(parts[0]);
-        UUID c = UUID.fromString(parts[1]);
-        UUID p = UUID.fromString(parts[2]);
-        return w.equals(workspace) && c.equals(connection) ? p : null;
-    }
-    static List<Page> matchingPages(List<Page> pages, String rawTopic, UUID target) {
-        String raw = Objects.toString(rawTopic, "").trim();
-        String key = topic(raw);
-        var named = pages.stream().filter(p -> norm(p.name()).equals(key)).toList();
-        if (target == null) return named;
-        var selected = pages.stream().filter(p -> p.id().equals(target)).toList();
-        if (selected.size() != 1 || raw.isBlank()) return List.of();
-        // Explicit row-level routing or a recognized page name must not conflict with the configured target.
-        if (raw.startsWith("[") || !named.isEmpty()) {
-            return named.size() == 1 && named.getFirst().id().equals(target) ? selected : List.of();
+    /** Explicit targets are stable for the lifetime of a Sheet. A row is never copied to every Page.
+     *  For unqualified content, use the physical row number, not the changing list of eligible rows.
+     *  An explicit [Page name] (or exact known Page name) must still identify exactly one selected Page. */
+    static List<Page> matchingPages(List<Page> pages, String rawTopic, int row, List<UUID> selected) {
+        String raw=Objects.toString(rawTopic, "").trim();
+        var named=pages.stream().filter(p->norm(p.name()).equals(topic(raw))).toList();
+        if(selected.isEmpty()) return named;
+        if(raw.isBlank() || row<2 || row>10001) return List.of();
+        Map<UUID,Page> connected=new HashMap<>();
+        for(Page page:pages) connected.put(page.id(),page);
+        if(!connected.keySet().containsAll(selected)) return List.of();
+        if(raw.startsWith("[") || !named.isEmpty()) {
+            return named.size()==1 && selected.contains(named.getFirst().id()) ? named : List.of();
         }
-        return selected;
+        return List.of(connected.get(selected.get(Math.floorMod(row-2,selected.size()))));
     }
     public static boolean header(List<String> c) {
         String first=norm(cell(c,0));
@@ -114,18 +107,18 @@ public final class FanpageSheetBatchRows {
     public static Selection select(List<Row> all,List<Page> pages,Set<String> existing) {return select(all,pages,existing,-1);}
     public static Selection select(List<Row> all,List<Page> pages,Set<String> existing,int typeColumn) {return select(all,pages,existing,typeColumn,false);}
     public static Selection select(List<Row> all,List<Page> pages,Set<String> existing,int typeColumn,boolean multi) {
-        return select(all,pages,existing,typeColumn,multi,null);
+        return select(all,pages,existing,typeColumn,multi,List.of());
     }
-    static Selection select(List<Row> all,List<Page> pages,Set<String> existing,int typeColumn,boolean multi,UUID target) {
+    static Selection select(List<Row> all,List<Page> pages,Set<String> existing,int typeColumn,boolean multi,List<UUID> selected) {
         Map<String,Integer> count=new HashMap<>();
         for(Row r:all){String content=cell(r.cells(),1);if(!content.isEmpty())count.merge(content,1,Integer::sum);}
         Map<UUID,List<Row>> groups=new LinkedHashMap<>();List<Rejected> rejected=new ArrayList<>();
         for(Row r:all){
-            var c=r.cells();String content=cell(c,1),reason=null;var matches=matchingPages(pages,cell(c,2),target);
+            var c=r.cells();String content=cell(c,1),reason=null;var matches=matchingPages(pages,cell(c,2),r.number(),selected);
             if(content.isEmpty())reason="Thiếu nội dung";
             else if(!SheetPlatformStatus.fanpageEligible(cell(c,6),cell(c,7),cell(c,8),cell(c,11)))reason="Đã đăng hoặc chưa rõ lịch sử";
             else if(count.getOrDefault(content,0)!=1||existing.contains(content))reason="Nội dung đã tồn tại hoặc trùng nguồn";
-            else if(matches.size()!=1)reason=target==null?"Topic không khớp duy nhất một Fanpage CONNECTED":"Fanpage đích không CONNECTED hoặc Topic xung đột/để trống";
+            else if(matches.size()!=1)reason=selected.isEmpty()?"Topic không khớp duy nhất một Fanpage CONNECTED":"Fanpage đã chọn không CONNECTED hoặc Topic xung đột/để trống";
             else if(!dateValid(cell(c,5)))reason="Ngày F không hợp lệ";
             if(reason==null)try{media(c,typeColumn);}catch(IllegalArgumentException ex){
                 if(!multi || !multiImportable(c,typeColumn)) reason="Media D/E không hợp lệ: "+ex.getMessage();

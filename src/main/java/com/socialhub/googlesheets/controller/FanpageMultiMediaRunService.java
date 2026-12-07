@@ -26,8 +26,6 @@ import java.util.function.BooleanSupplier;
 /** The existing authorized Start orchestrator calls this service; it never calls Meta. */
 @Service
 public class FanpageMultiMediaRunService {
-    @org.springframework.beans.factory.annotation.Value("${app.facebook.sheet-run.source-target:}")
-    private String sourceTarget;
     private static final ZoneId VN=ZoneId.of("Asia/Ho_Chi_Minh");
     private static final int RUN_LIMIT=10000;
     private final JdbcTemplate db;
@@ -150,12 +148,12 @@ public class FanpageMultiMediaRunService {
             """,(rs,n)->rs.getObject(1,OffsetDateTime.class).toInstant(),account,start.atZone(VN).toLocalDate().minusDays(1).atStartOfDay(VN).toOffsetDateTime(),excludeRun));
     }
     private void verifyLive(UUID w,UUID c,Map<Integer,List<String>> live,List<LiveRow> rows){
+        var selected=FanpageSourceTargets.forConnection(db,w,c);
         var pages=db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='FACEBOOK_PAGE' AND status='CONNECTED'",(rs,n)->new FanpageSheetBatchRows.Page(rs.getObject(1,UUID.class),rs.getString(2)),w);
         for(var row:rows){
             var source=live.get(row.row());
             if(source==null||!row.hash().equals(FanpageMediaSource.hash(live.get(1),source))||!SheetPlatformStatus.fanpageEligible(FanpageSheetBatchRows.cell(source,6),FanpageSheetBatchRows.cell(source,7),FanpageSheetBatchRows.cell(source,8),FanpageSheetBatchRows.cell(source,11)))throw blocked("Sheet content, media, date or status changed at row "+row.row());
-            var targets=FanpageSheetBatchRows.matchingPages(pages,FanpageSheetBatchRows.cell(source,2),
-                    FanpageSheetBatchRows.configuredTarget(sourceTarget,w,c));
+            var targets=FanpageSheetBatchRows.matchingPages(pages,FanpageSheetBatchRows.cell(source,2),row.row(),selected);
             if(targets.size()!=1||!targets.getFirst().id().equals(row.account()))throw blocked("Page changed at row "+row.row());
         }
     }

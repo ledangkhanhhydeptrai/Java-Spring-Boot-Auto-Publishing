@@ -31,8 +31,6 @@ import java.util.regex.Pattern;
  */
 @Service
 public class FanpageAutoStartService {
-    @org.springframework.beans.factory.annotation.Value("${app.facebook.sheet-run.source-target:}")
-    private String sourceTarget;
     private static final int LIMIT = 10000;
     private static final ZoneId VN = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final Pattern URL = Pattern.compile("^https://docs\\.google\\.com/spreadsheets/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]{20,})(?:[/\\?#].*)?$");
@@ -84,7 +82,12 @@ public class FanpageAutoStartService {
     private volatile LiveProgress liveProgress;
 
     public record Status(String state, String message, boolean enabled, long processing, long futurePending, UUID runId,
-                         Progress progress) {
+                         Progress progress, List<UUID> selectedPageIds, Long totalJobs, Long publishedJobs,
+                         Long pendingJobs, Long linksInDb, Long sheetConfirmedJobs, String nextScheduledAt, String lastPublishedAt,
+                         String serverTime, Integer intervalMinutes) {
+        public Status(String state,String message,boolean enabled,long processing,long futurePending,UUID runId,Progress progress) {
+            this(state,message,enabled,processing,futurePending,runId,progress,List.of(),null,null,null,null,null,null,null,null,null);
+        }
     }
 
     private void progress(Task t, Progress p) {
@@ -120,11 +123,32 @@ public class FanpageAutoStartService {
         return "https://docs.google.com/spreadsheets/d/" + m.group(1) + "/edit?gid=" + gid;
     }
 
-    public Status start(UUID w, String url) {
+    public Status start(UUID w, String url) { return start(w,url,null); }
+
+    public Status start(UUID w, String url, List<UUID> expectedPages) {
         access.admin(w);
         runs.requireAutoStartConfigured();
         if (!plannerEnabled) throw blocked("Bật --app.excel.auto-publish-enabled=true trong Program arguments.");
         String u = canonical(url);
+        return Objects.requireNonNull(tx.execute(s -> {
+        // Same lock as preparation: a new scope cannot race an import of this Workspace.
+        db.query("SELECT pg_advisory_xact_lock(hashtext(?))", (rs,n)->1,"fanpage-sheet-preparation:"+w);
+        Task current=load(w,u,true);
+        List<UUID> saved=FanpageSourceTargets.forUrl(db,w,u);
+        if(current!=null && Set.of("QUEUED","PREPARING","RUNNING").contains(current.state())) return status(w,u);
+        if(saved.isEmpty()) {
+            // Do not reroute previously imported Posts, including disabled links.
+            Boolean linked=db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM google_sheet_connections c JOIN google_sheet_import_links l
+                    ON l.connection_id=c.id AND l.workspace_id=c.workspace_id
+                    WHERE c.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=? AND NOT c.threads_isolated)
+                """,Boolean.class,w,sheetId(u),gid(u));
+            if(Boolean.TRUE.equals(linked) || (current!=null && current.run()!=null))
+                throw blocked("Sheet có liên kết Fanpage cũ chưa lưu danh sách đích; cần đối soát trước khi chuyển sang tự phân bổ tất cả Fanpage.");
+        }
+        List<UUID> authoritative=saved.isEmpty()?FanpageSourceTargets.allConnected(db,w):saved;
+        List<UUID> selected=FanpageSourceTargets.confirmSnapshot(authoritative,expectedPages);
+        FanpageSourceTargets.requireConnected(db,w,selected);
         if(multiMedia.enabled()) db.update("""
                 UPDATE fanpage_media_preparations f SET receipt_error=NULL FROM google_sheet_connections c
                 WHERE c.id=f.connection_id AND c.workspace_id=f.workspace_id AND f.workspace_id=? AND c.spreadsheet_id=? AND c.tab_gid=?
@@ -132,13 +156,14 @@ public class FanpageAutoStartService {
                  AND (SELECT count(*) FROM fanpage_media_parts t JOIN publishing_jobs j ON j.id=t.publishing_job_id WHERE t.preparation_id=f.id AND j.status='PUBLISHED' AND j.published_at IS NOT NULL)=f.part_count
                 """,w,sheetId(u),gid(u));
         db.update("""
-                INSERT INTO fanpage_auto_start(workspace_id,sheet_url,actor_id,state,message)
-                VALUES (?,?,?,'QUEUED','Đã nhận yêu cầu; server sẽ chuẩn bị Sheet và lịch.')
+                INSERT INTO fanpage_auto_start(workspace_id,sheet_url,actor_id,state,message,selected_page_ids)
+                VALUES (?,?,?,'QUEUED','Đã nhận yêu cầu; server sẽ chuẩn bị Sheet và lịch.',?)
                 ON CONFLICT(workspace_id,sheet_url) DO UPDATE SET actor_id=EXCLUDED.actor_id,
-                    state='QUEUED',message=EXCLUDED.message,updated_at=NOW()
+                    state='QUEUED',message=EXCLUDED.message,selected_page_ids=EXCLUDED.selected_page_ids,updated_at=NOW()
                 WHERE fanpage_auto_start.state IN ('PAUSED','FAILED','COMPLETED')
-                """, w, u, access.userId());
+                """, w, u, access.userId(),FanpageSourceTargets.encode(selected));
         return status(w, u);
+        }));
     }
 
     public Status status(UUID w, String url) {
@@ -149,14 +174,40 @@ public class FanpageAutoStartService {
                   (SELECT COUNT(*) FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
                    WHERE b.bulk_run_id=t.run_id AND j.status='PROCESSING'),
                   (SELECT COUNT(*) FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
-                   WHERE b.bulk_run_id=t.run_id AND j.status='PENDING' AND j.scheduled_at>NOW())
+                   WHERE b.bulk_run_id=t.run_id AND j.status='PENDING' AND j.scheduled_at>NOW()),
+                  t.selected_page_ids, stats.total, stats.published, stats.pending, stats.links,stats.confirmed,
+                  stats.next_at, stats.last_at, NOW(), c.fanpage_interval_minutes
                 FROM fanpage_auto_start t LEFT JOIN fanpage_pilot_control g ON g.run_id=t.run_id
+                LEFT JOIN google_sheet_connections c ON c.id=t.connection_id AND c.workspace_id=t.workspace_id
+                LEFT JOIN LATERAL (
+                    SELECT count(*) total,count(*) FILTER(WHERE j.status='PUBLISHED') published,
+                      count(*) FILTER(WHERE j.status='PENDING') pending,
+                      count(*) FILTER(WHERE j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NOT NULL) links,
+                      count(*) FILTER(WHERE j.status='PUBLISHED' AND (
+                        EXISTS(SELECT 1 FROM google_sheet_writeback_audit wa
+                            JOIN google_sheet_resolved_rows m ON m.connection_id=wa.connection_id
+                              AND m.sheet_row_number=wa.source_row_number AND m.workspace_id=t.workspace_id
+                            WHERE wa.connection_id=t.connection_id AND wa.platform='FACEBOOK_PAGE'
+                              AND m.post_id=j.post_id AND wa.external_post_id=j.external_post_id AND wa.published_url=j.published_url)
+                        OR EXISTS(SELECT 1 FROM fanpage_media_parts mp JOIN fanpage_media_preparations f ON f.id=mp.preparation_id
+                            WHERE mp.publishing_job_id=j.id AND f.connection_id=t.connection_id AND f.workspace_id=t.workspace_id
+                              AND f.receipt_written_at IS NOT NULL)
+                      )) confirmed,
+                      min(j.scheduled_at) FILTER(WHERE j.status='PENDING') next_at,
+                      max(j.published_at) FILTER(WHERE j.status='PUBLISHED') last_at
+                    FROM facebook_bulk_run_jobs b JOIN publishing_jobs j ON j.id=b.publishing_job_id
+                    WHERE b.bulk_run_id=t.run_id
+                ) stats ON true
                 WHERE t.workspace_id=? AND t.sheet_url=?
-                """, (r, n) -> new Status(r.getString(1), r.getString(2), r.getBoolean(4), r.getLong(5), r.getLong(6), r.getObject(3, UUID.class), currentProgress(w, u, r.getString(1))), w, u);
+                """, (r, n) -> new Status(r.getString(1), r.getString(2), r.getBoolean(4), r.getLong(5), r.getLong(6), r.getObject(3, UUID.class), currentProgress(w, u, r.getString(1)),
+                  FanpageSourceTargets.decode(r.getString(7)),r.getLong(8),r.getLong(9),r.getLong(10),r.getLong(11),r.getLong(12),
+                  iso(r.getObject(13,OffsetDateTime.class)),iso(r.getObject(14,OffsetDateTime.class)),iso(r.getObject(15,OffsetDateTime.class)),r.getObject(16,Integer.class)), w, u);
         if (!list.isEmpty()) return list.getFirst();
         var p = runs.status(w, new FanpagePilotControlController.Request(u));
         return new Status(p.enabled() ? "RUNNING" : "IDLE", p.enabled() ? "Đợt LIVE cũ đang bật." : "Chưa có yêu cầu tự động.", p.enabled(), p.processing(), p.futurePending(), null, null);
     }
+
+    private static String iso(OffsetDateTime value) {return value==null?null:value.toInstant().toString();}
 
     public Status pause(UUID w, String url) {
         access.admin(w);
@@ -252,6 +303,7 @@ public class FanpageAutoStartService {
             runs.requireAutoStartConfigured();
             if (!plannerEnabled) throw blocked("Excel Auto Publish đang tắt.");
             var req = new FanpagePilotControlController.Request(t.url());
+            if (!"RUNNING".equals(t.state())) FanpageSourceTargets.requireConnected(db,t.workspace(),FanpageSourceTargets.forUrl(db,t.workspace(),t.url()));
             if ("RUNNING".equals(t.state())) {
                 tx.executeWithoutResult(s -> {
                     Task current = load(t.workspace(), t.url(), true);
@@ -584,6 +636,7 @@ public class FanpageAutoStartService {
         }
         if (!FanpageSheetBatchRows.header(cells.get(1))) throw blocked("Header Sheet không đúng mẫu.");
         var accounts = db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='FACEBOOK_PAGE' AND status='CONNECTED'", (r, n) -> new FanpageSheetBatchRows.Page(r.getObject(1, UUID.class), r.getString(2)), t.workspace());
+        var selected=FanpageSourceTargets.forConnection(db,t.workspace(),connection);
         Map<UUID, LocalDate> repairs = new LinkedHashMap<>();
         for (var row : chosen) {
             int sheetRow = resolved.get(row.excelRowId());
@@ -603,12 +656,9 @@ public class FanpageAutoStartService {
                 throw blocked("Dòng " + sheetRow + " không có ánh xạ nguồn duy nhất.");
             Source a = source.getFirst();
             String topic = FanpageSheetBatchRows.topic(FanpageSheetBatchRows.cell(v, 2));
-            var targets = FanpageSheetBatchRows.matchingPages(accounts,FanpageSheetBatchRows.cell(v,2),
-                    FanpageSheetBatchRows.configuredTarget(sourceTarget,t.workspace(),connection));
+            var targets = FanpageSheetBatchRows.matchingPages(accounts,FanpageSheetBatchRows.cell(v,2),sheetRow,selected);
             if (!a.postId().equals(row.postId()) || !a.account().equals(plan.socialAccountId()) || targets.size() != 1 || !targets.getFirst().id().equals(a.account())
-                    || !Objects.equals(a.content(), FanpageSheetBatchRows.cell(v, 1)) || !(FanpageSheetBatchRows.configuredTarget(sourceTarget,t.workspace(),connection)==null
-                        ? FanpageSheetBatchRows.topic(Objects.toString(a.topic(), "")).equals(topic)
-                        : Objects.toString(a.topic(), "").trim().equals(FanpageSheetBatchRows.cell(v,2)))
+                    || !Objects.equals(a.content(), FanpageSheetBatchRows.cell(v, 1)) || !(selected.isEmpty()?FanpageSheetBatchRows.topic(Objects.toString(a.topic(), "")).equals(topic):Objects.toString(a.topic(), "").trim().equals(FanpageSheetBatchRows.cell(v,2)))
                     || !com.socialhub.googlesheets.service.SheetPlatformStatus.fanpageEligible(FanpageSheetBatchRows.cell(v,6), FanpageSheetBatchRows.cell(v,7), FanpageSheetBatchRows.cell(v,8), FanpageSheetBatchRows.cell(v,11))
                     || !com.socialhub.googlesheets.service.SheetPlatformStatus.fanpageEligible(a.sourceStatus(), a.sourceUrl(), "", "") || !Set.of("IMPORTED", "AUTO_BLOCKED").contains(a.processingStatus()))
                 throw blocked("Dòng " + sheetRow + " đã thay đổi nội dung, Topic, trạng thái hoặc link.");
