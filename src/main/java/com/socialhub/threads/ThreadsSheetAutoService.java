@@ -70,12 +70,15 @@ public class ThreadsSheetAutoService {
 
     public record Status(String state, String message, boolean enabled, UUID runId, UUID accountId,
                          int scanned, int skipped, long created, long pending, long processing, long published,
-                         long permalinkSaved, long review, List<AccountStatus> accountRuns) {
+                         long permalinkSaved, long review, List<AccountStatus> accountRuns,
+                         boolean workerConfigured, String serverTime, String nextEligibleAt,
+                         String lastPublishedAt, long sourceWritebackSaved) {
     }
 
     public record AccountStatus(UUID runId, UUID accountId, String name, String state, String message,
                                 int scanned, int skipped, long created, long pending, long processing,
-                                long published, long permalinkSaved, long review) {
+                                long published, long permalinkSaved, long review, String nextEligibleAt,
+                                String lastPublishedAt, long sourceWritebackSaved) {
     }
 
     private record Run(UUID id, UUID workspace, UUID connection, UUID account, UUID actor, String state) {
@@ -180,13 +183,32 @@ public class ThreadsSheetAutoService {
                 SELECT r.id,r.account_id,a.display_name,r.state,r.message,r.scanned,r.skipped,count(j.id),
                   count(j.id) FILTER(WHERE j.status='PENDING'),count(j.id) FILTER(WHERE j.status='PROCESSING'),
                   count(j.id) FILTER(WHERE j.status='PUBLISHED'),count(j.id) FILTER(WHERE j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NOT NULL),
-                  count(j.id) FILTER(WHERE j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now())) OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at) OR (j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL))
+                  count(j.id) FILTER(WHERE j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now())) OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at) OR (j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL)),
+                  min(greatest(j.scheduled_at, pace.last_attempt + interval '5 minutes')) FILTER (
+                    WHERE r.state='RUNNING' AND j.status='PENDING' AND j.scheduled_at IS NOT NULL),
+                  max(j.published_at) FILTER (WHERE j.status='PUBLISHED'),
+                  count(j.id) FILTER (WHERE j.status='PUBLISHED'
+                    AND nullif(btrim(j.published_url),'') IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM google_sheet_writeback_audit wa
+                      WHERE wa.connection_id=r.connection_id AND wa.source_row_number=m.source_row
+                        AND wa.platform='THREADS' AND wa.external_post_id=j.external_post_id
+                        AND wa.published_url=j.published_url))
                 FROM threads_sheet_auto_runs r JOIN social_accounts a ON a.id=r.account_id AND a.workspace_id=r.workspace_id
                 LEFT JOIN threads_sheet_auto_jobs m ON m.run_id=r.id LEFT JOIN publishing_jobs j ON j.id=m.job_id
-                WHERE r.workspace_id=? AND r.connection_id=? GROUP BY r.id,a.display_name ORDER BY a.display_name,r.account_id
-                """, (r, n) -> new AccountStatus(r.getObject(1, UUID.class), r.getObject(2, UUID.class), r.getString(3), r.getString(4), r.getString(5), r.getInt(6), r.getInt(7), r.getLong(8), r.getLong(9), r.getLong(10), r.getLong(11), r.getLong(12), r.getLong(13)), w, c);
+                LEFT JOIN LATERAL (
+                  SELECT max(pa.started_at) AS last_attempt
+                  FROM social_accounts same_account
+                  JOIN publishing_jobs prior_job ON prior_job.social_account_id=same_account.id
+                  JOIN publishing_attempts pa ON pa.publishing_job_id=prior_job.id
+                  WHERE same_account.platform=a.platform
+                    AND same_account.external_account_id=a.external_account_id
+                    AND pa.started_at>now()-interval '5 minutes'
+                ) pace ON true
+                WHERE r.workspace_id=? AND r.connection_id=?
+                GROUP BY r.id,a.display_name,pace.last_attempt ORDER BY a.display_name,r.account_id
+                """, (r, n) -> new AccountStatus(r.getObject(1, UUID.class), r.getObject(2, UUID.class), r.getString(3), r.getString(4), r.getString(5), r.getInt(6), r.getInt(7), r.getLong(8), r.getLong(9), r.getLong(10), r.getLong(11), r.getLong(12), r.getLong(13), isoInstant(r, 14), isoInstant(r, 15), r.getLong(16)), w, c);
         if (rows.isEmpty())
-            return new Status("IDLE", "Chưa bắt đầu", false, null, null, 0, 0, 0, 0, 0, 0, 0, 0, List.of());
+            return new Status("IDLE", "Chưa bắt đầu", false, null, null, 0, 0, 0, 0, 0, 0, 0, 0, List.of(), configured, Instant.now().toString(), null, null, 0);
         String state = List.of("PREPARING", "QUEUED", "RUNNING", "FAILED", "PAUSED", "COMPLETED").stream()
                 .filter(st -> rows.stream().anyMatch(x -> st.equals(x.state()))).findFirst().orElse("FAILED");
         int scanned = rows.stream().mapToInt(AccountStatus::scanned).max().orElse(0);
@@ -201,7 +223,18 @@ public class ThreadsSheetAutoService {
         if (rows.size() == 1) message = rows.getFirst().message();
         return new Status(state, message, configured && Set.of("QUEUED", "PREPARING", "RUNNING").contains(state),
                 rows.size() == 1 ? rows.getFirst().runId() : null, rows.size() == 1 ? rows.getFirst().accountId() : null,
-                scanned, (int) Math.max(0, scanned - created), created, pending, processing, published, saved, review, List.copyOf(rows));
+                scanned, (int) Math.max(0, scanned - created), created, pending, processing, published, saved, review, List.copyOf(rows),
+                configured, Instant.now().toString(),
+                rows.stream().map(AccountStatus::nextEligibleAt).filter(Objects::nonNull)
+                        .min(Comparator.comparing(Instant::parse)).orElse(null),
+                rows.stream().map(AccountStatus::lastPublishedAt).filter(Objects::nonNull)
+                        .max(Comparator.comparing(Instant::parse)).orElse(null),
+                rows.stream().mapToLong(AccountStatus::sourceWritebackSaved).sum());
+    }
+
+    private static String isoInstant(java.sql.ResultSet rs, int column) throws java.sql.SQLException {
+        var value = rs.getObject(column, OffsetDateTime.class);
+        return value == null ? null : value.toInstant().toString();
     }
 
     public Status pause(UUID w, String url) {
