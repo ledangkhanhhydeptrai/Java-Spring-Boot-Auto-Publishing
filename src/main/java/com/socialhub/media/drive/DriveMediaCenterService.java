@@ -191,17 +191,35 @@ public class DriveMediaCenterService {
         }
         return false;
     }
+    // Direct Sheet preview scans physical rows 2..2000 (header is row 1).
+    public static final int MAX_DIRECT_SHEET_ROWS = 1999;
+    private static final int MAX_THREADS_MEDIA_PER_POST = 20;
     public ThreadsImportSession beginThreadsImport(UUID workspace){
-        return mappedThreadsImport(workspace)?new ThreadsImportSession(workspace):null;
+        return mappedThreadsImport(workspace)?new ThreadsImportSession(workspace,200,400):null;
+    }
+    /** Called by the server-side confirmed Direct Sheet import only. The row count
+        is derived from the re-read and fingerprint-checked plan, not from client input. */
+    public ThreadsImportSession beginThreadsSheetImport(UUID workspace,int confirmedRows){
+        if(confirmedRows<1 || confirmedRows>MAX_DIRECT_SHEET_ROWS)
+            throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid confirmed Direct Sheet row count");
+        int budget=Math.multiplyExact(confirmedRows,MAX_THREADS_MEDIA_PER_POST);
+        return mappedThreadsImport(workspace)?new ThreadsImportSession(workspace,budget,budget):null;
     }
     /** Request-local supplier; never stored in a service field or shared between owners. */
     public final class ThreadsImportSession {
         private final UUID workspace;
+        private final int maxSources,maxAssets;
         private int sources,assets;
         // Exact source URL, same workspace, same authenticated import only.
         // Short reuse window bounds stale Drive metadata; a new import starts empty.
-        private final Map<String, VerifiedImportSource> sourcePlans = new HashMap<>();
-        private ThreadsImportSession(UUID workspace){this.workspace=workspace;}
+        private final Map<String, VerifiedImportSource> sourcePlans = new LinkedHashMap<>(128,.75f,true) {
+            @Override protected boolean removeEldestEntry(Map.Entry<String,VerifiedImportSource> entry) {
+                return size()>200;
+            }
+        };
+        private ThreadsImportSession(UUID workspace,int maxSources,int maxAssets){
+            this.workspace=workspace;this.maxSources=maxSources;this.maxAssets=maxAssets;
+        }
         private VerifiedImportSource sourcePlan(String source) {
             long now = System.nanoTime();
             var cached = sourcePlans.get(source);
@@ -236,16 +254,23 @@ public class DriveMediaCenterService {
                 for(String raw:cell.split("\\R")){
                     if(raw.isBlank())continue;
                     String source=raw.strip();
-                    // Do not silently accept an unbounded synchronous import requiring thousands of provider calls.
-                    if(++session.sources>200)throw new ApiException(HttpStatus.BAD_REQUEST,"Mapped Threads import pilot supports at most 200 source links per file; transaction not imported");
-                    if(++ordinal>20)throw new IllegalArgumentException("Threads supports at most 20 media sources");
+                    // Both request-wide and per-post budgets remain enforced.
+                    if(++ordinal>MAX_THREADS_MEDIA_PER_POST)throw new IllegalArgumentException("Threads supports at most 20 media sources");
+                    if(++session.sources>session.maxSources){
+                        log.warn("[DRIVE IMPORT] Source budget exceeded: workspace={} sources={} limit={}",workspace,session.sources,session.maxSources);
+                        throw new ApiException(HttpStatus.BAD_REQUEST,"Mapped Threads import source budget exceeded; transaction not imported");
+                    }
                     var resolvedSource = session.sourcePlan(source);
                     var plan = resolvedSource.plan();
                     if(!plan.ignored().isEmpty())throw new IllegalArgumentException("Folder contains unsupported entries; review before import");
                     totalBytes=Math.addExact(totalBytes,plan.bytes());
                     if(totalBytes>maxTotal*1048576L)throw new IllegalArgumentException("Total media bytes exceed configured limit");
                     for(var a:plan.assets()){
-                        if(++session.assets>400)throw new ApiException(HttpStatus.BAD_REQUEST,"Mapped Threads import pilot supports at most 400 media per file; transaction not imported");
+                        if(out.size()>=MAX_THREADS_MEDIA_PER_POST)throw new IllegalArgumentException("Threads supports at most 20 media");
+                        if(++session.assets>session.maxAssets){
+                            log.warn("[DRIVE IMPORT] Asset budget exceeded: workspace={} assets={} limit={}",workspace,session.assets,session.maxAssets);
+                            throw new ApiException(HttpStatus.BAD_REQUEST,"Mapped Threads import asset budget exceeded; transaction not imported");
+                        }
                         String key=a.driveId()==null?null:DriveMediaPlan.assetKey(workspace,a);
                         if(!unique.add(key==null?"url:"+a.publicUrl():key))throw new IllegalArgumentException("Duplicate media in one Threads post");
                         String url;
@@ -264,7 +289,6 @@ public class DriveMediaCenterService {
                         }
                         if(url==null)throw new ApiException(HttpStatus.CONFLICT,"Convert all Drive media in Preview before importing Threads");
                         out.add(new DriveThreadsImportRules.Asset(source,url,a.type(),key,ordinal));
-                        if(out.size()>20)throw new IllegalArgumentException("Threads supports at most 20 media");
                     }
                 }
             }

@@ -101,6 +101,24 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             UUID socialAccountId,
             LocalTime publishTime
     ) {
+        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public ExcelImportDto.View importDirectSheet(
+            UUID workspaceId, MultipartFile file, UUID socialAccountId,
+            LocalTime publishTime, int confirmedRows
+    ) {
+        if (confirmedRows < 1 || confirmedRows > DriveMediaCenterService.MAX_DIRECT_SHEET_ROWS)
+            throw badRequest("Invalid confirmed Direct Sheet row count");
+        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,confirmedRows);
+    }
+
+    private ExcelImportDto.View importExcelInternal(
+            UUID workspaceId, MultipartFile file, UUID socialAccountId,
+            LocalTime publishTime, Integer confirmedSheetRows
+    ) {
         Workspace workspace = access.workspace(workspaceId);
         access.admin(workspaceId);
 
@@ -141,6 +159,8 @@ public class ExcelImportServiceImpl implements ExcelImportService {
         }
 
         String platform = account.getPlatform();
+        if (confirmedSheetRows != null && !"THREADS".equals(platform))
+            throw badRequest("Direct Sheet import requires a Threads account");
 
         if (!Set.of("FACEBOOK_PAGE", "THREADS")
                 .contains(platform)) {
@@ -176,9 +196,13 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             );
         }
 
-        var mappedSession = "THREADS".equals(platform) ? driveMedia.beginThreadsImport(workspaceId) : null;
+        var mappedSession = "THREADS".equals(platform)
+                ? (confirmedSheetRows == null ? driveMedia.beginThreadsImport(workspaceId)
+                : driveMedia.beginThreadsSheetImport(workspaceId,confirmedSheetRows)) : null;
         ParsedExcel parsed = parseExcel(bytes,mappedSession != null);
         List<ImportRow> rows = parsed.rows();
+        if (confirmedSheetRows != null && rows.size() != confirmedSheetRows)
+            throw new ApiException(HttpStatus.CONFLICT,"Direct Sheet row count changed; transaction not imported");
 
         if (rows.isEmpty()) {
             throw badRequest("Excel contains no data rows");
@@ -349,6 +373,9 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             );
 
             importedCount++;
+            if (confirmedSheetRows != null && (importedCount % 50 == 0 || importedCount == confirmedSheetRows))
+                log.info("[SHEET IMPORT PERF] stage=rows-prepared workspace={} prepared={} expected={} (uncommitted)",
+                        workspaceId,importedCount,confirmedSheetRows);
         }
 
         excelImport.setImportedRows(importedCount);

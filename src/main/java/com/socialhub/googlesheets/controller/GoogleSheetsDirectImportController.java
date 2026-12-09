@@ -37,7 +37,7 @@ import java.util.regex.Pattern;
 @RestController
 @RequestMapping("/api/workspaces/{workspaceId}/google-sheets/direct-import")
 public class GoogleSheetsDirectImportController {
-    private static final int MAX_ROW = 2000, MAX_CELL = 32767;
+    private static final int MAX_ROW = DriveMediaCenterService.MAX_DIRECT_SHEET_ROWS + 1, MAX_CELL = 32767;
     private static final int MAX_CHARS = 4_000_000;
     private static final long APPROVAL_REUSE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
     private static final org.slf4j.Logger log =
@@ -128,7 +128,15 @@ public class GoogleSheetsDirectImportController {
                         workspaceId, elapsedMs(workbookStarted));
                 // No controller auto-plan or mock-start: only the transactional draft service.
                 long importStarted = System.nanoTime();
-                ExcelImportDto.View result = importer.importExcel(workspaceId, file, input.account(), input.time());
+                ExcelImportDto.View result;
+                try {
+                    result = importer.importDirectSheet(workspaceId, file, input.account(), input.time(), preview.eligible());
+                } catch (ApiException ex) {
+                    // Never log source URLs, credentials, or row contents here.
+                    log.warn("[SHEET IMPORT PERF] stage=import-rejected workspace={} eligible={} status={} ms={}",
+                            workspaceId,preview.eligible(),ex.status.value(),elapsedMs(importStarted));
+                    throw ex;
+                }
                 log.info("[SHEET IMPORT PERF] stage=import workspace={} imported={} ms={}",
                         workspaceId, result.importedRows(), elapsedMs(importStarted));
                 if (!Objects.equals(result.importedRows(), preview.eligible()) || !Objects.equals(result.skippedRows(), 0))

@@ -17,6 +17,12 @@ public interface ExcelImportService {
             LocalTime publishTime
     );
 
+    /** Internal entry point for the fingerprint-checked Google Sheets controller. */
+    ExcelImportDto.View importDirectSheet(
+            UUID workspaceId, MultipartFile file, UUID socialAccountId,
+            LocalTime publishTime, int confirmedRows
+    );
+
     List<ExcelImportDto.View> list(UUID workspaceId);
 
     ExcelImportDto.View detail(
