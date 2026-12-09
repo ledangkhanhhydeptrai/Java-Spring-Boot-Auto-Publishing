@@ -41,6 +41,11 @@ public class ThreadsBulkApprovalService {
     public record Request(UUID threadsAccountId, Integer maxPosts, Integer fromRow,
                           Integer toRow, Boolean dryRun, Boolean confirmApproval,
                           String previewToken) {
+        // The automatic UI omits all three legacy scope fields. An explicitly
+        // scoped request retains its original meaning for older callers.
+        public boolean allRows() {
+            return maxPosts == null && fromRow == null && toRow == null;
+        }
     }
 
     public record Row(int sourceRowNumber, UUID postId, String action,
@@ -117,8 +122,11 @@ public class ThreadsBulkApprovalService {
     }
 
     private void validate(Request request) {
-        if (request == null || request.threadsAccountId() == null || request.maxPosts() == null
-                || request.maxPosts() < 1 || request.maxPosts() > 1000
+        if (request == null || request.threadsAccountId() == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "threadsAccountId is required");
+        }
+        if (request.allRows()) return;
+        if (request.maxPosts() == null || request.maxPosts() < 1 || request.maxPosts() > 1000
                 || (request.fromRow() != null && request.fromRow() < 2)
                 || (request.toRow() != null && request.toRow() > 10001)
                 || (request.fromRow() != null && request.toRow() != null
@@ -215,7 +223,9 @@ public class ThreadsBulkApprovalService {
                 already++;
                 continue;
             }
-            if (eligible < request.maxPosts()) {
+            // No client-supplied count in automatic mode; all eligible rows in
+            // the linked import are included. The worker's pacing is unchanged.
+            if (request.allRows() || eligible < request.maxPosts()) {
                 rows.add(new Row(source.row(), source.postId(), "PREPARE_AND_APPROVE",
                         "Safe to prepare and approve", excerpt));
                 eligible++;
