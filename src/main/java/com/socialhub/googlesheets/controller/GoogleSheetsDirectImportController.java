@@ -37,7 +37,7 @@ import java.util.regex.Pattern;
 @RestController
 @RequestMapping("/api/workspaces/{workspaceId}/google-sheets/direct-import")
 public class GoogleSheetsDirectImportController {
-    private static final int MAX_ROW = 2000, MAX_BATCH = 50, MAX_CELL = 32767;
+    private static final int MAX_ROW = 2000, MAX_CELL = 32767;
     private static final int MAX_CHARS = 4_000_000;
     private static final long APPROVAL_REUSE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
     private static final org.slf4j.Logger log =
@@ -250,7 +250,6 @@ public class GoogleSheetsDirectImportController {
         Map<List<String>,Long> approvedSources = new HashMap<>();
         int skipped = 0, blocked = 0, driveRows = 0;
         for (var row : snapshot.rows()) {
-            if (selected.size() >= MAX_BATCH) break;
             var c = row.cells(); int n = row.rowNumber();
             if (c.stream().allMatch(String::isBlank)) continue;
             String body = c.get(1).trim(), g = norm(c.get(6)), h = c.get(7).trim(), i = c.get(8).trim();
@@ -339,7 +338,7 @@ public class GoogleSheetsDirectImportController {
         try {
             var digest = MessageDigest.getInstance("SHA-256");
             for (String value : List.of(workspace.toString(),user.toString(),in.sheetId(),in.tab(),in.account().toString(),in.time().toString(),String.valueOf(in.from()),String.valueOf(in.to()))) hash(digest,value);
-            hash(digest,"multi-threads-direct-import-v1");
+            hash(digest,"multi-threads-direct-import-all-rows-v2");
             hash(digest,Boolean.toString(in.threadsIsolated()));
             in.accountIds().forEach(id -> hash(digest,id.toString()));
             snapshot.header().forEach(v -> hash(digest,v));
