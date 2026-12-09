@@ -31,6 +31,16 @@ import java.util.regex.Pattern;
 public class ThreadsSheetAutoService {
     private static final ZoneId VN = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final int LIMIT = 100;
+    private static final int MAX_CONSECUTIVE_CONTAINER_FAILURES = 3;
+    // Only errors explicitly classified by the scoped publisher, with no evidence of publication.
+    // Keep all other FAILED/NEEDS_REVIEW jobs as hard blockers.
+    private static final String SAFE_FAILED_SQL = """
+            (j.status='FAILED' AND starts_with(coalesce(j.last_error,''), 'THREADS_PRE_PUBLISH_TRANSIENT: ')
+              AND j.external_post_id IS NULL AND j.published_at IS NULL AND j.published_url IS NULL
+              AND j.processing_started_at IS NOT NULL AND j.locked_until IS NULL
+              AND j.next_retry_at IS NULL AND EXISTS (SELECT 1 FROM publishing_attempts pa
+                WHERE pa.publishing_job_id=j.id AND pa.attempt_number=j.attempt_count AND pa.status='FAILED'))
+            """;
     // Existing local planning cap; never increase the configured cap or provider limits.
     @Value("${app.threads.multi-plan.max-per-24-hours:50}")
     private int planningCeiling = 50;
@@ -369,12 +379,35 @@ public class ThreadsSheetAutoService {
                 update(r,"PAUSED","Tài khoản Threads thực tế đã có Auto Run khác hoạt động; giữ nguyên job.");
                 return;
             }
+            // Do not hide errors in the status API; only known pre-publish transient
+            // failures may be skipped for the remaining scheduled jobs in this run.
             if (exists("""
                     SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id WHERE m.run_id=?
-                    AND (j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at) OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now()))
-                      OR (j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL)))
-                    """, r.id()))
-                throw conflict("Có job lỗi, chưa rõ kết quả hoặc thiếu permalink. Đối soát trước; không tự gửi lại.");
+                    AND ((j.status NOT IN ('PENDING','PROCESSING','PUBLISHED') AND NOT %s)
+                      OR (j.status='PENDING' AND j.scheduled_at IS DISTINCT FROM m.scheduled_at)
+                      OR (j.status='PROCESSING' AND (j.locked_until IS NULL OR j.locked_until<=now()))))
+                    """.formatted(SAFE_FAILED_SQL), r.id()))
+                throw conflict("Có job lỗi hoặc chưa rõ kết quả. Đối soát trước; không tự gửi lại.");
+            var missing = db.query("""
+                    SELECT j.id FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id
+                    WHERE m.run_id=? AND j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL
+                    ORDER BY j.published_at,j.id LIMIT 1
+                    """, (rs,n)->rs.getObject(1,UUID.class), r.id());
+            if (!missing.isEmpty()) {
+                UUID jobId=missing.getFirst();
+                if (!publisher.recoverSheetPermalink(r.id(),r.workspace(),r.account(),jobId))
+                    throw conflict("Bài đã đăng nhưng thiếu permalink. GET đối soát không thành công; không đăng lại.");
+                if (!independent(r.workspace(),r.connection())) links.syncPublishedThreadsJob(jobId);
+                return;
+            }
+            var recentFailures = db.query("""
+                    SELECT %s AS safe_failed
+                    FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id
+                    WHERE m.run_id=? AND j.processing_started_at IS NOT NULL
+                    ORDER BY j.processing_started_at DESC,j.id DESC LIMIT ?
+                    """.formatted(SAFE_FAILED_SQL), (rs,n)->rs.getBoolean(1), r.id(), MAX_CONSECUTIVE_CONTAINER_FAILURES);
+            if (recentFailures.size()==MAX_CONSECUTIVE_CONTAINER_FAILURES && recentFailures.stream().allMatch(Boolean.TRUE::equals))
+                throw conflict("3 job liên tiếp lỗi tạo container trước khi publish. Dừng run để kiểm tra Meta/media; không tự gửi lại.");
             boolean isolated=independent(r.workspace(),r.connection());
             if (isolated && !independentReady(r.workspace(),r.connection())) throw conflict("Independent Sheet link not ready");
             if (exists("SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id WHERE m.run_id=? AND j.status IN ('PENDING','PROCESSING'))", r.id())) {
@@ -420,11 +453,27 @@ public class ThreadsSheetAutoService {
                     }
                     throw ex;
                 }
-                if (!"PUBLISHED".equals(result.status()) || result.publishedUrl() == null || result.publishedUrl().isBlank())
+                if ("FAILED".equals(result.status()) && exists("""
+                        SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id
+                        WHERE m.run_id=? AND j.id=? AND %s)
+                        """.formatted(SAFE_FAILED_SQL), r.id(), d.job())) {
+                    update(r,"RUNNING","Một job lỗi container trước khi publish. Giữ FAILED, không gửi lại; kiểm tra ngưỡng lỗi trước job tiếp theo.");
+                    return;
+                }
+                if (!"PUBLISHED".equals(result.status()))
                     throw conflict("Kết quả gửi Threads cần đối soát; không tự gửi lại.");
+                if (result.publishedUrl() == null || result.publishedUrl().isBlank()) {
+                    update(r,"RUNNING","Bài đã đăng; sẽ đối soát permalink bằng GET trước job tiếp theo.");
+                    return;
+                }
                 if (!isolated) links.syncPublishedThreadsJob(d.job());
                 return;
             }
+            if (exists("""
+                    SELECT EXISTS(SELECT 1 FROM threads_sheet_auto_jobs m JOIN publishing_jobs j ON j.id=m.job_id
+                    WHERE m.run_id=? AND %s)
+                    """.formatted(SAFE_FAILED_SQL), r.id()))
+                throw conflict("Đã hết job đang chờ nhưng còn job lỗi container. Đối soát trước khi lập đợt mới; không gửi lại tự động.");
             update(r, "PREPARING", "Đang đọc Sheet và kiểm tra Post đã liên kết.");
             int scanned = refresh(r);
             tx.executeWithoutResult(t -> prepare(r, scanned));

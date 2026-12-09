@@ -43,24 +43,48 @@ public class ThreadsPublishingService {
     // Bounded delays only apply to the parent container; never retry threads_publish.
     private static final long CAROUSEL_CHILD_SETTLE_MS = 3000L;
     private static final int CAROUSEL_PARENT_MAX_ATTEMPTS = 3;
+    static final String SAFE_CONTAINER_FAILURE = "THREADS_PRE_PUBLISH_TRANSIENT: ";
 
     static final class ThreadsApiException extends IllegalStateException {
+        private final String endpoint;
         private final int httpStatus;
         private final String code;
         private final String subcode;
 
         ThreadsApiException(String endpoint, int httpStatus, String code, String subcode) {
             super("Threads API failed at " + endpoint + " with HTTP " + httpStatus + ", code=" + code + ", subcode=" + subcode);
+            this.endpoint = endpoint;
             this.httpStatus = httpStatus;
             this.code = code;
             this.subcode = subcode;
         }
     }
 
-    // Only retry a DEFINITE Meta 400 rejection while creating the carousel PARENT.
-    // Network errors, timeouts and publishing errors remain manual-review cases.
+    // Existing bounded retry for a definite carousel child propagation rejection.
     static boolean isCarouselChildPropagationError(Exception ex) {
-        return ex instanceof ThreadsApiException api && api.httpStatus == 400 && "100".equals(api.code) && "4279004".equals(api.subcode);
+        return ex instanceof ThreadsApiException api && api.endpoint.endsWith("/threads") && api.httpStatus == 400 && "100".equals(api.code) && "4279004".equals(api.subcode);
+    }
+
+    // Only container creation, never /threads_publish. A timeout can leave an
+    // unused container, but this code has not submitted a public publish request.
+    static boolean isTransientContainerFailure(Exception ex) {
+        return ex instanceof java.net.http.HttpTimeoutException
+                || (ex instanceof ThreadsApiException api
+                    && api.endpoint.endsWith("/threads")
+                    && (api.httpStatus == 500 || api.httpStatus == 502
+                        || api.httpStatus == 503 || api.httpStatus == 504));
+    }
+
+    static boolean isSafeSheetContainerFailure(boolean sheetRun, boolean requestStarted,
+                                               boolean publishStarted, Exception ex) {
+        return sheetRun && requestStarted && !publishStarted
+                && isTransientContainerFailure(ex);
+    }
+
+    static boolean shouldRetryCarouselParent(Exception ex, boolean sheetRun, boolean transientRetried, int parentTry) {
+        return parentTry < CAROUSEL_PARENT_MAX_ATTEMPTS
+                && (isCarouselChildPropagationError(ex)
+                    || (sheetRun && !transientRetried && isTransientContainerFailure(ex)));
     }
 
     @Value("${app.threads.sheet-pilot.enabled:false}")
@@ -364,6 +388,7 @@ public class ThreadsPublishingService {
             throw new ApiException(HttpStatus.CONFLICT, dependency == null ? "Job must be PENDING, eligible, due now, approved, and contain images or one video" : "Job or approved sheet snapshot is no longer eligible");
 
         boolean requestStarted = false;
+        boolean publishStarted = false;
         try {
             if (claim.text() == null || claim.text().isBlank() || claim.text().codePointCount(0, claim.text().length()) > 500)
                 throw new IllegalArgumentException("Threads text must contain 1-500 characters");
@@ -384,7 +409,7 @@ public class ThreadsPublishingService {
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
-            String creationId = createThreadsContainer(base, token, claim.text(), claim.jobId(), claim.attempt(), media);
+            String creationId = createThreadsContainer(base, token, claim.text(), claim.jobId(), claim.attempt(), media, sheetRunId != null);
             log.info("[THREADS] Container created | jobId={}, creationId={}", claim.jobId(), creationId);
             // Video encoding can take longer than image processing.
             boolean videoPost = media.stream().anyMatch(m -> "VIDEO".equals(m.mediaType()));
@@ -394,6 +419,7 @@ public class ThreadsPublishingService {
             settleContainerForPublish(creationId, token, claim.jobId());
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             log.info("[THREADS] Publishing container | jobId={}, creationId={}", claim.jobId(), creationId);
+            publishStarted = true; // Any error after this point remains uncertain.
             JsonNode published = post(base + "/threads_publish", "creation_id=" + enc(creationId), token, claim.jobId(), claim.attempt());
             String postId = published.path("id").asText("");
             if (!postId.matches("[0-9]+")) throw new IllegalStateException("Threads published post ID missing");
@@ -425,44 +451,86 @@ public class ThreadsPublishingService {
             // GET only. Never reissue threads_publish to recover a permalink.
             String finalUrl = null;
             try {
-                finalUrl = fetchPermalinkWithRetry(postId, token, claim.jobId());
-                final String confirmedUrl = finalUrl;
-                tx.executeWithoutResult(s -> {
-                    db.update("""
-                            UPDATE publishing_jobs
-                            SET published_url=?
-                            WHERE id=? AND status='PUBLISHED' AND external_post_id=?
-                            """, confirmedUrl, claim.jobId(), postId);
-                    db.update("""
-                            UPDATE excel_import_rows e
-                            SET processing_status='PUBLISHED', published_url=?
-                            FROM publishing_jobs j
-                            WHERE j.id=? AND j.status='PUBLISHED'
-                              AND j.external_post_id=? AND e.post_id=j.post_id
-                              AND EXISTS (SELECT 1 FROM excel_imports i WHERE i.id=e.import_id AND i.social_account_id=j.social_account_id)
-                            """, confirmedUrl, claim.jobId(), postId);
-                });
+                String confirmedUrl = fetchPermalinkWithRetry(postId, token, claim.jobId());
+                saveConfirmedPermalink(claim.jobId(), postId, confirmedUrl);
+                finalUrl = confirmedUrl; // Report a URL only after the DB transaction commits.
                 log.info("[THREADS] Permalink saved | jobId={}, postId={}, url={}", claim.jobId(), postId, finalUrl);
             } catch (Exception linkEx) {
+                if (linkEx instanceof InterruptedException) Thread.currentThread().interrupt();
                 log.warn("[THREADS] Published but permalink could not be saved. " + "Do NOT republish; recover with GET /v1.0/{}?fields=id,permalink. " + "jobId={}, reason={}", postId, claim.jobId(), linkEx.toString());
             }
             return new ThreadsPublishingController.Result(jobId, "PUBLISHED", postId, finalUrl, finalUrl == null ? "Published to Threads; permalink pending reconciliation" : "Published to Threads");
         } catch (Exception ex) {
-            log.error("[THREADS] Publishing failed. jobId={}, attempt={}, requestStarted={}", claim.jobId(), claim.attempt(), requestStarted, ex);
-            String message = requestStarted ? "Threads result uncertain. Review Backend logs and Threads before any retry." : "Threads validation failed before sending request";
-            String jobStatus = requestStarted ? "NEEDS_REVIEW" : "FAILED";
-            String attemptStatus = requestStarted ? "UNKNOWN" : "FAILED";
+            if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            boolean safeFailure = isSafeSheetContainerFailure(sheetRunId != null, requestStarted, publishStarted, ex);
+            log.error("[THREADS] Publishing failed. jobId={}, attempt={}, requestStarted={}, publishStarted={}",
+                    claim.jobId(), claim.attempt(), requestStarted, publishStarted, ex);
+            String message = safeFailure
+                    ? SAFE_CONTAINER_FAILURE + "Container preparation timed out or returned HTTP 5xx; no publish request submitted. No automatic job retry."
+                    : requestStarted ? "Threads result uncertain. Review Backend logs and Threads before any retry."
+                    : "Threads validation failed before sending request";
+            String jobStatus = requestStarted && !safeFailure ? "NEEDS_REVIEW" : "FAILED";
+            String attemptStatus = requestStarted && !safeFailure ? "UNKNOWN" : "FAILED";
             tx.executeWithoutResult(s -> {
-                db.update("""
+                int changed = db.update("""
                         UPDATE publishing_jobs SET status=?,last_error=?,locked_until=NULL,next_retry_at=NULL
                         WHERE id=? AND status='PROCESSING' AND attempt_count=?
                         """, jobStatus, message, claim.jobId(), claim.attempt());
-                db.update("""
+                if (changed != 1) throw new IllegalStateException("Job state changed during failure handling; review required");
+                int attemptChanged = db.update("""
                         UPDATE publishing_attempts SET status=?,error_message=?,finished_at=NOW()
-                        WHERE publishing_job_id=? AND attempt_number=?
+                        WHERE publishing_job_id=? AND attempt_number=? AND status='PROCESSING'
                         """, attemptStatus, message, claim.jobId(), claim.attempt());
+                if (attemptChanged != 1) throw new IllegalStateException("Attempt state changed during failure handling; review required");
             });
             return new ThreadsPublishingController.Result(jobId, jobStatus, null, null, message);
+        }
+    }
+
+    private void saveConfirmedPermalink(UUID jobId, String postId, String confirmedUrl) {
+        tx.executeWithoutResult(status -> {
+            int updated = db.update("""
+                    UPDATE publishing_jobs SET published_url=?
+                    WHERE id=? AND status='PUBLISHED' AND external_post_id=?
+                      AND (nullif(btrim(published_url),'') IS NULL OR published_url=?)
+                    """, confirmedUrl, jobId, postId, confirmedUrl);
+            if (updated != 1) throw new IllegalStateException("Permalink update conflict");
+            db.update("""
+                    UPDATE excel_import_rows e SET processing_status='PUBLISHED', published_url=?
+                    FROM publishing_jobs j
+                    WHERE j.id=? AND j.status='PUBLISHED' AND j.external_post_id=? AND e.post_id=j.post_id
+                      AND EXISTS (SELECT 1 FROM excel_imports i WHERE i.id=e.import_id AND i.social_account_id=j.social_account_id)
+                    """, confirmedUrl, jobId, postId);
+        });
+    }
+
+    // Scoped GET-only recovery: no container creation, job claim or publish call.
+    boolean recoverSheetPermalink(UUID runId, UUID workspaceId, UUID accountId, UUID jobId) {
+        access.admin(workspaceId);
+        if (!sheetAutoEnabled) return false;
+        try {
+            var ids = db.query("""
+                    SELECT j.external_post_id FROM threads_sheet_auto_jobs m
+                    JOIN threads_sheet_auto_runs r ON r.id=m.run_id
+                    JOIN publishing_jobs j ON j.id=m.job_id AND j.social_account_id=r.account_id
+                    JOIN posts p ON p.id=j.post_id AND p.workspace_id=r.workspace_id
+                    JOIN social_accounts a ON a.id=r.account_id AND a.workspace_id=r.workspace_id
+                    WHERE r.id=? AND r.workspace_id=? AND r.account_id=? AND j.id=?
+                      AND r.state IN ('QUEUED','PREPARING','RUNNING') AND a.platform='THREADS' AND a.status='CONNECTED'
+                      AND a.token_expires_at>now() AND j.status='PUBLISHED' AND j.published_at IS NOT NULL
+                      AND j.external_post_id ~ '^[0-9]+$' AND nullif(btrim(j.published_url),'') IS NULL
+                    """, (rs, n) -> rs.getString(1), runId, workspaceId, accountId, jobId);
+            if (ids.size() != 1) return false;
+            SocialAccount account = accounts.findById(accountId).orElseThrow();
+            if (account.tokenExpiresAt == null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now())) return false;
+            String postId = ids.getFirst();
+            String url = fetchPermalinkWithRetry(postId, decrypt(account.accessTokenEncrypted), jobId);
+            saveConfirmedPermalink(jobId, postId, url);
+            return true;
+        } catch (Exception ex) {
+            if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            log.warn("[THREADS] GET-only permalink recovery failed | jobId={}, cause={}", jobId, ex.getClass().getSimpleName());
+            return false;
         }
     }
 
@@ -489,6 +557,9 @@ public class ThreadsPublishingService {
                     throw new IllegalStateException("Meta returned an invalid Threads permalink");
                 }
                 return permalink;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
             } catch (Exception e) {
                 last = e;
                 log.warn("[THREADS] Permalink not available yet | jobId={}, check={}/3, reason={}", jobId, check, e.toString());
@@ -552,7 +623,7 @@ public class ThreadsPublishingService {
         return form + (child ? "&is_carousel_item=true" : "");
     }
 
-    private String createThreadsContainer(String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media) throws Exception {
+    private String createThreadsContainer(String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun) throws Exception {
         if (media.isEmpty()) {
             return requireContainerId(post(base + "/threads", "media_type=TEXT&text=" + enc(text), token, jobId, attempt));
         }
@@ -572,16 +643,19 @@ public class ThreadsPublishingService {
         // Meta's carousel-parent endpoint. No public post is created here.
         Thread.sleep(CAROUSEL_CHILD_SETTLE_MS);
         String parentForm = "media_type=CAROUSEL&children=" + enc(String.join(",", children)) + "&text=" + enc(text);
+        boolean transientRetried = false;
         for (int parentTry = 1; parentTry <= CAROUSEL_PARENT_MAX_ATTEMPTS; parentTry++) {
             try {
                 log.info("[THREADS] Creating carousel parent | jobId={}, attempt={}/{}, children={}", jobId, parentTry, CAROUSEL_PARENT_MAX_ATTEMPTS, children.size());
                 return requireContainerId(post(base + "/threads", parentForm, token, jobId, attempt));
-            } catch (ThreadsApiException ex) {
-                if (!isCarouselChildPropagationError(ex) || parentTry == CAROUSEL_PARENT_MAX_ATTEMPTS) {
-                    throw ex;
-                }
+            } catch (ThreadsApiException | java.net.http.HttpTimeoutException ex) {
+                boolean propagation = isCarouselChildPropagationError(ex);
+                boolean transientFailure = sheetRun && isTransientContainerFailure(ex);
+                if (!shouldRetryCarouselParent(ex, sheetRun, transientRetried, parentTry)) throw ex;
+                if (transientFailure) transientRetried = true;
                 long delayMs = 4000L * parentTry;
-                log.warn("[THREADS] Meta rejected carousel parent with 4279004; " + "will recheck child containers and retry parent only | jobId={}, " + "attempt={}/{}, delayMs={}", jobId, parentTry, CAROUSEL_PARENT_MAX_ATTEMPTS, delayMs);
+                log.warn("[THREADS] Retry carousel parent only | jobId={}, propagation={}, transient={}, attempt={}/{}, delayMs={}",
+                        jobId, propagation, transientFailure, parentTry, CAROUSEL_PARENT_MAX_ATTEMPTS, delayMs);
                 Thread.sleep(delayMs);
                 // Never recreate children and NEVER call /threads_publish here.
                 // A failed readiness recheck aborts safely to manual review.
