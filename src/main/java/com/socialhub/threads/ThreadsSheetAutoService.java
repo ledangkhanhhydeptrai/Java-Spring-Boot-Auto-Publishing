@@ -124,6 +124,42 @@ public class ThreadsSheetAutoService {
         return ids.getFirst();
     }
 
+    public record AutoSource(String spreadsheetUrl, boolean active) {}
+    private record AutoSourceRow(UUID connectionId, String spreadsheetUrl, boolean active) {}
+
+    /**
+     * Read-only discovery of existing runs. The workspace authorization is identical
+     * to auto-status. Never starts, pauses, schedules or modifies a run.
+     */
+    public List<AutoSource> autoSources(UUID w) {
+        access.admin(w);
+        var rows = db.query("""
+                SELECT c.id, c.spreadsheet_id, c.tab_gid,
+                       bool_or(r.state IN ('QUEUED','PREPARING','RUNNING')) AS active,
+                       max(r.updated_at) AS latest
+                FROM threads_sheet_auto_runs r
+                JOIN google_sheet_connections c ON c.id=r.connection_id
+                    AND c.workspace_id=r.workspace_id
+                WHERE r.workspace_id=?
+                GROUP BY c.id,c.spreadsheet_id,c.tab_gid
+                ORDER BY active DESC,latest DESC,c.id
+                """, (rs,n) -> new AutoSourceRow(rs.getObject(1, UUID.class),
+                    "https://docs.google.com/spreadsheets/d/" + rs.getString(2)
+                        + "/edit#gid=" + rs.getString(3), rs.getBoolean(4)), w);
+        var sources = new ArrayList<AutoSource>();
+        for (var row : rows) {
+            // The existing status/pause endpoints resolve by URL. Do not offer
+            // a link if that URL would resolve to a different connection.
+            if (!row.connectionId().equals(resolve(w, row.spreadsheetUrl()))) {
+                if (row.active())
+                    throw conflict("Có đợt Threads đang chạy liên kết với Tab không còn khớp. Cần đối soát kết nối Sheet.");
+                continue; // A historical run superseded by the current connection.
+            }
+            sources.add(new AutoSource(row.spreadsheetUrl(), row.active()));
+        }
+        return List.copyOf(sources);
+    }
+
     public List<Target> accounts(UUID w) {
         access.admin(w);
         return db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now() ORDER BY display_name,id", (r, n) -> new Target(r.getObject(1, UUID.class), r.getString(2)), w);
