@@ -16,6 +16,10 @@ public interface PublishingJobService {
             OffsetDateTime scheduledAt
     );
 
+    /** Only the company Threads dispatcher invokes this internal creation path. */
+    PublishingJobDto.View createCompanyThreads(UUID postId, UUID accountId, OffsetDateTime scheduledAt);
+    PublishingJobDto.View createCompanyFanpage(UUID postId, UUID accountId, OffsetDateTime scheduledAt);
+
     Page<PublishingJobDto.View> listWorkspaceJobs(UUID workspaceId, int page, int size,
                                                   String status, UUID postId, String platform);
 

@@ -56,6 +56,7 @@ public class FacebookReelVerificationWorker {
 
     @Value("${app.facebook.sheet-run.enabled:false}")
     private boolean sheetEnabled;
+    @Value("${app.company-sheet.fanpage-dispatch.enabled:false}") private boolean companyEnabled;
 
     @Value("${app.publisher-enabled:false}")
     private boolean publisherEnabled;
@@ -99,7 +100,7 @@ public class FacebookReelVerificationWorker {
                     publishingMode
             );
 
-            if (!enabled && !sheetEnabled) {
+            if (!enabled && !sheetEnabled && !companyEnabled) {
                 log.debug("[REEL VERIFY] Disabled by configuration");
                 return;
             }
@@ -155,10 +156,13 @@ public class FacebookReelVerificationWorker {
                         AND ((CAST(? AS boolean) AND EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b
                               JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id AND g.workspace_id=a.workspace_id
                               WHERE b.publishing_job_id=j.id)) OR (CAST(? AS boolean) AND (CAST(? AS uuid) IS NULL OR EXISTS (SELECT 1 FROM facebook_bulk_run_jobs bj
-                             WHERE bj.publishing_job_id=j.id AND bj.bulk_run_id=?))))
+                             WHERE bj.publishing_job_id=j.id AND bj.bulk_run_id=?))) OR (CAST(? AS boolean) AND EXISTS(
+                             SELECT 1 FROM company_sheet_dispatch_jobs m JOIN company_sheet_sources s ON s.id=m.source_id
+                             JOIN company_sheet_draft_rows d ON d.source_id=m.source_id AND d.source_row_number=m.source_row_number
+                             WHERE m.job_id=j.id AND d.post_id=j.post_id AND s.workspace_id=a.workspace_id AND s.target_platform='FACEBOOK_PAGE')))
                         ORDER BY r.updated_at ASC
                         LIMIT 5
-                        """, sheetEnabled, enabled, FacebookBulkPilotRules.runId(pilotRunId), FacebookBulkPilotRules.runId(pilotRunId));
+                        """, sheetEnabled, enabled, FacebookBulkPilotRules.runId(pilotRunId), FacebookBulkPilotRules.runId(pilotRunId),companyEnabled);
 
             } catch (Exception e) {
 

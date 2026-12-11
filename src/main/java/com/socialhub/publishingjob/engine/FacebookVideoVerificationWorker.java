@@ -133,6 +133,7 @@ public class FacebookVideoVerificationWorker {
                   AND j.published_url IS NULL
                   AND a.platform = 'FACEBOOK_PAGE'
                   AND a.status = 'CONNECTED'
+                  AND NOT EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m WHERE m.job_id=j.id)
                   AND EXISTS (
                     SELECT 1 FROM post_media m
                     WHERE m.post_id = j.post_id AND m.media_type = 'VIDEO'

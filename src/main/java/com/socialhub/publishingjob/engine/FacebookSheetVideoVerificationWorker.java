@@ -31,6 +31,7 @@ public class FacebookSheetVideoVerificationWorker {
     private final FacebookTokenStorage tokenStorage;
     private final ObjectProvider<ConfirmedLinkSyncService> syncProvider;
     @Value("${app.facebook.sheet-run.enabled:false}") private boolean enabled;
+    @Value("${app.company-sheet.fanpage-dispatch.enabled:false}") private boolean companyEnabled;
     @Value("${app.publisher-enabled:false}") private boolean publisherEnabled;
     @Value("${FACEBOOK_PUBLISHING_MODE:MOCK}") private String mode;
     @Value("${META_BASE_URL:http://127.0.0.1:9090}") private String base;
@@ -43,7 +44,7 @@ public class FacebookSheetVideoVerificationWorker {
     public void reconcile() {
         try (var maintenanceLease = com.socialhub.maintenance.MaintenanceGate.tryEnter()) {
             if (maintenanceLease == null) return;
-            if(!enabled||!publisherEnabled||!"LIVE".equalsIgnoreCase(mode)||!"https://graph.facebook.com".equals(base)
+            if((!enabled&&!companyEnabled)||!publisherEnabled||!"LIVE".equalsIgnoreCase(mode)||!"https://graph.facebook.com".equals(base)
                     ||version==null||!version.matches("v[0-9]+\\.[0-9]+"))return;
             try {
                 var jobs=db.query("""
@@ -57,11 +58,14 @@ public class FacebookSheetVideoVerificationWorker {
                       AND j.last_error ~ '^Video uploaded to Meta [(]id=[0-9]+[)]; check processing and public permalink before confirming publication$'
                       AND (SELECT COUNT(*) FROM post_media m WHERE m.post_id=j.post_id)=1
                       AND EXISTS(SELECT 1 FROM post_media m WHERE m.post_id=j.post_id AND m.media_type='VIDEO')
-                      AND EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id
-                          AND g.workspace_id=a.workspace_id WHERE b.publishing_job_id=j.id)
+                      AND ((? AND EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id
+                          AND g.workspace_id=a.workspace_id WHERE b.publishing_job_id=j.id))
+                        OR (? AND EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m JOIN company_sheet_sources s ON s.id=m.source_id
+                          JOIN company_sheet_draft_rows d ON d.source_id=m.source_id AND d.source_row_number=m.source_row_number
+                          WHERE m.job_id=j.id AND d.post_id=j.post_id AND s.workspace_id=a.workspace_id AND s.target_platform='FACEBOOK_PAGE')))
                       AND (v.last_checked_at IS NULL OR v.last_checked_at<NOW()-INTERVAL '15 seconds')
                     ORDER BY v.last_checked_at NULLS FIRST,j.id LIMIT 5
-                    """,(r,n)->new Accepted(r.getObject(1,UUID.class),r.getInt(2),r.getString(3),r.getObject(4,UUID.class),r.getString(5),r.getObject(6,UUID.class)));
+                    """,(r,n)->new Accepted(r.getObject(1,UUID.class),r.getInt(2),r.getString(3),r.getObject(4,UUID.class),r.getString(5),r.getObject(6,UUID.class)),enabled,companyEnabled);
                 for(var job:jobs)try { verify(job); }catch(Exception ex){log.warn("[VIDEO VERIFY] deferred job={} type={}",job.job(),ex.getClass().getSimpleName());}
             }catch(RuntimeException ex){log.warn("[VIDEO VERIFY] scan deferred: {}",ex.getClass().getSimpleName());}
         }
@@ -100,9 +104,12 @@ public class FacebookSheetVideoVerificationWorker {
                     AND a.external_account_id=? AND a.platform='FACEBOOK_PAGE')
                   AND EXISTS(SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id
                     AND pa.attempt_number=j.attempt_count AND pa.status='UNKNOWN' AND pa.error_message=j.last_error)
-                  AND EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id
-                    AND g.workspace_id=? WHERE b.publishing_job_id=j.id)
-                """,id,url,j.job(),j.attempt(),j.message(),j.binding(),j.workspace(),j.page(),j.workspace());
+                  AND ((? AND EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b JOIN fanpage_pilot_control g ON g.run_id=b.bulk_run_id
+                    AND g.workspace_id=? WHERE b.publishing_job_id=j.id)) OR (? AND EXISTS(
+                    SELECT 1 FROM company_sheet_dispatch_jobs m JOIN company_sheet_sources s ON s.id=m.source_id
+                    JOIN company_sheet_draft_rows d ON d.source_id=m.source_id AND d.source_row_number=m.source_row_number
+                    WHERE m.job_id=j.id AND d.post_id=j.post_id AND s.workspace_id=? AND s.target_platform='FACEBOOK_PAGE')))
+                """,id,url,j.job(),j.attempt(),j.message(),j.binding(),j.workspace(),j.page(),enabled,j.workspace(),companyEnabled,j.workspace());
             if(changed!=1)return;
             if(db.update("UPDATE publishing_attempts SET status='SUCCESS',error_message=NULL WHERE publishing_job_id=? AND attempt_number=? AND status='UNKNOWN' AND error_message=?",j.job(),j.attempt(),j.message())!=1)
                 throw new IllegalStateException("Video attempt changed during verification");

@@ -231,6 +231,21 @@ public class UnipileAccountService {
         return rows.size() == 1 ? rows.getFirst() : null;
     }
 
+    public String bindCompanyTask(UUID w,UUID g,UUID task,String id){
+        var rows=UnipilePilotPayload.load(db,w,g,task);
+        if(rows.size()!=1 || !rows.getFirst().eligibleMedia())
+            throw new ApiException(HttpStatus.CONFLICT,"Company Group media not ready");
+        String hash=rows.getFirst().sha256();
+        accountScope(w,id);
+        if(paused(w,id)||!Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM company_sheet_group_tasks m JOIN company_sheet_sources s ON s.id=m.source_id
+              JOIN group_publishing_tasks t ON t.id=m.task_id
+              WHERE m.task_id=? AND s.workspace_id=? AND s.facebook_group_id=? AND t.status='READY')
+            """,Boolean.class,task,w,g)))throw new ApiException(HttpStatus.CONFLICT,"Company Group binding scope changed");
+        if(db.update("INSERT INTO group_unipile_task_accounts(task_id,workspace_id,account_id,approved_sha256) VALUES (?,?,?,?)",task,w,id,hash)!=1)
+            throw new ApiException(HttpStatus.CONFLICT,"Company Group binding failed");
+        return hash;
+    }
     public void bind(UUID w, UUID g, UUID task, String id, String hash) {
         accountScope(w, id);
         if (g == null || task == null) throw new ApiException(HttpStatus.BAD_REQUEST, "Group and task required");

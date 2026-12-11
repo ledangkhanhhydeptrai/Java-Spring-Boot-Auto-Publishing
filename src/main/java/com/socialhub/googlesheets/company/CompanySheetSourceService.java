@@ -1,0 +1,111 @@
+package com.socialhub.googlesheets.company;
+
+import com.socialhub.common.ApiException;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Service;
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.UUID;
+
+/** Workspace-scoped source registry. Desired state is NOT a live worker command. */
+@Service
+public class CompanySheetSourceService {
+    private static final String COLUMNS = "id, brand_name, spreadsheet_id, tab_gid, tab_name, priority, desired_enabled, created_at, updated_at, target_platform, facebook_group_id";
+    private static final String TABLE = "public.company_sheet_sources";
+    private static final RowMapper<Source> MAP = (rs, n) -> {
+        String spreadsheetId = rs.getString("spreadsheet_id");
+        int gid = rs.getInt("tab_gid");
+        return new Source(rs.getObject("id", UUID.class), rs.getString("brand_name"), spreadsheetId,
+                Integer.toString(gid), rs.getString("tab_name"), new CompanySheetSourceRules.Identity(spreadsheetId, gid).url(),
+                rs.getInt("priority"), rs.getBoolean("desired_enabled"), false,
+                rs.getObject("created_at", OffsetDateTime.class), rs.getObject("updated_at", OffsetDateTime.class), rs.getString("target_platform"), rs.getObject("facebook_group_id", UUID.class));
+    };
+    private final JdbcTemplate db;
+    private final CompanySheetAuditService audit;
+    public CompanySheetSourceService(JdbcTemplate db, CompanySheetAuditService audit) { this.db = db; this.audit = audit; }
+
+    public record Source(UUID id, String brandName, String spreadsheetId, String gid, String tabName,
+                         String spreadsheetUrl, int priority, boolean desiredEnabled, boolean dispatchIntegrated,
+                         OffsetDateTime createdAt, OffsetDateTime updatedAt, String targetPlatform, UUID facebookGroupId) {}
+    public record CreateRequest(String brandName, String spreadsheetUrl, Integer priority, String targetPlatform, UUID facebookGroupId) {
+        public CreateRequest(String brandName, String spreadsheetUrl, Integer priority, String targetPlatform) { this(brandName, spreadsheetUrl, priority, targetPlatform, null); }
+        public CreateRequest(String brandName, String spreadsheetUrl, Integer priority) { this(brandName, spreadsheetUrl, priority, null); }
+    }
+    public record MetadataRequest(String brandName, Integer priority) {}
+    public record EnabledRequest(Boolean desiredEnabled) {}
+    public record BatchResult(int changed, boolean desiredEnabled, boolean dispatchIntegrated) {}
+
+    public List<Source> list(UUID workspace) {
+        return List.copyOf(db.query("SELECT " + COLUMNS + " FROM " + TABLE
+                + " WHERE workspace_id=? ORDER BY priority, created_at, id", MAP, workspace));
+    }
+    public Source get(UUID workspace, UUID id) {
+        return one(db.query("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE workspace_id=? AND id=?", MAP, workspace, id));
+    }
+    public Source create(UUID workspace, CreateRequest request) {
+        if (request == null) throw bad("Thiếu dữ liệu Brand/Sheet");
+        final CompanySheetSourceRules.Identity identity;
+        final String name;
+        final int priority;
+        final String platform;
+        final UUID group;
+        try {
+            identity = CompanySheetSourceRules.identity(request.spreadsheetUrl());
+            name = CompanySheetSourceRules.brand(request.brandName());
+            platform = CompanySheetSourceRules.platform(request.targetPlatform());
+            group = CompanySheetSourceRules.groupDestination(platform, request.facebookGroupId());
+            priority = request.priority() == null ? 100 : CompanySheetSourceRules.priority(request.priority());
+        } catch (IllegalArgumentException e) { throw bad(e.getMessage()); }
+        if (group != null && !Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM public.facebook_groups WHERE workspace_id=? AND id=?)", Boolean.class, workspace, group)))
+            throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy Group trong workspace");
+        // Validate access and the actual company A:Y header via Phase 1 before any insertion.
+        // Never hold a DB lock during external Google requests.
+        var page = audit.audit(workspace, new CompanySheetAuditService.Request(identity.url(), 2));
+        if (!identity.spreadsheetId().equals(page.spreadsheetId()) || !Integer.toString(identity.gid()).equals(page.gid()))
+            throw bad("Google Sheets trả về nguồn khác với nguồn yêu cầu");
+        var inserted = db.query("INSERT INTO " + TABLE
+                + " (workspace_id,brand_name,spreadsheet_id,tab_gid,tab_name,priority,target_platform,facebook_group_id) VALUES (?,?,?,?,?,?,?,?)"
+                + " ON CONFLICT (workspace_id,spreadsheet_id,tab_gid) DO NOTHING RETURNING " + COLUMNS,
+                MAP, workspace, name, identity.spreadsheetId(), identity.gid(), page.tabName(), priority, platform, group);
+        if (inserted.isEmpty()) throw new ApiException(HttpStatus.CONFLICT, "Tab này đã được đăng ký trong workspace");
+        return one(inserted);
+    }
+    public Source updateMetadata(UUID workspace, UUID id, MetadataRequest request) {
+        if (request == null) throw bad("Thiếu thông tin Brand");
+        final String name;
+        final int priority;
+        try { name = CompanySheetSourceRules.brand(request.brandName()); priority = CompanySheetSourceRules.priority(request.priority()); }
+        catch (IllegalArgumentException e) { throw bad(e.getMessage()); }
+        // Source identity is immutable. Do not replace an old tab with a different tab.
+        return one(db.query("UPDATE " + TABLE + " SET brand_name=?,priority=?,updated_at=now()"
+                + " WHERE workspace_id=? AND id=? RETURNING " + COLUMNS, MAP, name, priority, workspace, id));
+    }
+    public Source setEnabled(UUID workspace, UUID id, EnabledRequest request) {
+        boolean enabled = requireEnabled(request);
+        return one(db.query("UPDATE " + TABLE + " SET desired_enabled=?,"
+                + " updated_at=CASE WHEN desired_enabled IS DISTINCT FROM ? THEN now() ELSE updated_at END"
+                + " WHERE workspace_id=? AND id=? RETURNING " + COLUMNS, MAP, enabled, enabled, workspace, id));
+    }
+    public BatchResult setAllEnabled(UUID workspace, EnabledRequest request) {
+        boolean enabled = requireEnabled(request);
+        int changed = db.update("UPDATE " + TABLE + " SET desired_enabled=?,updated_at=now()"
+                + " WHERE workspace_id=? AND desired_enabled IS DISTINCT FROM ?", enabled, workspace, enabled);
+        return new BatchResult(changed, enabled, false);
+    }
+    public CompanySheetAuditService.Page auditSource(UUID workspace, UUID id, Integer startRow) {
+        Source source = get(workspace, id);
+        return audit.audit(workspace, new CompanySheetAuditService.Request(source.spreadsheetUrl(), startRow));
+    }
+    private static boolean requireEnabled(EnabledRequest request) {
+        try { return CompanySheetSourceRules.enabled(request == null ? null : request.desiredEnabled()); }
+        catch (IllegalArgumentException e) { throw bad(e.getMessage()); }
+    }
+    private static Source one(List<Source> rows) {
+        if (rows.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy Sheet trong workspace");
+        if (rows.size() != 1) throw new IllegalStateException("Company Sheet source identity is not unique");
+        return rows.getFirst();
+    }
+    private static ApiException bad(String message) { return new ApiException(HttpStatus.BAD_REQUEST, message); }
+}

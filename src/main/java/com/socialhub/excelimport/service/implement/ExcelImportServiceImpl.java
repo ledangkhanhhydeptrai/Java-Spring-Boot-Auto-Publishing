@@ -101,7 +101,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             UUID socialAccountId,
             LocalTime publishTime
     ) {
-        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,null);
+        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,null,false,false);
     }
 
     @Override
@@ -112,12 +112,30 @@ public class ExcelImportServiceImpl implements ExcelImportService {
     ) {
         if (confirmedRows < 1 || confirmedRows > DriveMediaCenterService.MAX_DIRECT_SHEET_ROWS)
             throw badRequest("Invalid confirmed Direct Sheet row count");
-        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,confirmedRows);
+        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,confirmedRows,false,false);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public ExcelImportDto.View importCompanyFanpageSheet(UUID workspaceId, MultipartFile file, UUID socialAccountId,
+            LocalTime publishTime, int confirmedRows) {
+        if (confirmedRows < 1 || confirmedRows > DriveMediaCenterService.MAX_DIRECT_SHEET_ROWS)
+            throw badRequest("Invalid confirmed Company Sheet row count");
+        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,confirmedRows,true,false);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public ExcelImportDto.View importCompanyGroupSheet(UUID workspaceId, MultipartFile file,
+            LocalTime publishTime, int confirmedRows) {
+        if (confirmedRows < 1 || confirmedRows > DriveMediaCenterService.MAX_DIRECT_SHEET_ROWS)
+            throw badRequest("Invalid confirmed Company Group row count");
+        return importExcelInternal(workspaceId,file,null,publishTime,confirmedRows,false,true);
     }
 
     private ExcelImportDto.View importExcelInternal(
             UUID workspaceId, MultipartFile file, UUID socialAccountId,
-            LocalTime publishTime, Integer confirmedSheetRows
+            LocalTime publishTime, Integer confirmedSheetRows, boolean companyFanpage, boolean companyGroup
     ) {
         Workspace workspace = access.workspace(workspaceId);
         access.admin(workspaceId);
@@ -130,7 +148,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             throw badRequest("Excel file exceeds 10 MB");
         }
 
-        if (socialAccountId == null) {
+        if (!companyGroup && socialAccountId == null) {
             throw badRequest("socialAccountId is required");
         }
 
@@ -146,30 +164,32 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             throw badRequest("Only .xlsx files are supported");
         }
 
-        SocialAccount account = accounts.findById(socialAccountId)
+        SocialAccount account = companyGroup ? null : accounts.findById(socialAccountId)
                 .orElseThrow(() ->
                         badRequest("Social account not found")
                 );
 
-        if (!workspaceId.equals(
+        if (!companyGroup && !workspaceId.equals(
                 account.getWorkspace().getId())) {
             throw badRequest(
                     "Social account belongs to another workspace"
             );
         }
 
-        String platform = account.getPlatform();
-        if (confirmedSheetRows != null && !"THREADS".equals(platform))
+        String platform = companyGroup ? "FACEBOOK_GROUP" : account.getPlatform();
+        if (companyFanpage && !"FACEBOOK_PAGE".equals(platform))
+            throw badRequest("Company Fanpage import requires a Facebook Page account");
+        if (confirmedSheetRows != null && !companyFanpage && !companyGroup && !"THREADS".equals(platform))
             throw badRequest("Direct Sheet import requires a Threads account");
 
-        if (!Set.of("FACEBOOK_PAGE", "THREADS")
+        if (!companyGroup && !Set.of("FACEBOOK_PAGE", "THREADS")
                 .contains(platform)) {
             throw badRequest(
                     "Only FACEBOOK_PAGE and THREADS are supported"
             );
         }
 
-        if (!"CONNECTED".equals(account.getStatus())) {
+        if (!companyGroup && !"CONNECTED".equals(account.getStatus())) {
             throw badRequest(
                     "Social account is not CONNECTED"
             );
@@ -196,7 +216,9 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             );
         }
 
-        var mappedSession = "THREADS".equals(platform)
+        // Reuse the verified Drive mapping session (same authorization, immutable sources and budgets).
+        // The separate company entry point does not change legacy Fanpage import.
+        var mappedSession = ("THREADS".equals(platform) || companyFanpage || companyGroup)
                 ? (confirmedSheetRows == null ? driveMedia.beginThreadsImport(workspaceId)
                 : driveMedia.beginThreadsSheetImport(workspaceId,confirmedSheetRows)) : null;
         ParsedExcel parsed = parseExcel(bytes,mappedSession != null);
@@ -240,6 +262,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                     && !threadsLinked && !facebookLinked;
             boolean alreadyPublished = "THREADS".equals(platform)
                     ? threadsLinked || ambiguousPublished
+                    : companyGroup ? threadsLinked || facebookLinked || sharedPublished
                     : facebookLinked || ambiguousPublished;
 
             // Unknown content in H/I is also a conflict: do not auto-publish.
@@ -295,7 +318,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                               JOIN excel_imports old_import ON old_import.id = old_row.import_id
                               JOIN posts old_post ON old_post.id = old_row.post_id
                               WHERE old_import.workspace_id = ?
-                                AND old_import.social_account_id = ?
+                                AND old_import.social_account_id IS NOT DISTINCT FROM CAST(? AS uuid)
                                 AND old_import.source_sheet_name = ?
                                 AND old_row.source_row_number = ?
                                 AND old_post.content = ?
@@ -804,8 +827,8 @@ public class ExcelImportServiceImpl implements ExcelImportService {
         // SourcePublishedUrl is a single legacy field. Preserve the target
         // platform permalink when available; never save a Threads URL as
         // evidence of a Facebook publication or vice versa.
-        String targetPlatform = excelImport.getSocialAccount().getPlatform();
-        String platformUrl = "THREADS".equals(targetPlatform)
+        String targetPlatform = excelImport.getSocialAccount()==null ? "FACEBOOK_GROUP" : excelImport.getSocialAccount().getPlatform();
+        String platformUrl = "FACEBOOK_GROUP".equals(targetPlatform) ? "" : "THREADS".equals(targetPlatform)
                 ? (isThreadsUrl(row.publishedUrl()) ? row.publishedUrl() : "")
                 : (isFacebookUrl(row.facebookPublishedUrl()) ? row.facebookPublishedUrl()
                 : isFacebookUrl(row.publishedUrl()) ? row.publishedUrl() : "");

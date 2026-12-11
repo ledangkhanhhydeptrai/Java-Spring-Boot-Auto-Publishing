@@ -1,0 +1,15 @@
+package com.socialhub.googlesheets.company;
+import org.springframework.web.bind.annotation.*;
+import java.util.UUID;
+@RestController
+@RequestMapping("/api/workspaces/{workspaceId}/google-sheets/company")
+public class CompanySheetDispatchController {
+    private final CompanySheetDispatchService service;
+    public CompanySheetDispatchController(CompanySheetDispatchService service){this.service=service;}
+    @GetMapping("/dispatch")
+    public CompanySheetDispatchService.Report report(@PathVariable UUID workspaceId){return service.report(workspaceId);}
+    @PutMapping("/dispatch")
+    public CompanySheetDispatchService.Report all(@PathVariable UUID workspaceId,@RequestBody CompanySheetDispatchService.Request request){return service.configure(workspaceId,null,request);}
+    @PutMapping("/sources/{sourceId}/dispatch")
+    public CompanySheetDispatchService.Report one(@PathVariable UUID workspaceId,@PathVariable UUID sourceId,@RequestBody CompanySheetDispatchService.Request request){return service.configure(workspaceId,sourceId,request);}
+}

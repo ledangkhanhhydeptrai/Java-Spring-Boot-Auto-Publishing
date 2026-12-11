@@ -1,6 +1,7 @@
 package com.socialhub.threads;
 
 import com.socialhub.automation.ratelimit.PublishingClaimGuard;
+import com.socialhub.googlesheets.company.CompanySheetDispatchGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.socialhub.common.ApiException;
@@ -205,6 +206,7 @@ public class ThreadsPublishingService {
                     JOIN posts p ON p.id=j.post_id
                     WHERE j.status='PENDING'
                       AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs sj WHERE sj.job_id=j.id)
+                      AND NOT EXISTS (SELECT 1 FROM company_sheet_draft_rows cd WHERE cd.post_id=p.id)
                       AND a.platform='THREADS' AND a.status='CONNECTED'
                       AND a.workspace_id=p.workspace_id
                       AND p.status IN ('READY','SCHEDULED')
@@ -286,7 +288,45 @@ public class ThreadsPublishingService {
         return publishInternal(jobId, requireAdmin, dependency, null);
     }
 
+    /** Internal company dispatcher only. No REST endpoint; persisted mapping and live Sheet checks are mandatory. */
+    public ThreadsPublishingController.Result publishCompanySheet(UUID jobId, CompanySheetDispatchGuard guard) {
+        if (guard == null || !guard.enabled()) throw new ApiException(HttpStatus.CONFLICT, "Company dispatcher disabled");
+        guard.verifyJob(jobId);
+        return publishInternal(jobId, true, null, null, guard);
+    }
+
+    /** Read the account's actual Meta publishing quota; never infer it from a local cap. */
+    public boolean companyQuotaAvailable(UUID workspace, UUID accountId) {
+        access.admin(workspace);
+        if (!Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM social_accounts WHERE id=? AND workspace_id=? AND platform='THREADS'
+              AND status='CONNECTED' AND token_expires_at>now() AND external_account_id ~ '^[0-9]+$')
+            """,Boolean.class,accountId,workspace))) return false;
+        try {
+            SocialAccount a=accounts.findById(accountId).orElseThrow();
+            if(a.tokenExpiresAt==null || !a.tokenExpiresAt.isAfter(OffsetDateTime.now()) || !a.externalAccountId.matches("[0-9]+")) return false;
+            var request=HttpRequest.newBuilder(URI.create(GRAPH_BASE+a.externalAccountId+"/threads_publishing_limit?fields=quota_usage,config"))
+                .timeout(Duration.ofSeconds(20)).header("Authorization","Bearer "+decrypt(a.accessTokenEncrypted)).GET().build();
+            var response=http.send(request,HttpResponse.BodyHandlers.ofString());
+            return response.statusCode()==200 && companyQuotaHasRoom(json.readTree(response.body()));
+        } catch(Exception e) {
+            if(e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return false; // No token, response body, or credentials logged.
+        }
+    }
+    static boolean companyQuotaHasRoom(JsonNode response) {
+        if(response==null || !response.path("data").isArray() || response.path("data").size()!=1) return false;
+        var data=response.path("data").get(0);
+        var usage=data.path("quota_usage"); var total=data.path("config").path("quota_total");
+        var duration=data.path("config").path("quota_duration");
+        return usage.isIntegralNumber() && total.isIntegralNumber() && duration.isIntegralNumber()
+            && usage.canConvertToLong() && total.canConvertToLong() && duration.canConvertToLong()
+            && usage.longValue()>=0 && total.longValue()>0 && duration.longValue()>0 && usage.longValue()<total.longValue();
+    }
     private ThreadsPublishingController.Result publishInternal(UUID jobId, boolean requireAdmin, SheetSnapshot dependency, UUID sheetRunId) {
+        return publishInternal(jobId,requireAdmin,dependency,sheetRunId,null);
+    }
+    private ThreadsPublishingController.Result publishInternal(UUID jobId, boolean requireAdmin, SheetSnapshot dependency, UUID sheetRunId, CompanySheetDispatchGuard company) {
         var info = db.query("""
                 SELECT p.workspace_id, a.platform, a.status AS account_status
                 FROM publishing_jobs j
@@ -301,7 +341,13 @@ public class ThreadsPublishingService {
         if (!"CONNECTED".equals(info.getFirst().get("accountStatus")))
             throw new ApiException(HttpStatus.CONFLICT, "Threads account is not connected");
 
+        if(company!=null) {
+            UUID workspace=(UUID)info.getFirst().get("workspaceId");
+            UUID accountId=db.queryForObject("SELECT social_account_id FROM publishing_jobs WHERE id=?",UUID.class,jobId);
+            if(!companyQuotaAvailable(workspace,accountId)) throw new ApiException(HttpStatus.CONFLICT,"META_QUOTA_UNAVAILABLE");
+        }
         Claim claim = tx.execute(status -> {
+            if(company!=null) company.lockForClaim(jobId);
             String sql = """
                     UPDATE publishing_jobs j
                     SET status='PROCESSING', attempt_count=attempt_count+1,
@@ -373,6 +419,12 @@ public class ThreadsPublishingService {
             if (sheetRunId == null) {
                 sql = sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs sj WHERE sj.job_id=j.id)");
             }
+            if(company==null) {
+                // Company posts must never escape their own dispatcher via a legacy/manual entry point.
+                sql=sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND NOT EXISTS (SELECT 1 FROM company_sheet_draft_rows cd WHERE cd.post_id=p.id)");
+            } else {
+                sql=sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND j.attempt_count=0 AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs cd WHERE cd.job_id=j.id)");
+            }
             var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4)), args);
             if (rows.isEmpty()) return null;
             Claim c = rows.getFirst();
@@ -381,6 +433,7 @@ public class ThreadsPublishingService {
                 // Runtime exception rolls back the existing claim transaction, including attempt_count.
                 throw new ApiException(HttpStatus.CONFLICT, "Threads admission blocked: " + admission.name());
             }
+            if(company!=null) company.checkLocalClaim(c.jobId());
             db.update("INSERT INTO publishing_attempts (publishing_job_id,attempt_number,status) VALUES (?,?,'PROCESSING')", c.jobId(), c.attempt());
             return c;
         });
@@ -407,6 +460,7 @@ public class ThreadsPublishingService {
             if (dependency != null && !mediaSnapshot(media).equals(dependency.mediaHash()))
                 throw new IllegalStateException("Approved media snapshot changed; no Threads request");
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
+            if(company!=null) company.verifyClaimedJob(claim.jobId(),claim.text(),mediaSnapshot(media));
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
             String creationId = createThreadsContainer(base, token, claim.text(), claim.jobId(), claim.attempt(), media, sheetRunId != null);
@@ -418,6 +472,11 @@ public class ThreadsPublishingService {
             // One publish attempt only: NEVER blindly retry /threads_publish.
             settleContainerForPublish(creationId, token, claim.jobId());
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
+            if(company!=null) {
+                if(!companyQuotaAvailable((UUID)info.getFirst().get("workspaceId"),claim.accountId()))
+                    throw new IllegalStateException("Company Meta quota unavailable before publish");
+                company.verifyClaimedJob(claim.jobId(),claim.text(),mediaSnapshot(media));
+            }
             log.info("[THREADS] Publishing container | jobId={}, creationId={}", claim.jobId(), creationId);
             publishStarted = true; // Any error after this point remains uncertain.
             JsonNode published = post(base + "/threads_publish", "creation_id=" + enc(creationId), token, claim.jobId(), claim.attempt());
@@ -502,6 +561,36 @@ public class ThreadsPublishingService {
                       AND EXISTS (SELECT 1 FROM excel_imports i WHERE i.id=e.import_id AND i.social_account_id=j.social_account_id)
                     """, confirmedUrl, jobId, postId);
         });
+    }
+
+    /** Company permalink recovery is GET-only; it must never send threads_publish again. */
+    public boolean recoverCompanyPermalink(UUID workspace,UUID jobId,CompanySheetDispatchGuard guard) {
+        access.admin(workspace);
+        if(guard==null || !guard.enabled()) return false;
+        record Receipt(UUID account,String externalId) {}
+        try {
+            var receipts=db.query("""
+                SELECT a.id,j.external_post_id FROM company_sheet_dispatch_jobs m
+                JOIN company_sheet_sources s ON s.id=m.source_id
+                JOIN company_sheet_dispatch_status l ON l.source_id=s.id
+                JOIN company_sheet_discovery dis ON dis.source_id=s.id AND dis.actor_user_id=l.actor_user_id
+                JOIN company_sheet_draft_rows d ON d.source_id=m.source_id AND d.source_row_number=m.source_row_number
+                JOIN publishing_jobs j ON j.id=m.job_id AND j.post_id=d.post_id
+                JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=s.workspace_id
+                WHERE s.workspace_id=? AND j.id=? AND l.live_enabled AND s.desired_enabled AND dis.auto_enabled AND l.actor_user_id=?
+                  AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
+                  AND j.status='PUBLISHED' AND j.published_at IS NOT NULL AND j.external_post_id ~ '^[0-9]+$'
+                  AND nullif(btrim(j.published_url),'') IS NULL
+                """,(rs,n)->new Receipt(rs.getObject(1,UUID.class),rs.getString(2)),workspace,jobId,access.userId());
+            if(receipts.size()!=1)return false;
+            var r=receipts.getFirst();var account=accounts.findById(r.account()).orElseThrow();
+            if(account.tokenExpiresAt==null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now())) return false;
+            saveConfirmedPermalink(jobId,r.externalId(),fetchPermalinkWithRetry(r.externalId(),decrypt(account.accessTokenEncrypted),jobId));
+            return true;
+        } catch(Exception ex) {
+            if(ex instanceof InterruptedException)Thread.currentThread().interrupt();
+            log.warn("[THREADS] Company permalink GET failed | jobId={}, cause={}",jobId,ex.getClass().getSimpleName());return false;
+        }
     }
 
     // Scoped GET-only recovery: no container creation, job claim or publish call.

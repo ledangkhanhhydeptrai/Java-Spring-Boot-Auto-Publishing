@@ -25,6 +25,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Propagation;
 
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -71,7 +72,22 @@ public class PublishingJobServiceImpl implements PublishingJobService {
             UUID accountId,
             OffsetDateTime scheduledAt
     ) {
+        return createInternal(postId, accountId, scheduledAt, null);
+    }
 
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public PublishingJobDto.View createCompanyThreads(UUID postId, UUID accountId, OffsetDateTime scheduledAt) {
+        return createInternal(postId, accountId, scheduledAt, "THREADS");
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public PublishingJobDto.View createCompanyFanpage(UUID postId, UUID accountId, OffsetDateTime scheduledAt) {
+        return createInternal(postId,accountId,scheduledAt,"FACEBOOK_PAGE");
+    }
+    private PublishingJobDto.View createInternal(UUID postId, UUID accountId,
+            OffsetDateTime scheduledAt, String companyPlatform) {
         // Flush pending changes from the current transaction.
         entityManager.flush();
 
@@ -93,6 +109,17 @@ public class PublishingJobServiceImpl implements PublishingJobService {
 
         access.admin(p.getWorkspace().getId());
 
+        // The A:Y source has one receipt. Ordinary scheduling must not bypass its dispatcher.
+        var companyTargets = entityManager.createNativeQuery("""
+                SELECT s.target_platform FROM company_sheet_draft_rows d
+                JOIN company_sheet_sources s ON s.id=d.source_id
+                WHERE d.post_id=:post AND s.workspace_id=:workspace
+                """).setParameter("post",postId).setParameter("workspace",p.getWorkspace().getId()).getResultList();
+        if ((companyPlatform==null && !companyTargets.isEmpty()) ||
+                (companyPlatform!=null && (companyTargets.size()!=1 || !companyPlatform.equals(companyTargets.getFirst()))))
+            throw new ApiException(HttpStatus.CONFLICT,"Company Sheet jobs must use the registered source dispatcher");
+
+
         log.info(
                 "[JOB CREATE] postId={} status={} approval={}",
                 postId,
@@ -113,6 +140,9 @@ public class PublishingJobServiceImpl implements PublishingJobService {
                     "Different workspaces"
             );
         }
+
+        if (companyPlatform!=null && !companyPlatform.equals(a.getPlatform()))
+            throw new ApiException(HttpStatus.CONFLICT,"Company dispatcher requires the registered platform");
 
         if (!Set.of("FACEBOOK_PAGE", "THREADS")
                 .contains(a.getPlatform())) {
@@ -182,7 +212,7 @@ public class PublishingJobServiceImpl implements PublishingJobService {
         j.setSocialAccount(a);
 
         if ("FACEBOOK_PAGE".equals(a.getPlatform())
-                && (autoBindFacebookConnection || fanpageSheetRunEnabled)) {
+                && (autoBindFacebookConnection || fanpageSheetRunEnabled || "FACEBOOK_PAGE".equals(companyPlatform))) {
 
             if (!"CONNECTED".equals(a.getStatus())) {
                 throw new ApiException(
@@ -200,7 +230,7 @@ public class PublishingJobServiceImpl implements PublishingJobService {
                 );
             }
 
-            if (fanpageSheetRunEnabled && eligible.size() != 1) {
+            if ((fanpageSheetRunEnabled || "FACEBOOK_PAGE".equals(companyPlatform)) && eligible.size() != 1) {
                 throw new ApiException(
                         HttpStatus.CONFLICT,
                         "Multiple eligible Facebook connections; account review required"
@@ -214,7 +244,13 @@ public class PublishingJobServiceImpl implements PublishingJobService {
         j.setScheduledAt(effectiveScheduledAt);
         j.setPublishedAt(null);
 
+        if ("FACEBOOK_PAGE".equals(companyPlatform)) {
+            entityManager.createNativeQuery("SELECT set_config('app.company_sheet_fanpage_dispatch','on',true)").getSingleResult();
+        }
         PublishingJob saved = jobs.saveAndFlush(j);
+        if ("FACEBOOK_PAGE".equals(companyPlatform)) {
+            entityManager.createNativeQuery("SELECT set_config('app.company_sheet_fanpage_dispatch','off',true)").getSingleResult();
+        }
 
         log.info(
                 "[JOB CREATE] SUCCESS jobId={} postId={} accountId={} scheduledAt={}",

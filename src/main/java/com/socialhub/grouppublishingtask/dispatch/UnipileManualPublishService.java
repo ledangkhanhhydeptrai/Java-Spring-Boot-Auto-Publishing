@@ -88,21 +88,30 @@ public class UnipileManualPublishService {
 
     // Sheet execution binds the same account that was approved in the preview.
     public Result publishBound(UUID w, UUID g, UUID t, String snapshot, boolean confirmed, String expectedAccount) {
-        return publishAuthorized(w,g,t,snapshot,confirmed,expectedAccount,null);
+        return publishAuthorized(w,g,t,snapshot,confirmed,expectedAccount,null,null);
     }
 
     /** Only the Sheet runner may supply this stored, admin-authorized scope. */
     record AutoPermit(UUID connection,UUID generation) {}
     Result publishAutoBound(UUID w,UUID g,UUID t,String snapshot,String account,AutoPermit permit) {
         if(permit==null)throw conflict("Missing persisted automation authorization");
-        return publishAuthorized(w,g,t,snapshot,true,account,permit);
+        return publishAuthorized(w,g,t,snapshot,true,account,permit,null);
     }
-    private Result publishAuthorized(UUID w, UUID g, UUID t, String snapshot, boolean confirmed, String expectedAccount,AutoPermit permit) {
+    public Result publishCompanyBound(UUID w,UUID g,UUID t,String snapshot,String account,
+            com.socialhub.googlesheets.company.CompanySheetDispatchGuard company) {
+        if(company==null || !company.groupEnabled()) throw conflict("Company Group dispatch disabled");
+        company.verifyGroupTask(t);
+        return publishAuthorized(w,g,t,snapshot,true,account,null,company);
+    }
+    private Result publishAuthorized(UUID w, UUID g, UUID t, String snapshot, boolean confirmed, String expectedAccount,AutoPermit permit,
+            com.socialhub.googlesheets.company.CompanySheetDispatchGuard company) {
         if (!enabled)
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "Manual publish disabled; disable both old pilots first");
         accounts.scope(w);
         if (!confirmed || g == null || t == null || snapshot == null || !snapshot.matches("[a-f0-9]{64}"))
             throw new ApiException(HttpStatus.BAD_REQUEST, "Confirm one approved task and its current snapshot");
+        if(company==null && Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_group_tasks WHERE task_id=?)",Boolean.class,t)))
+            throw conflict("Use company Group dispatcher");
         var c = candidate(w, g, t);
         var binding = accounts.binding(w, t);
         if (binding == null || !snapshot.equals(binding.hash()) || !validReady(c, snapshot))
@@ -118,6 +127,7 @@ public class UnipileManualPublishService {
                 w, g, t, c.externalGroupId(), snapshot, c.hasMedia(), () -> {
             var b = accounts.binding(w, t);
             if (b == null || !account.equals(b.accountId()) || !snapshot.equals(b.hash())) return false;
+            if(company!=null) company.verifyGroupTask(t);
             var live = accounts.checkGroup(w, g, account);
             return live.eligible() && live.admin();
         });
@@ -131,6 +141,13 @@ public class UnipileManualPublishService {
                 throw conflict("Workspace has a provider restriction; resolve it before further pilot publishing");
             if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM group_dispatch_outbox WHERE state='DIRECT_RESERVED' AND created_at>now()-interval '60 seconds')", Boolean.class)))
                 throw conflict("Manual pilot cooldown; wait at least 60 seconds between requests");
+            if(company==null && Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM company_sheet_group_tasks m JOIN group_publishing_tasks t ON t.id=m.task_id
+                  JOIN group_dispatch_inbox i ON i.task_id=t.id JOIN facebook_groups g ON g.id=t.facebook_group_id
+                  LEFT JOIN group_unipile_task_accounts a ON a.task_id=t.id
+                  WHERE (g.external_group_id=(SELECT external_group_id FROM facebook_groups WHERE id=?) OR a.account_id=?)
+                    AND i.started_at>now()-interval '5 minutes')
+                """,Boolean.class,g,account)))throw conflict("Company Group cooldown");
             if(permit!=null) {
                 // Serialize pause and the one-time send reservation; never claim a task outside the persisted batch.
                 var permits=db.query("""
@@ -159,6 +176,25 @@ public class UnipileManualPublishService {
                     SELECT COUNT(*) FROM group_publishing_tasks WHERE facebook_group_id=? AND ((status='PUBLISHED' AND (published_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date=(now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date) OR (status='NEEDS_REVIEW' AND EXISTS(SELECT 1 FROM group_dispatch_inbox i WHERE i.task_id=group_publishing_tasks.id AND (COALESCE(i.completed_at,i.started_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::date=(now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date)))
                     """,Long.class,g);
                 if(today==null||today>=10)throw conflict("Automation daily limit reached; reconcile before continuing");
+            }
+            if(company!=null){
+                company.lockGroupTask(t);
+                // Preserve the existing provider restriction and conservative Group daily ceiling.
+                if(Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM group_dispatch_inbox i JOIN group_publishing_tasks t ON t.id=i.task_id
+                        LEFT JOIN group_unipile_task_accounts a ON a.task_id=t.id
+                        JOIN facebook_groups g ON g.id=t.facebook_group_id
+                        WHERE (g.external_group_id=(SELECT external_group_id FROM facebook_groups WHERE id=?) OR a.account_id=?)
+                          AND i.started_at>now()-interval '5 minutes')
+                    """,Boolean.class,g,account)))throw conflict("Company Group cooldown");
+                Long used=db.queryForObject("""
+                    SELECT count(*) FROM group_publishing_tasks t JOIN facebook_groups g ON g.id=t.facebook_group_id
+                    LEFT JOIN group_dispatch_inbox i ON i.task_id=t.id
+                    WHERE g.external_group_id=(SELECT external_group_id FROM facebook_groups WHERE id=?)
+                       AND (coalesce(i.started_at,t.published_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::date=(now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+                    """,Long.class,g);
+                if(used==null||used>=10)throw conflict("Company Group daily limit reached");
+                db.queryForObject("SELECT set_config('app.company_sheet_group_claim',?,true)",String.class,t.toString());
             }
             var current = candidate(w, g, t);
             var b = accounts.binding(w, t);

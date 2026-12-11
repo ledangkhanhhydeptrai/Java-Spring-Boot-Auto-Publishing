@@ -38,6 +38,8 @@ final class GroupDispatchClaimStore {
                             WHERE g.workspace_id = ? AND g.id = ?
                               AND (CAST(? AS uuid) IS NULL OR t.id=?)
                               AND t.status = 'READY' AND t.scheduled_at <= now()
+                              AND (NOT EXISTS(SELECT 1 FROM company_sheet_group_tasks m WHERE m.task_id=t.id)
+                                   OR current_setting('app.company_sheet_group_claim',true)=t.id::text)
                               AND p.approval_status = 'APPROVED'
                               AND p.status IN ('READY','SCHEDULED','PUBLISHED')
                               AND NOT EXISTS (SELECT 1 FROM group_dispatch_outbox o WHERE o.task_id = t.id)

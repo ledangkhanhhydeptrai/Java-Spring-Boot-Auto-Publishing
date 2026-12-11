@@ -67,6 +67,7 @@ public class ConfirmedLinkSyncService {
     public void syncPublishedFanpageJobAfterCommit(UUID jobId) {
         if (legacyWorkers || jobId == null) return;
         try {
+            if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs WHERE job_id=?)",Boolean.class,jobId)))return;
             if (!TransactionSynchronizationManager.isActualTransactionActive()
                     || !TransactionSynchronizationManager.isSynchronizationActive()) {
                 log.warn("[FANPAGE WRITEBACK] No active commit hook for job={}; periodic sync retained", jobId);

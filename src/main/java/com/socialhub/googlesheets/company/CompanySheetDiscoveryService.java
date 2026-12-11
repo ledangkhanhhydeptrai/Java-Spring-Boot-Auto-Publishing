@@ -1,0 +1,185 @@
+package com.socialhub.googlesheets.company;
+
+import com.socialhub.common.ApiException;
+import com.socialhub.maintenance.MaintenanceGate;
+import com.socialhub.security.AccessService;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.OffsetDateTime;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** Opt-in, restart-safe recurring scans. Only creates drafts via the existing validated import. */
+@Service
+public class CompanySheetDiscoveryService implements DisposableBean {
+    private final JdbcTemplate db;
+    private final AccessService access;
+    private final CompanySheetSourceService sources;
+    private final CompanySheetDraftService drafts;
+    private final TransactionTemplate tx;
+    private final boolean configured;
+    private final ExecutorService executor=Executors.newSingleThreadExecutor();
+    private final AtomicBoolean busy=new AtomicBoolean();
+
+    public CompanySheetDiscoveryService(JdbcTemplate db,AccessService access,CompanySheetSourceService sources,
+            CompanySheetDraftService drafts,TransactionTemplate tx,
+            @Value("${app.company-sheet.discovery.enabled:false}") boolean discoveryEnabled,
+            @Value("${app.company-sheet.draft-import.enabled:false}") boolean draftEnabled,
+            @Value("${app.runtime.role:api}") String role) {
+        this.db=db; this.access=access; this.sources=sources; this.drafts=drafts; this.tx=tx;
+        this.configured=discoveryEnabled && draftEnabled && "api".equalsIgnoreCase(role);
+    }
+    public record Request(Boolean enabled) {}
+    public record Status(UUID sourceId, boolean sourceEnabled, boolean autoEnabled, boolean workerConfigured,
+            int nextRow, OffsetDateTime nextDueAt, OffsetDateTime lastScanAt, OffsetDateTime lastCycleAt,
+            String state, int lastPageImported, boolean scanLimitReached, int consecutiveErrors,
+            boolean dispatchIntegrated) {}
+    private record Claim(UUID workspace,UUID source,UUID actor,int row,UUID token,int errors) {}
+
+    public Status status(UUID w,UUID source) {
+        access.admin(w);
+        var s=sources.get(w,source);
+        boolean platformConfigured=configured && drafts.importEnabled(s.targetPlatform());
+        var rows=db.query("""
+                SELECT auto_enabled,next_row,next_due_at,last_scan_at,last_cycle_at,last_state,
+                       last_page_imported,last_scan_limit_reached,consecutive_errors,
+                       coalesce(lease_until>now(),false) AS active
+                FROM company_sheet_discovery WHERE source_id=?
+                """,(rs,n)->new Status(source,s.desiredEnabled(),rs.getBoolean(1),platformConfigured,rs.getInt(2),
+                    rs.getObject(3,OffsetDateTime.class),rs.getObject(4,OffsetDateTime.class),
+                    rs.getObject(5,OffsetDateTime.class),
+                    "AUTH_REQUIRED".equals(rs.getString(6)) ? "AUTH_REQUIRED" :
+                      !s.desiredEnabled() || !rs.getBoolean(1) ? "PAUSED" :
+                      !platformConfigured ? "WORKER_DISABLED" : rs.getBoolean(10) ? "SCANNING" : rs.getString(6),
+                    rs.getInt(7),rs.getBoolean(8),rs.getInt(9),false),source);
+        return rows.isEmpty()?new Status(source,s.desiredEnabled(),false,platformConfigured,2,null,null,null,"NOT_AUTHORIZED",0,false,0,false):rows.getFirst();
+    }
+
+    /** Separate authorization is required: registry desired state alone cannot authorize a background import. */
+    public Status configure(UUID w,UUID source,Request request) {
+        access.admin(w);
+        if(request==null || request.enabled()==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Thiếu enabled");
+        boolean enable=request.enabled();
+        UUID actor=access.userId();
+        tx.executeWithoutResult(st->{
+            access.admin(w);
+            var locked=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND id=? FOR UPDATE",
+                    (rs,n)->rs.getObject(1,UUID.class),w,source);
+            if(locked.size()!=1) throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy Sheet");
+            if(enable) {
+                if (!drafts.importEnabled(sources.get(w,source).targetPlatform()))
+                    throw new ApiException(HttpStatus.CONFLICT,"Draft import chưa bật cho nền tảng này");
+                db.update("""
+                        INSERT INTO company_sheet_discovery(source_id,actor_user_id,auto_enabled,last_state)
+                        VALUES(?,?,true,'WAIT_SCAN')
+                        ON CONFLICT(source_id) DO UPDATE SET actor_user_id=excluded.actor_user_id,
+                          auto_enabled=true, next_due_at=now(), lease_token=NULL, lease_until=NULL,
+                          last_state='WAIT_SCAN',consecutive_errors=0,updated_at=now()
+                        WHERE NOT company_sheet_discovery.auto_enabled
+                           OR company_sheet_discovery.actor_user_id<>excluded.actor_user_id
+                        """,source,actor);
+            } else {
+                db.update("""
+                        UPDATE company_sheet_discovery SET auto_enabled=false,lease_token=NULL,lease_until=NULL,
+                          last_state='PAUSED',updated_at=now() WHERE source_id=?
+                        """,source);
+            }
+        });
+        return status(w,source);
+    }
+
+    @Scheduled(initialDelay=15000,fixedDelay=10000)
+    public void tick() {
+        if(!configured || !busy.compareAndSet(false,true)) return;
+        try {
+            executor.submit(()->{
+                try(var lease=MaintenanceGate.tryEnter()) {
+                    if(lease==null) return;
+                    claim().ifPresent(this::scan);
+                } catch(RuntimeException ex) {
+                    LoggerFactory.getLogger(getClass()).warn("Company Sheet discovery tick failed: {}",ex.getClass().getSimpleName());
+                } finally {busy.set(false);}
+            });
+        } catch(RejectedExecutionException ex) {busy.set(false);}
+    }
+
+    private Optional<Claim> claim() {
+        UUID token=UUID.randomUUID();
+        return db.query("""
+                WITH picked AS (
+                    SELECT d.source_id FROM company_sheet_discovery d
+                    JOIN company_sheet_sources s ON s.id=d.source_id
+                    WHERE d.auto_enabled=true AND s.desired_enabled=true AND d.next_due_at<=now()
+                      AND (s.target_platform='THREADS' OR (s.target_platform='FACEBOOK_PAGE' AND ?) OR (s.target_platform='FACEBOOK_GROUP' AND ?))
+                      AND (d.lease_until IS NULL OR d.lease_until<=now())
+                    ORDER BY d.next_due_at,s.priority,s.created_at,s.id
+                    LIMIT 1 FOR UPDATE OF d SKIP LOCKED
+                )
+                UPDATE company_sheet_discovery d SET lease_token=?,lease_until=now()+interval '20 minutes',
+                    updated_at=now()
+                FROM picked p,company_sheet_sources s
+                WHERE d.source_id=p.source_id AND s.id=d.source_id
+                RETURNING s.workspace_id,d.source_id,d.actor_user_id,d.next_row,d.lease_token,d.consecutive_errors
+                """,(rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),
+                      rs.getInt(4),rs.getObject(5,UUID.class),rs.getInt(6)),drafts.importEnabled("FACEBOOK_PAGE"),drafts.importEnabled("FACEBOOK_GROUP"),token).stream().findFirst();
+    }
+
+    private void scan(Claim c) {
+        var previous=SecurityContextHolder.getContext();
+        try {
+            String role=db.queryForObject("SELECT role FROM users WHERE id=?",String.class,c.actor());
+            if(role==null || role.isBlank()) throw new ApiException(HttpStatus.FORBIDDEN,"Không có quyền chạy tự động");
+            var context=SecurityContextHolder.createEmptyContext();
+            context.setAuthentication(new UsernamePasswordAuthenticationToken(c.actor().toString(),null,
+                    List.of(new SimpleGrantedAuthority("ROLE_"+role))));
+            SecurityContextHolder.setContext(context);
+            access.admin(c.workspace());
+            if(!sources.get(c.workspace(),c.source()).desiredEnabled()) { release(c); return; }
+            var p=drafts.preview(c.workspace(),c.source(),new CompanySheetDraftService.Request(c.row(),null,false));
+            int imported=0;
+            if(p.eligible()>0) {
+                var r=drafts.confirmAutomatic(c.workspace(),c.source(),
+                        new CompanySheetDraftService.Request(c.row(),p.fingerprint(),true),c.token());
+                imported=r.imported();
+            }
+            var next=CompanySheetDiscoveryRules.afterPage(p.nextRow());
+            String state=p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
+                    p.scanLimitReached()&&next.cycleComplete()?"SCAN_LIMIT":
+                    next.cycleComplete()?"WAIT_NEXT_CYCLE":"WAIT_NEXT_PAGE";
+            db.update("""
+                    UPDATE company_sheet_discovery SET next_row=?,
+                      next_due_at=now()+make_interval(secs=>?),lease_token=NULL,lease_until=NULL,
+                      last_scan_at=now(),last_cycle_at=CASE WHEN ? THEN now() ELSE last_cycle_at END,
+                      last_state=?,last_page_imported=?,last_scan_limit_reached=?,
+                      consecutive_errors=0,updated_at=now()
+                    WHERE source_id=? AND lease_token=? AND auto_enabled=true
+                    """,next.nextRow(),next.delaySeconds(),next.cycleComplete(),state,imported,p.scanLimitReached(),c.source(),c.token());
+        } catch(RuntimeException ex) {
+            boolean denied=ex instanceof ApiException a && (a.status==HttpStatus.FORBIDDEN || a.status==HttpStatus.UNAUTHORIZED);
+            int errors=Math.min(1000000,c.errors()+1);
+            // Pause on authorization failure; never log content, media URLs, or tokens.
+            db.update("""
+                    UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,
+                       next_due_at=now()+make_interval(secs=>?),last_scan_at=now(),last_state=?,
+                       consecutive_errors=?,auto_enabled=CASE WHEN ? THEN false ELSE auto_enabled END,
+                       updated_at=now() WHERE source_id=? AND lease_token=?
+                    """,CompanySheetDiscoveryRules.errorDelay(errors),denied?"AUTH_REQUIRED":"RETRY_SCAN",errors,denied,c.source(),c.token());
+            LoggerFactory.getLogger(getClass()).warn("Company Sheet discovery source {} failed: {}",c.source(),ex.getClass().getSimpleName());
+        } finally {SecurityContextHolder.setContext(previous);}
+    }
+    private void release(Claim c) {
+        db.update("UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,updated_at=now() WHERE source_id=? AND lease_token=?",c.source(),c.token());
+    }
+    @Override public void destroy(){executor.shutdownNow();}
+}

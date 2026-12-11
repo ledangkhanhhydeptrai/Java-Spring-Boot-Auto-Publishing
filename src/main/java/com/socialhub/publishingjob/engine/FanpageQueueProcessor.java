@@ -1,6 +1,7 @@
 package com.socialhub.publishingjob.engine;
 
 import com.socialhub.automation.ratelimit.PublishingClaimGuard;
+import com.socialhub.googlesheets.company.CompanySheetDispatchGuard;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.socialhub.facebookoauth.storage.FacebookTokenStorage;
@@ -33,6 +34,7 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class FanpageQueueProcessor {
 
+    @Value("${app.publisher-enabled:false}") private boolean publisherEnabled;
     private static final int MAX_ATTEMPTS = 3;
 
     private static final String UNKNOWN_OUTCOME =
@@ -403,6 +405,7 @@ public class FanpageQueueProcessor {
                                 )
                                   AND a.platform = 'FACEBOOK_PAGE'
                                   AND a.status = 'CONNECTED'
+                                  AND NOT EXISTS (SELECT 1 FROM company_sheet_draft_rows cd WHERE cd.post_id=j.post_id)
                                   AND (
                                       (j.facebook_connection_id IS NOT NULL AND EXISTS (
                                           SELECT 1 FROM facebook_page_connections fc
@@ -693,6 +696,7 @@ public class FanpageQueueProcessor {
                             
                                   AND a.platform = 'FACEBOOK_PAGE'
                                   AND a.status = 'CONNECTED'
+                                  AND NOT EXISTS (SELECT 1 FROM company_sheet_draft_rows cd WHERE cd.post_id=j.post_id)
                                   AND (CAST(? AS UUID) IS NULL OR j.facebook_connection_id IS NOT NULL)
                                   AND (
                                       (j.facebook_connection_id IS NOT NULL AND EXISTS (
@@ -918,6 +922,7 @@ public class FanpageQueueProcessor {
                               AND j.external_post_id IS NULL AND j.published_at IS NULL
                               AND j.published_url IS NULL
                               AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED'
+                                  AND NOT EXISTS(SELECT 1 FROM company_sheet_draft_rows cd WHERE cd.post_id=j.post_id)
                                   AND (
                                       (j.facebook_connection_id IS NOT NULL AND EXISTS (
                                           SELECT 1 FROM facebook_page_connections fc
@@ -994,15 +999,46 @@ public class FanpageQueueProcessor {
         publish(job, false);
     }
 
-    private void publish(ClaimedJob job, boolean exactQueuedJob) {
+    public boolean companyReady(){return publisherEnabled && isLive() && LIVE_URL.equals(metaBaseUrl)
+            && graphVersion!=null && graphVersion.matches("v[0-9]+\\.[0-9]+") && maxImagesPerPost>=1;}
+    public String publishCompanySheet(UUID jobId,CompanySheetDispatchGuard guard){
+        if(!guard.fanpageEnabled()||!companyReady()) throw new IllegalStateException("Company Fanpage LIVE is disabled");
+        guard.verifyFanpageJob(jobId);
+        if(Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM post_media m JOIN publishing_jobs j ON j.post_id=m.post_id
+                WHERE j.id=? AND ((m.media_type='VIDEO' AND NOT ?) OR (m.media_type='REEL' AND NOT ?)))
+            """,Boolean.class,jobId,videoPublishingEnabled||sheetRunEnabled,reelsPublishingEnabled||sheetRunEnabled)))
+            throw new IllegalStateException("Company video/reel publishing is disabled");
+        var claimed=transactions.execute(tx->{
+            guard.lockForFanpageClaim(jobId);
+            var rows=db.query("""
+                UPDATE publishing_jobs j SET status='PROCESSING',attempt_count=1,processing_started_at=NOW(),
+                  locked_until=NOW()+INTERVAL '10 minutes',next_retry_at=NULL
+                WHERE j.id=? AND j.status='PENDING' AND j.attempt_count=0 AND coalesce(j.scheduled_at,j.created_at)<=now()
+                  AND EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m JOIN company_sheet_sources s ON s.id=m.source_id
+                      WHERE m.job_id=j.id AND s.target_platform='FACEBOOK_PAGE')
+                RETURNING j.id,j.attempt_count
+                """,(rs,n)->new ClaimedJob(rs.getObject(1,UUID.class),rs.getInt(2)),jobId);
+            if(rows.size()!=1)return null;
+            if(PublishingClaimGuard.checkCompanyFanpage(db,jobId)!=PublishingClaimGuard.Decision.ALLOWED){tx.setRollbackOnly();return null;}
+            guard.checkFanpageLocalClaim(jobId);
+            db.update("INSERT INTO publishing_attempts(publishing_job_id,attempt_number,status) VALUES (?,1,'PROCESSING')",jobId);
+            return rows.getFirst();
+        });
+        if(claimed!=null)publish(claimed,false,guard);
+        return db.queryForObject("SELECT status FROM publishing_jobs WHERE id=?",String.class,jobId);
+    }
+    private void publish(ClaimedJob job, boolean exactQueuedJob) {publish(job,exactQueuedJob,null);}
+    private void publish(ClaimedJob job, boolean exactQueuedJob,CompanySheetDispatchGuard company) {
         boolean requestMayHaveBeenSent = false;
 
         try {
             // Defensive check after claiming the job, before processing its payload.
             requireApprovedForPublish(job);
-            UUID exactRun = sheetRunEnabled ? job.run() : pilotRun();
-            var resolvedSheetScope = sheetRunEnabled ? sheetScope(exactRun) : null;
-            if (sheetRunEnabled && (exactRun == null || !FanpageSheetRunScope.runInScope(db, resolvedSheetScope, exactRun)))
+            if(company!=null)company.verifyFanpageJob(job.id());
+            UUID exactRun = company!=null ? null : sheetRunEnabled ? job.run() : pilotRun();
+            var resolvedSheetScope = company==null && sheetRunEnabled ? sheetScope(exactRun) : null;
+            if (company==null && sheetRunEnabled && (exactRun == null || !FanpageSheetRunScope.runInScope(db, resolvedSheetScope, exactRun)))
                 throw new IllegalStateException("Job is outside the approved Sheet Page scope");
             if (exactRun != null && !Boolean.TRUE.equals(db.queryForObject("""
                     SELECT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs bj
@@ -1021,7 +1057,7 @@ public class FanpageQueueProcessor {
 
             // Read all media before any request. Deterministic ordering.
             List<Map<String, Object>> mediaRows = db.queryForList("""
-                    SELECT m.media_type, m.public_url
+                    SELECT m.id,m.media_type, m.public_url
                     FROM post_media m
                     JOIN publishing_jobs j ON j.post_id = m.post_id
                     WHERE j.id = ?
@@ -1066,10 +1102,12 @@ public class FanpageQueueProcessor {
                     throw new IllegalStateException("Unsupported media type: " + type);
                 }
             }
-            if (videoUrl != null && ((isBulkProcessing() && !bulkVideoAllowed()) || (!sheetRunEnabled && !videoPublishingEnabled) || !isLive())) {
+            if (company!=null && ((videoUrl!=null && !videoPublishingEnabled && !sheetRunEnabled) || (reelUrl!=null && !reelsPublishingEnabled && !sheetRunEnabled)))
+                throw new IllegalStateException("Company video/reel publishing is disabled");
+            if (company==null && videoUrl != null && ((isBulkProcessing() && !bulkVideoAllowed()) || (!sheetRunEnabled && !videoPublishingEnabled) || !isLive())) {
                 throw new IllegalStateException("Page VIDEO requires enabled LIVE video publishing and, for bulk, an enabled scoped AV pilot with verification");
             }
-            if (reelUrl != null && ((isBulkProcessing() && !bulkReelAllowed()) || (!sheetRunEnabled && !reelsPublishingEnabled) || !isLive())) {
+            if (company==null && reelUrl != null && ((isBulkProcessing() && !bulkReelAllowed()) || (!sheetRunEnabled && !reelsPublishingEnabled) || !isLive())) {
                 throw new IllegalStateException("Page REEL requires enabled LIVE reel publishing and, for bulk, an enabled scoped AV pilot with verification");
             }
             // MOCK photo publishing is permitted only against the fixed localhost
@@ -1086,7 +1124,7 @@ public class FanpageQueueProcessor {
             if (workspaceId == null) {
                 throw new IllegalStateException("Facebook workspace ID is missing");
             }
-            if (sheetRunEnabled && (!resolvedSheetScope.workspace().equals(workspaceId) || !resolvedSheetScope.allows(pageId)
+            if (company==null && sheetRunEnabled && (!resolvedSheetScope.workspace().equals(workspaceId) || !resolvedSheetScope.allows(pageId)
                     || row.get("facebook_connection_id") == null)) {
                 throw new IllegalStateException("Sheet run requires the approved Page and bound Facebook connection");
             }
@@ -1095,6 +1133,11 @@ public class FanpageQueueProcessor {
                 throw new IllegalStateException("Post content must not be empty");
             }
 
+            final String companyMedia=company==null?null:mediaRows.stream()
+                .map(m->m.get("id")+":"+m.get("media_type")+":"+m.get("public_url"))
+                .collect(java.util.stream.Collectors.joining("\n"));
+            final UUID companyBinding=company==null?null:(UUID)row.get("facebook_connection_id");
+            if(company!=null)company.verifyClaimedFanpageJob(job.id(),content,companyMedia,companyBinding,pageId);
             String token;
             if (isMock()) {
                 token = System.getenv("META_PAGE_TOKEN_" + pageId);
@@ -1133,7 +1176,8 @@ public class FanpageQueueProcessor {
                 throw new IllegalStateException("Facebook Page access token is missing");
             }
 
-            validateConfiguration(exactQueuedJob);
+            if(company==null)validateConfiguration(exactQueuedJob);
+            else if(!companyReady()||row.get("facebook_connection_id")==null)throw new IllegalStateException("Company Fanpage configuration changed");
             String endpoint;
             String requestBody;
             String accessToken = "&access_token=" + formEncode(token);
@@ -1143,9 +1187,11 @@ public class FanpageQueueProcessor {
                 // Do not mark PUBLISHED merely because Meta accepted FINISH.
                 // Meta may still encode the Reel asynchronously. No blind retries.
                 requireApprovedForPublish(job);
+                if(company!=null)company.verifyClaimedFanpageJob(job.id(),content,companyMedia,companyBinding,pageId);
                 extendLease(job);
                 requestMayHaveBeenSent = true;
-                String reelId = publishPageReel(client, pageId, token, content, reelUrl, job);
+                String reelId = publishPageReel(client, pageId, token, content, reelUrl, job,
+                        ()->{if(company!=null)company.verifyClaimedFanpageJob(job.id(),content,companyMedia,companyBinding,pageId);});
                 markNeedsReview(job, "Facebook Reel FINISH accepted (video_id=" + reelId
                         + "); verify status/permalink before completing publication");
                 log.info("[FACEBOOK REELS] finish accepted job={} videoId={} needs review", job.id(), reelId);
@@ -1158,6 +1204,7 @@ public class FanpageQueueProcessor {
                 // We intentionally keep the post in NEEDS_REVIEW until actual
                 // publication is reconciled via Meta video status/permalink.
                 requireApprovedForPublish(job);
+                if(company!=null)company.verifyClaimedFanpageJob(job.id(),content,companyMedia,companyBinding,pageId);
                 extendLease(job);
                 requestMayHaveBeenSent = true;
                 JdkClientHttpRequestFactory videoFactory = new JdkClientHttpRequestFactory(
@@ -1205,6 +1252,7 @@ public class FanpageQueueProcessor {
                             + "&published=false" + accessToken;
                     // Any network attempt may have reached Meta. Never blindly retry.
                     requireApprovedForPublish(job);
+                    if(company!=null)company.verifyClaimedFanpageJob(job.id(),content,companyMedia,companyBinding,pageId);
                     requestMayHaveBeenSent = true;
                     JsonNode uploaded = sendMetaPost(client, pageId, "/photos", uploadBody);
                     String photoId = uploaded.path("id").asText();
@@ -1234,6 +1282,7 @@ public class FanpageQueueProcessor {
             }
             // Final preflight before the public publishing request.
             requireApprovedForPublish(job);
+            if(company!=null)company.verifyClaimedFanpageJob(job.id(),content,companyMedia,companyBinding,pageId);
             requestMayHaveBeenSent = true;
             JsonNode result = sendMetaPost(client, pageId, endpoint, requestBody);
             String photoId = result.path("id").asText();
@@ -1275,6 +1324,7 @@ public class FanpageQueueProcessor {
                     SELECT j.id, j.attempt_count FROM publishing_jobs j
                     JOIN social_accounts a ON a.id=j.social_account_id
                     WHERE a.platform='FACEBOOK_PAGE' AND j.status = 'PROCESSING'
+                      AND NOT EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m WHERE m.job_id=j.id)
                       AND j.locked_until < NOW() - INTERVAL '5 minutes'
                       AND j.external_post_id IS NULL
                       AND (CAST(? AS uuid) IS NULL OR EXISTS (
@@ -1366,7 +1416,7 @@ public class FanpageQueueProcessor {
      * after START is an ambiguous outcome and requires manual reconciliation.
      */
     private String publishPageReel(RestClient client, String pageId, String token,
-                                   String description, String publicVideoUrl, ClaimedJob job)
+                                   String description, String publicVideoUrl, ClaimedJob job, Runnable beforeRequest)
             throws Exception {
         // Restrict CDN sources to the same configured trusted Cloudinary host.
         URI source = URI.create(publicVideoUrl);
@@ -1378,6 +1428,7 @@ public class FanpageQueueProcessor {
         }
         String auth = "&access_token=" + formEncode(token);
         requireApprovedForPublish(job);
+        beforeRequest.run();
         JsonNode started = sendMetaPost(client, pageId, "/video_reels", "upload_phase=start" + auth);
         String videoId = started.path("video_id").asText("");
         if (!videoId.matches("[0-9]+")) {
@@ -1393,6 +1444,7 @@ public class FanpageQueueProcessor {
         log.info("[FACEBOOK REELS] START accepted job={} videoId={}", job.id(), videoId);
         extendLease(job);
         requireApprovedForPublish(job);
+        beforeRequest.run();
         java.net.http.HttpRequest upload = java.net.http.HttpRequest.newBuilder(
                         URI.create("https://rupload.facebook.com/video-upload/" + graphVersion + "/" + videoId))
                 .timeout(Duration.ofSeconds(120))
@@ -1417,6 +1469,7 @@ public class FanpageQueueProcessor {
         requireApprovedForPublish(job);
         String finish = "upload_phase=finish&video_id=" + formEncode(videoId)
                 + "&video_state=PUBLISHED&description=" + formEncode(description) + auth;
+        beforeRequest.run();
         JsonNode finished = sendMetaPost(client, pageId, "/video_reels", finish);
         if (finished.has("success") && !finished.path("success").asBoolean(false)) {
             throw new IllegalStateException("Reels FINISH returned success=false for video_id=" + videoId);

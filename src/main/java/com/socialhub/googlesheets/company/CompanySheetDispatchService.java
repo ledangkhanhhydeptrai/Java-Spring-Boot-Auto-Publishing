@@ -1,0 +1,291 @@
+package com.socialhub.googlesheets.company;
+
+import com.socialhub.common.ApiException;
+import com.socialhub.maintenance.MaintenanceGate;
+import com.socialhub.postapproval.service.interfaces.PostApprovalService;
+import com.socialhub.publishingjob.service.interfaces.PublishingJobService;
+import com.socialhub.security.AccessService;
+import com.socialhub.threads.ThreadsPublishingService;
+import com.socialhub.publishingjob.engine.FanpageQueueProcessor;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+import java.time.OffsetDateTime;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** One outstanding company Threads row per active workspace, strict source order. No blind retries. */
+@Service
+public class CompanySheetDispatchService implements DisposableBean {
+    private final JdbcTemplate db;
+    private final AccessService access;
+    private final CompanySheetDispatchGuard guard;
+    private final CompanySheetDiscoveryService discovery;
+    private final PostApprovalService approvals;
+    private final PublishingJobService jobs;
+    private final ThreadsPublishingService publisher;
+    private final FanpageQueueProcessor fanpage;
+    private final CompanySheetGroupDispatch group;
+    private final int fanpageCap;
+    private final TransactionTemplate tx;
+    private final int cap;
+    private final AtomicBoolean busy=new AtomicBoolean();
+    private final ExecutorService executor=Executors.newSingleThreadExecutor();
+    public CompanySheetDispatchService(JdbcTemplate db,AccessService access,CompanySheetDispatchGuard guard,
+        CompanySheetDiscoveryService discovery,PostApprovalService approvals,PublishingJobService jobs,
+        ThreadsPublishingService publisher,FanpageQueueProcessor fanpage,CompanySheetGroupDispatch group,TransactionTemplate tx,
+        @Value("${app.threads.multi-plan.max-per-24-hours:50}") int cap,
+        @Value("${app.facebook.sheet-run.allocation-max-posts-per-day:10}") int fanpageCap){
+        this.db=db;this.access=access;this.guard=guard;this.discovery=discovery;this.approvals=approvals;
+        this.jobs=jobs;this.publisher=publisher;this.fanpage=fanpage;this.group=group;this.tx=tx;this.cap=cap;this.fanpageCap=fanpageCap;
+    }
+    public record Request(Boolean enabled,Boolean confirmLive){}
+    public record SourceStatus(UUID sourceId,String brand,boolean desiredEnabled,boolean liveAuthorized,String state,
+        OffsetDateTime nextCheckAt,OffsetDateTime updatedAt,String targetPlatform){}
+    public record Report(boolean configured,List<SourceStatus> sources){}
+    private record Source(UUID workspace,UUID source,UUID actor,boolean scanReady,String platform){}
+    private record Work(int row,UUID post,UUID job,String state,boolean mapped){}
+
+    public Report report(UUID w){
+        access.admin(w);
+        return new Report(guard.anyEnabled(),List.copyOf(db.query("""
+            SELECT s.id,s.brand_name,s.desired_enabled,coalesce(l.live_enabled,false),
+                CASE WHEN NOT s.desired_enabled OR NOT coalesce(l.live_enabled,false) THEN 'PAUSED'
+                     WHEN NOT (CASE WHEN s.target_platform='THREADS' THEN CAST(? AS boolean) WHEN s.target_platform='FACEBOOK_PAGE' THEN CAST(? AS boolean) ELSE CAST(? AS boolean) END) THEN 'WORKER_DISABLED'
+                     WHEN EXISTS(SELECT 1 FROM company_sheet_discovery dis WHERE dis.source_id=s.id AND dis.auto_enabled AND dis.last_cycle_at IS NOT NULL
+                        AND dis.consecutive_errors=0 AND NOT dis.last_scan_limit_reached)
+                        AND NOT EXISTS(SELECT 1 FROM company_sheet_draft_rows d WHERE d.source_id=s.id AND NOT EXISTS(
+                            SELECT 1 FROM company_sheet_dispatch_jobs m JOIN publishing_jobs j ON j.id=m.job_id AND j.post_id=d.post_id
+                            JOIN company_sheet_receipt_writeback wb ON wb.job_id=j.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
+                            WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND j.status='PUBLISHED' AND wb.state='WRITTEN')
+                            AND NOT EXISTS(SELECT 1 FROM company_sheet_group_tasks m JOIN group_publishing_tasks t ON t.id=m.task_id AND t.post_id=d.post_id
+                            JOIN company_sheet_receipt_writeback wb ON wb.job_id=t.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
+                            WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND t.status='PUBLISHED' AND wb.state='WRITTEN'))
+                        THEN 'WAIT_NEW_CONTENT' ELSE l.state END,l.next_check_at,l.updated_at,s.target_platform
+            FROM company_sheet_sources s LEFT JOIN company_sheet_dispatch_status l ON l.source_id=s.id
+            WHERE s.workspace_id=? ORDER BY s.priority,s.created_at,s.id
+            """,(rs,n)->new SourceStatus(rs.getObject(1,UUID.class),rs.getString(2),rs.getBoolean(3),rs.getBoolean(4),rs.getString(5),
+            rs.getObject(6,OffsetDateTime.class),rs.getObject(7,OffsetDateTime.class),rs.getString(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),group.configured(w),w)));
+    }
+    /** A separate explicit opt-in to publish; discovery authorization alone is never sufficient. */
+    public Report configure(UUID w,UUID source,Request request){
+        access.admin(w);
+        if(request==null || request.enabled()==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Thiếu enabled");
+        boolean enable=request.enabled();
+        if(enable && (!Boolean.TRUE.equals(request.confirmLive()) || !guard.anyEnabled()))
+            throw CompanySheetDispatchGuard.conflict("Cần bật cấu hình worker và confirmLive=true");
+        UUID actor=access.userId();
+        tx.executeWithoutResult(st->{
+            access.admin(w);
+            var ids=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=?"+(source==null?"":" AND id=?")+" ORDER BY id FOR UPDATE",
+                (rs,n)->rs.getObject(1,UUID.class),source==null?new Object[]{w}:new Object[]{w,source});
+            if(ids.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy Sheet");
+            for(UUID id:ids){
+                String platform=db.queryForObject("SELECT target_platform FROM company_sheet_sources WHERE id=?",String.class,id);
+                if(enable&&(!guard.enabled(platform)||("FACEBOOK_PAGE".equals(platform)&&!fanpage.companyReady())||("FACEBOOK_GROUP".equals(platform)&&!group.configured(w))))
+                    throw CompanySheetDispatchGuard.conflict("PLATFORM_WORKER_DISABLED");
+                db.update("UPDATE company_sheet_sources SET desired_enabled=?,updated_at=now() WHERE id=? AND workspace_id=?",enable,id,w);
+                // Leave discovery authorization intact when pausing so published receipts can finish.
+                if(enable) discovery.configure(w,id,new CompanySheetDiscoveryService.Request(true));
+                db.update("""
+                    INSERT INTO company_sheet_dispatch_status(source_id,live_enabled,actor_user_id,state,next_check_at)
+                    VALUES(?,?,?,?,now()) ON CONFLICT(source_id) DO UPDATE SET live_enabled=excluded.live_enabled,
+                    actor_user_id=excluded.actor_user_id,state=excluded.state,next_check_at=now(),updated_at=now()
+                    """,id,enable,actor,enable?"WAIT_SCAN":"PAUSED");
+            }
+        });
+        return report(w);
+    }
+
+    @Scheduled(initialDelay=45000,fixedDelay=15000)
+    public void tick(){
+        if(!guard.anyEnabled() || !busy.compareAndSet(false,true)) return;
+        try {executor.submit(()->{
+            try(var lease=MaintenanceGate.tryEnter()){
+                if(lease!=null) cycle();
+            } catch(Exception e){LoggerFactory.getLogger(getClass()).warn("Company dispatch tick failed: {}",e.getClass().getSimpleName());}
+            finally{busy.set(false);}
+        });}catch(RejectedExecutionException e){busy.set(false);}
+    }
+    private void cycle() throws Exception {
+        // Global session lock serializes dispatch across API instances, not across unrelated legacy workers.
+        try(var connection=Objects.requireNonNull(db.getDataSource()).getConnection()){
+            try(var ps=connection.prepareStatement("SELECT pg_try_advisory_lock(830154374)");var rs=ps.executeQuery()){
+                if(!rs.next()||!rs.getBoolean(1)) return;
+            }
+            try{
+                // First unfinished source per workspace; the backoff never allows a later source to overtake it.
+                var selected=db.query("""
+                    WITH ranked AS (
+                        SELECT s.workspace_id,s.id,dis.actor_user_id,l.next_check_at,s.target_platform,
+                            (dis.last_cycle_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0) AS scan_ready,
+                            row_number() OVER(PARTITION BY s.workspace_id,s.target_platform ORDER BY s.priority,s.created_at,s.id) AS rn
+                        FROM company_sheet_sources s JOIN company_sheet_discovery dis ON dis.source_id=s.id
+                        JOIN company_sheet_dispatch_status l ON l.source_id=s.id AND l.live_enabled AND l.actor_user_id=dis.actor_user_id
+                        WHERE ((s.target_platform='THREADS' AND ?) OR (s.target_platform='FACEBOOK_PAGE' AND ?) OR (s.target_platform='FACEBOOK_GROUP' AND ?)) AND s.desired_enabled AND dis.auto_enabled AND (
+                            dis.last_cycle_at IS NULL OR dis.last_scan_limit_reached OR dis.consecutive_errors>0 OR EXISTS(
+                                SELECT 1 FROM company_sheet_draft_rows d WHERE d.source_id=s.id AND NOT EXISTS(
+                                    SELECT 1 FROM company_sheet_dispatch_jobs m JOIN publishing_jobs j ON j.id=m.job_id AND j.post_id=d.post_id
+                                    JOIN company_sheet_receipt_writeback wb ON wb.job_id=j.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
+                                    WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND j.status='PUBLISHED'
+                                      AND wb.state='WRITTEN') AND NOT EXISTS(
+                                    SELECT 1 FROM company_sheet_group_tasks m JOIN group_publishing_tasks t ON t.id=m.task_id AND t.post_id=d.post_id
+                                    JOIN company_sheet_receipt_writeback wb ON wb.job_id=t.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
+                                    WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND t.status='PUBLISHED' AND wb.state='WRITTEN')))
+                    ) SELECT workspace_id,id,actor_user_id,scan_ready,target_platform FROM ranked WHERE rn=1 AND next_check_at<=now()
+                    ORDER BY next_check_at,id LIMIT 1
+                    """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled());
+                if(!selected.isEmpty()) process(selected.getFirst());
+            }finally{try(var ps=connection.prepareStatement("SELECT pg_advisory_unlock(830154374)")){ps.execute();}}
+        }
+    }
+    private void process(Source s){
+        var previous=SecurityContextHolder.getContext();
+        try{
+            String role=db.queryForObject("SELECT role FROM users WHERE id=?",String.class,s.actor());
+            if(role==null||role.isBlank()){state(s,"AUTH_REQUIRED",120);return;}
+            var context=SecurityContextHolder.createEmptyContext();
+            context.setAuthentication(new UsernamePasswordAuthenticationToken(s.actor().toString(),null,List.of(new SimpleGrantedAuthority("ROLE_"+role))));
+            SecurityContextHolder.setContext(context);access.admin(s.workspace());
+            if(!s.scanReady()){state(s,"WAIT_FULL_SCAN",30);return;}
+            if("FACEBOOK_GROUP".equals(s.platform())){state(s,group.run(s.workspace(),s.source()),60);return;}
+            var rows=db.query("""
+                SELECT d.source_row_number,d.post_id,j.id,
+                    CASE WHEN d.post_id IS NULL THEN 'REVIEW'
+                         WHEN j.id IS NULL THEN 'DRAFT'
+                         WHEN j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL THEN 'MISSING_LINK'
+                         WHEN j.status='PUBLISHED' AND wb.state IN ('REVIEW','AUTH_REQUIRED') THEN 'WRITEBACK_REVIEW'
+                         WHEN j.status='PUBLISHED' THEN 'WAIT_WRITEBACK' ELSE j.status END,
+                    m.job_id IS NOT NULL AND m.job_id=j.id
+                FROM company_sheet_draft_rows d
+                LEFT JOIN publishing_jobs j ON j.post_id=d.post_id
+                LEFT JOIN company_sheet_dispatch_jobs m ON m.source_id=d.source_id AND m.source_row_number=d.source_row_number
+                LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number AND wb.job_id=j.id
+                WHERE d.source_id=? AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
+                ORDER BY d.source_row_number,j.id LIMIT 2
+                """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source());
+            if(rows.isEmpty()){state(s,"IDLE",30);return;}
+            Work work=rows.getFirst();
+            if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
+            if(work.job()!=null && !work.mapped()){state(s,"UNMANAGED_JOB_REVIEW",120);return;}
+            if("FACEBOOK_PAGE".equals(s.platform()) && "PROCESSING".equals(work.state()) && work.mapped()){
+                // A crash after claim is ambiguous; never retry. Lease + grace protects an in-flight request.
+                tx.executeWithoutResult(st->{
+                    if(db.update("""
+                        UPDATE publishing_jobs SET status='NEEDS_REVIEW',last_error='Company Fanpage lease expired; verify outcome',
+                            locked_until=NULL,next_retry_at=NULL
+                        WHERE id=? AND status='PROCESSING' AND attempt_count=1 AND locked_until<now()-interval '5 minutes'
+                          AND EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs WHERE job_id=?)
+                        """,work.job(),work.job())==1){
+                        db.update("""
+                            UPDATE publishing_attempts SET status='UNKNOWN',error_message='Company Fanpage lease expired; verify outcome',finished_at=now()
+                            WHERE publishing_job_id=? AND attempt_number=1 AND status='PROCESSING'
+                            """,work.job());
+                    }
+                });
+                state(s,"WAIT_PROCESSING_OR_REVIEW",60);return;
+            }
+            if("PENDING".equals(work.state())){
+                dispatch(s,work.job());return;
+            }
+            if("MISSING_LINK".equals(work.state())){
+                if(!"THREADS".equals(s.platform())){state(s,"REVIEW_MISSING_LINK",60);return;}
+                state(s,publisher.recoverCompanyPermalink(s.workspace(),work.job(),guard)?"WAIT_WRITEBACK":"REVIEW_MISSING_LINK",60);return;
+            }
+            if(!"DRAFT".equals(work.state())){state(s,work.state().equals("WAIT_WRITEBACK")?"WAIT_WRITEBACK":"REVIEW_"+work.state(),60);return;}
+            var draft=guard.draft(s.source(),work.row(),false);
+            String media=guard.verifySource(draft);
+            var account="THREADS".equals(s.platform())?choose(s.workspace()):chooseFanpage(s.workspace());
+            if(account.isEmpty()){state(s,"WAIT_ACCOUNT_OR_QUOTA",60);return;}
+            UUID a=account.get();
+            UUID job=Objects.requireNonNull(tx.execute(st->{
+                var locked=guard.draft(s.source(),work.row(),true);
+                if(!locked.equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
+                // Create the READY/APPROVED Post with the existing approval history service.
+                if(db.update("UPDATE posts SET status='READY' WHERE id=? AND workspace_id=? AND status='DRAFT' AND approval_status='NOT_SUBMITTED'",draft.post(),s.workspace())!=1)
+                    throw CompanySheetDispatchGuard.conflict("POST_CHANGED");
+                approvals.submit(draft.post());approvals.approve(draft.post());
+                UUID id=("THREADS".equals(s.platform())?jobs.createCompanyThreads(draft.post(),a,OffsetDateTime.now()):jobs.createCompanyFanpage(draft.post(),a,OffsetDateTime.now())).id();
+                if(db.update("INSERT INTO company_sheet_dispatch_jobs(job_id,source_id,source_row_number,media_snapshot) VALUES(?,?,?,?)",id,s.source(),work.row(),media)!=1)
+                    throw CompanySheetDispatchGuard.conflict("MAPPING_FAILED");
+                return id;
+            }));
+            // Commit job + source binding first. A crash before dispatch leaves a resumable PENDING job.
+            dispatch(s,job);
+        }catch(ApiException e){
+            String message=e.getMessage();
+            String code=message!=null && message.matches("[A-Z_]{1,45}")?message:"CHECK_REQUIRED";
+            if(e.status==HttpStatus.FORBIDDEN||e.status==HttpStatus.UNAUTHORIZED)code="AUTH_REQUIRED";
+            state(s,code,60);
+        }catch(RuntimeException e){state(s,"CHECK_REQUIRED",60);LoggerFactory.getLogger(getClass()).warn("Company dispatch source {}: {}",s.source(),e.getClass().getSimpleName());}
+        finally{SecurityContextHolder.setContext(previous);}
+    }
+    private void dispatch(Source s,UUID job){
+        String result="THREADS".equals(s.platform())?publisher.publishCompanySheet(job,guard).status():fanpage.publishCompanySheet(job,guard);
+        state(s,"PUBLISHED".equals(result)?"WAIT_WRITEBACK":"PENDING".equals(result)?"WAIT_ACCOUNT_OR_QUOTA":"REVIEW_"+result,15);
+    }
+    private Optional<UUID> chooseFanpage(UUID w){
+        var ids=db.query("""
+            WITH identities AS (SELECT DISTINCT ON(a.external_account_id) a.id,a.external_account_id FROM social_accounts a
+              WHERE a.workspace_id=? AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED' AND a.external_account_id ~ '^[0-9]+$'
+              AND (SELECT count(*) FROM facebook_page_connections c WHERE c.social_account_id=a.id AND c.status='CONNECTED'
+                AND nullif(btrim(c.access_token_encrypted),'') IS NOT NULL AND (c.token_expires_at IS NULL OR c.token_expires_at>now()))=1
+              AND NOT EXISTS(SELECT 1 FROM facebook_page_connections c JOIN facebook_authorized_identities fi ON fi.workspace_id=a.workspace_id
+                 AND fi.facebook_user_id=c.facebook_user_id WHERE c.social_account_id=a.id AND c.status='CONNECTED'
+                 AND (fi.health_status IN ('DISCONNECTED','REAUTH_REQUIRED') OR fi.token_expires_at<=now()))
+              ORDER BY a.external_account_id,a.id)
+            SELECT i.id FROM identities i CROSS JOIN LATERAL (
+              WITH js AS (SELECT j.id,j.status,j.published_at FROM social_accounts a JOIN publishing_jobs j ON j.social_account_id=a.id
+                WHERE a.platform='FACEBOOK_PAGE' AND a.external_account_id=i.external_account_id),
+              attempts AS (SELECT pa.publishing_job_id,pa.started_at FROM publishing_attempts pa JOIN js ON js.id=pa.publishing_job_id
+                           WHERE pa.started_at>now()-interval '24 hours'),
+              usage AS (SELECT started_at AS used_at FROM attempts UNION ALL SELECT published_at FROM js WHERE status='PUBLISHED'
+                AND published_at>now()-interval '24 hours' AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.publishing_job_id=js.id))
+              SELECT count(*) AS used,max(used_at) AS last_used FROM usage
+            ) stats WHERE stats.used<? AND (stats.last_used IS NULL OR stats.last_used<=now()-interval '5 minutes')
+              AND NOT EXISTS(SELECT 1 FROM social_accounts a JOIN publishing_jobs j ON j.social_account_id=a.id
+                WHERE a.platform='FACEBOOK_PAGE' AND a.external_account_id=i.external_account_id AND j.status IN ('PENDING','PROCESSING','RETRY','NEEDS_REVIEW'))
+            ORDER BY stats.last_used NULLS FIRST,stats.used,i.id LIMIT 1
+            """,(rs,n)->rs.getObject(1,UUID.class),w,fanpageCap);
+        return ids.stream().findFirst();
+    }
+    private Optional<UUID> choose(UUID w){
+        var ids=db.query("""
+            WITH identities AS (SELECT DISTINCT ON(external_account_id) id,external_account_id FROM social_accounts
+              WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now()
+                AND external_account_id ~ '^[0-9]+$' ORDER BY external_account_id,id)
+            SELECT i.id FROM identities i
+            CROSS JOIN LATERAL (
+              WITH js AS (SELECT j.id,j.status,j.published_at FROM social_accounts a JOIN publishing_jobs j ON j.social_account_id=a.id
+                WHERE a.platform='THREADS' AND a.external_account_id=i.external_account_id),
+              attempts AS (SELECT pa.publishing_job_id,pa.started_at FROM publishing_attempts pa JOIN js ON js.id=pa.publishing_job_id
+                           WHERE pa.started_at>now()-interval '24 hours'),
+              usage AS (SELECT started_at AS used_at FROM attempts UNION ALL SELECT published_at FROM js WHERE status='PUBLISHED'
+                AND published_at>now()-interval '24 hours' AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.publishing_job_id=js.id))
+              SELECT count(*) AS used,max(used_at) AS last_used FROM usage
+            ) stats
+            WHERE stats.used<? AND (stats.last_used IS NULL OR stats.last_used<=now()-interval '5 minutes')
+              AND NOT EXISTS(SELECT 1 FROM social_accounts a JOIN publishing_jobs j ON j.social_account_id=a.id
+                 WHERE a.platform='THREADS' AND a.external_account_id=i.external_account_id AND j.status IN ('PENDING','PROCESSING','RETRY','NEEDS_REVIEW')
+                   AND NOT (j.status='PENDING' AND j.attempt_count=0 AND EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m WHERE m.job_id=j.id)))
+              AND NOT EXISTS(SELECT 1 FROM social_accounts a JOIN threads_sheet_auto_runs r ON r.account_id=a.id
+                 WHERE a.platform='THREADS' AND a.external_account_id=i.external_account_id AND r.state IN ('QUEUED','PREPARING','RUNNING'))
+            ORDER BY stats.last_used NULLS FIRST,stats.used,i.id LIMIT 10
+            """,(rs,n)->rs.getObject(1,UUID.class),w,cap);
+        for(UUID id:ids){if(Thread.currentThread().isInterrupted())break;if(publisher.companyQuotaAvailable(w,id))return Optional.of(id);}
+        return Optional.empty();
+    }
+    private void state(Source s,String value,int seconds){
+        db.update("UPDATE company_sheet_dispatch_status SET state=?,next_check_at=now()+make_interval(secs=>?),updated_at=now() WHERE source_id=? AND actor_user_id=? AND live_enabled=true",value,seconds,s.source(),s.actor());
+    }
+    @Override public void destroy(){executor.shutdownNow();}
+}

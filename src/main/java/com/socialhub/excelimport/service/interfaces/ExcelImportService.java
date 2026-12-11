@@ -23,6 +23,14 @@ public interface ExcelImportService {
             LocalTime publishTime, int confirmedRows
     );
 
+    /** Internal company A:Y adapter, only for a registered Fanpage source. No jobs. */
+    ExcelImportDto.View importCompanyFanpageSheet(UUID workspaceId, MultipartFile file,
+            UUID socialAccountId, LocalTime publishTime, int confirmedRows);
+
+    /** Company Group DRAFTs use the source binding, not an unrelated Page/Threads account. */
+    ExcelImportDto.View importCompanyGroupSheet(UUID workspaceId, MultipartFile file,
+            LocalTime publishTime, int confirmedRows);
+
     List<ExcelImportDto.View> list(UUID workspaceId);
 
     ExcelImportDto.View detail(

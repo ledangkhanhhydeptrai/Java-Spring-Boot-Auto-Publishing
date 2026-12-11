@@ -1,0 +1,238 @@
+package com.socialhub.googlesheets.company;
+
+import com.socialhub.common.ApiException;
+import com.socialhub.excelimport.dto.ExcelImportDto;
+import com.socialhub.excelimport.service.interfaces.ExcelImportService;
+import com.socialhub.maintenance.MaintenanceGate;
+import com.socialhub.grouppublishingtask.dispatch.UnipileAccountService;
+import com.socialhub.media.drive.DriveMediaCenterService;
+import com.socialhub.security.AccessService;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.multipart.MultipartFile;
+import java.io.*;
+import java.nio.file.Files;
+import java.time.LocalTime;
+import java.util.*;
+import java.util.concurrent.Semaphore;
+
+/** Explicit, paged Threads, Fanpage or Group draft import. No scheduling, approval, publishing, or Sheet writes. */
+@Service
+public class CompanySheetDraftService {
+    private final JdbcTemplate db;
+    private final AccessService access;
+    private final CompanySheetSourceService sources;
+    private final ExcelImportService importer;
+    private final DriveMediaCenterService drive;
+    private final TransactionTemplate tx;
+    private final boolean enabled;
+    private final boolean fanpageEnabled;
+    private final boolean groupEnabled;
+    private final UnipileAccountService groupAccounts;
+    private final Semaphore slots = new Semaphore(2);
+    public CompanySheetDraftService(JdbcTemplate db, AccessService access, CompanySheetSourceService sources,
+            ExcelImportService importer, DriveMediaCenterService drive, PlatformTransactionManager manager,
+            UnipileAccountService groupAccounts,
+            @Value("${app.company-sheet.draft-import.enabled:false}") boolean enabled,
+            @Value("${app.company-sheet.fanpage-draft.enabled:false}") boolean fanpageEnabled,
+            @Value("${app.company-sheet.group-draft.enabled:false}") boolean groupEnabled) {
+        this.db=db; this.access=access; this.sources=sources; this.importer=importer; this.drive=drive;
+        this.tx=new TransactionTemplate(manager); this.enabled=enabled; this.fanpageEnabled=fanpageEnabled; this.groupEnabled=groupEnabled; this.groupAccounts=groupAccounts;
+    }
+    public record Account(UUID id, String name) {}
+    public record GroupAccount(String id,String name) {}
+    public record Finding(int rowNumber, CompanySheetDraftRules.Decision decision, CompanySheetRows.Reason reason, String mediaType) {}
+    public record Preview(UUID sourceId, int startRow, int endRow, Integer nextRow, boolean scanLimitReached,
+                          List<Account> sharedAccounts, UUID importAnchor, int eligible, List<Finding> findings,
+                          String fingerprint, boolean confirmEnabled, boolean dispatchIntegrated, String targetPlatform, List<GroupAccount> sharedGroupAccounts) {}
+    public record Request(Integer startRow, String fingerprint, boolean confirmImport) {}
+    public record Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated) {}
+    private record Plan(Preview preview, List<CompanySheetRows.Row> selected) {}
+    private record StoredMedia(String type, String source, String publicUrl) {}
+    boolean importEnabled(String platform) {
+        return enabled && ("THREADS".equals(platform) || ("FACEBOOK_PAGE".equals(platform) && fanpageEnabled) || ("FACEBOOK_GROUP".equals(platform) && groupEnabled));
+    }
+    private List<Account> accounts(UUID workspace, String platform) {
+        if ("FACEBOOK_PAGE".equals(platform)) return List.copyOf(db.query("""
+                SELECT a.id,a.display_name FROM social_accounts a
+                WHERE a.workspace_id=? AND a.platform='FACEBOOK_PAGE' AND a.status='CONNECTED'
+                  AND EXISTS (SELECT 1 FROM facebook_page_connections c WHERE c.social_account_id=a.id
+                    AND c.status='CONNECTED' AND nullif(btrim(c.access_token_encrypted),'') IS NOT NULL
+                    AND (c.token_expires_at IS NULL OR c.token_expires_at>now()))
+                ORDER BY a.id
+                """, (rs,n)->new Account(rs.getObject(1,UUID.class),rs.getString(2)),workspace));
+        if (!"THREADS".equals(platform)) throw conflict("Nền tảng chưa được hỗ trợ");
+        return List.copyOf(db.query("""
+                SELECT id,display_name FROM social_accounts
+                WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now()
+                ORDER BY id
+                """, (rs,n)->new Account(rs.getObject(1,UUID.class),rs.getString(2)),workspace));
+    }
+    public Preview preview(UUID w, UUID source, Request request) {
+        access.admin(w);
+        if (request == null || request.confirmImport()) throw bad("Preview không được xác nhận import");
+        if (!slots.tryAcquire()) throw busy();
+        try (var lease=MaintenanceGate.tryEnter()) {
+            if (lease==null) throw busy();
+            return plan(w,source,sources.auditSource(w,source,request.startRow())).preview();
+        } finally { slots.release(); }
+    }
+    private Plan plan(UUID w, UUID source, CompanySheetAuditService.Page page) {
+        var registered=sources.get(w,source);
+        String platform=registered.targetPlatform();
+        boolean group="FACEBOOK_GROUP".equals(platform);
+        if(group && registered.facebookGroupId()==null) throw conflict("Sheet chưa có Group đích");
+        var pool=group?List.<Account>of():accounts(w,platform);
+        // Provider-scoped cached accounts are sufficient for DRAFT only. Live membership
+        // must be verified again before task creation or dispatch, never here by assumption.
+        var groupPool=group?groupAccounts.list(w).stream().filter(a->"running".equals(a.status())&&!a.locked()&&!a.paused())
+                .map(a->new GroupAccount(a.id(),a.name())).sorted(Comparator.comparing(GroupAccount::id)).toList():List.<GroupAccount>of();
+        UUID anchor=pool.isEmpty()?null:pool.getFirst().id();
+        Map<Integer,CompanySheetDraftRules.Binding> prior=new HashMap<>();
+        Set<String> priorFingerprints=new HashSet<>();
+        db.query("""
+                SELECT d.source_row_number,d.fingerprint,d.post_id IS NOT NULL AS post_exists
+                FROM company_sheet_draft_rows d JOIN company_sheet_sources s ON s.id=d.source_id
+                WHERE s.workspace_id=? AND s.id=?
+                """,rs->{ var b=new CompanySheetDraftRules.Binding(rs.getInt(1),rs.getString(2),rs.getBoolean(3));
+                    prior.put(b.row(),b); priorFingerprints.add(b.fingerprint()); },w,source);
+        Set<String> seen=new HashSet<>();
+        List<CompanySheetRows.Row> selected=new ArrayList<>();
+        List<Finding> findings=new ArrayList<>();
+        List<String> fields=new ArrayList<>(List.of("company-draft-v2",platform,w.toString(),access.userId().toString(),source.toString(),
+                page.spreadsheetId(),page.gid(),page.tabName(),Integer.toString(page.startRow()),Integer.toString(page.endRow())));
+        pool.forEach(a->fields.add(a.id().toString()));
+        if(group){fields.add(registered.facebookGroupId().toString()); groupPool.forEach(a->fields.add(a.id()));}
+        for(var row:page.rows()) {
+            boolean existing=row.reason()==CompanySheetRows.Reason.ELIGIBLE && Boolean.TRUE.equals(db.queryForObject(
+                    "SELECT EXISTS(SELECT 1 FROM posts WHERE workspace_id=? AND content=?)",Boolean.class,w,row.content()));
+            var decision=group && row.reason()==CompanySheetRows.Reason.ELIGIBLE && !CompanySheetDraftRules.supportedGroupMedia(row)
+                    ? CompanySheetDraftRules.Decision.UNSUPPORTED_GROUP_MEDIA
+                    : CompanySheetDraftRules.decide(row,prior,priorFingerprints,seen,existing,group?!groupPool.isEmpty():anchor!=null);
+            findings.add(new Finding(row.rowNumber(),decision,row.reason(),row.mediaType()));
+            fields.add(Integer.toString(row.rowNumber())); fields.add(decision.name()); fields.add(row.reason().name());
+            fields.add(Objects.toString(row.fingerprint(),""));
+            if(decision==CompanySheetDraftRules.Decision.READY) selected.add(row);
+        }
+        return new Plan(new Preview(source,page.startRow(),page.endRow(),page.nextRow(),page.scanLimitReached(),pool,anchor,
+                selected.size(),List.copyOf(findings),CompanySheetDraftRules.fingerprint(fields),importEnabled(platform),false,platform,groupPool),List.copyOf(selected));
+    }
+    public Result confirm(UUID w, UUID source, Request request) {
+        return confirmInternal(w, source, request, null);
+    }
+    // Only the internal discovery service can supply a claim, never the public API.
+    Result confirmAutomatic(UUID w, UUID source, Request request, UUID claim) {
+        return confirmInternal(w, source, request, Objects.requireNonNull(claim));
+    }
+    private Result confirmInternal(UUID w, UUID source, Request request, UUID claim) {
+        access.admin(w);
+        if(!enabled) throw conflict("Company Sheet draft import chưa bật");
+        if(request==null || !request.confirmImport() || request.fingerprint()==null || !request.fingerprint().matches("[a-f0-9]{64}"))
+            throw bad("Cần fingerprint từ preview và confirmImport=true");
+        if(!slots.tryAcquire()) throw busy();
+        try(var lease=MaintenanceGate.tryEnter()) {
+            if(lease==null) throw busy();
+            // Read actual company tab again; never accept cells or account IDs from the client.
+            var page=sources.auditSource(w,source,request.startRow());
+            return Objects.requireNonNull(tx.execute(status->{
+                access.admin(w);
+                if(!Boolean.TRUE.equals(db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))",Boolean.class,"sheet-draft:"+w))) throw busy();
+                // Serialize against registry changes and ensure workspace ownership.
+                var locked=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND id=? FOR UPDATE",(rs,n)->rs.getObject(1,UUID.class),w,source);
+                if(locked.size()!=1) throw conflict("Nguồn Sheet không còn tồn tại");
+                if(claim!=null) {
+                    var authorized=db.query("""
+                            SELECT d.source_id FROM company_sheet_discovery d
+                            JOIN company_sheet_sources s ON s.id=d.source_id
+                            WHERE s.workspace_id=? AND s.id=? AND s.desired_enabled=true
+                              AND d.auto_enabled=true AND d.actor_user_id=?
+                              AND d.lease_token=? AND d.lease_until>now()
+                            FOR UPDATE OF d
+                            """,(rs,n)->rs.getObject(1,UUID.class),w,source,access.userId(),claim);
+                    if(authorized.size()!=1) throw conflict("Sheet đã dừng hoặc quyền chạy tự động đã thay đổi");
+                }
+                var plan=plan(w,source,page); var p=plan.preview();
+                if(!p.confirmEnabled()) throw conflict("Company Sheet draft import chưa bật cho nền tảng này");
+                if(!p.fingerprint().equals(request.fingerprint())) throw conflict("Sheet, tài khoản hoặc dữ liệu import thay đổi; preview lại");
+                if(plan.selected().isEmpty()) throw conflict("Không có dòng mới đủ điều kiện");
+                for(var row:plan.selected()) {
+                    String media=CompanySheetDraftRules.mediaCell(row);
+                    if(DriveMediaCenterService.containsDrive(media,"")) {
+                        if(drive.beginThreadsImport(w)==null) throw conflict("Cần bật Persistent Drive Mapping");
+                        try { drive.requireApprovedSources(w,media,""); }
+                        catch(IllegalArgumentException ex) { throw conflict("Media Drive chưa được cấp quyền hoặc không hợp lệ; kiểm tra dòng "+row.rowNumber()); }
+                    }
+                }
+                // Anchor is required by legacy import metadata only. It is NOT the eventual publishing account.
+                ExcelImportDto.View imported="FACEBOOK_GROUP".equals(p.targetPlatform())
+                        ? importer.importCompanyGroupSheet(w,workbook(source,plan.selected()),LocalTime.of(9,0),plan.selected().size())
+                        : "FACEBOOK_PAGE".equals(p.targetPlatform())
+                        ? importer.importCompanyFanpageSheet(w,workbook(source,plan.selected()),p.importAnchor(),LocalTime.of(9,0),plan.selected().size())
+                        : importer.importDirectSheet(w,workbook(source,plan.selected()),p.importAnchor(),LocalTime.of(9,0),plan.selected().size());
+                if(!Objects.equals(imported.importedRows(),plan.selected().size()) || !Objects.equals(imported.skippedRows(),0))
+                    throw conflict("Số bài DRAFT không khớp; rollback toàn bộ trang");
+                for(var row:plan.selected()) {
+                    var posts=db.query("""
+                            SELECT p.id FROM excel_import_rows r JOIN posts p ON p.id=r.post_id
+                            WHERE r.import_id=? AND r.source_row_number=? AND p.workspace_id=? AND p.status='DRAFT'
+                              AND p.approval_status='NOT_SUBMITTED' AND p.scheduled_at IS NULL AND p.content=?
+                            """,(rs,n)->rs.getObject(1,UUID.class),imported.id(),row.rowNumber(),w,row.content());
+                    if(posts.size()!=1) throw conflict("Không xác minh được DRAFT đúng dòng; rollback");
+                    UUID post=posts.getFirst();
+                    verifyMedia(w,post,row);
+                    if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM publishing_jobs WHERE post_id=?) OR EXISTS(SELECT 1 FROM group_publishing_tasks WHERE post_id=?)",Boolean.class,post,post)))
+                        throw conflict("Import bất ngờ tạo job; rollback");
+                    if(db.update("INSERT INTO company_sheet_draft_rows(source_id,source_row_number,fingerprint,post_id) VALUES(?,?,?,?)",source,row.rowNumber(),row.fingerprint(),post)!=1)
+                        throw conflict("Không lưu được liên kết nguồn; rollback");
+                }
+                return new Result(source,imported.id(),plan.selected().size(),p.nextRow(),false);
+            }));
+        } finally {slots.release();}
+    }
+    private void verifyMedia(UUID w,UUID post,CompanySheetRows.Row row) {
+        var stored=db.query("SELECT media_type,source_url,public_url FROM post_media WHERE post_id=? ORDER BY display_order,id",
+                (rs,n)->new StoredMedia(rs.getString(1),rs.getString(2),rs.getString(3)),post);
+        var expected=CompanySheetDraftRules.expectedTypes(row);
+        if(!stored.stream().map(StoredMedia::type).toList().equals(expected)
+                || !stored.stream().map(StoredMedia::source).toList().equals(row.media().stream().map(CompanySheetRows.Media::sourceUrl).toList())
+                || stored.stream().anyMatch(m->m.publicUrl()==null || m.publicUrl().isBlank()))
+            throw conflict("Media không khớp số lượng, thứ tự hoặc loại tại dòng "+row.rowNumber()+"; rollback");
+        String media=CompanySheetDraftRules.mediaCell(row);
+        if(DriveMediaCenterService.containsDrive(media,"") && !Boolean.TRUE.equals(db.queryForObject("""
+                SELECT public.drive_media_sheet_matches(?,string_to_array(?,chr(10))) AND EXISTS (
+                  SELECT 1 FROM post_media m JOIN drive_import_media_bindings b ON b.post_media_id=m.id
+                  WHERE m.post_id=? AND b.workspace_id=? AND b.asset_key IS NOT NULL)
+                """,Boolean.class,post,media,post,w)))
+            throw conflict("Thiếu mapping Drive tại dòng "+row.rowNumber()+"; rollback");
+    }
+    static MultipartFile workbook(UUID source,List<CompanySheetRows.Row> rows) {
+        try(var wb=new XSSFWorkbook(); var out=new ByteArrayOutputStream()) {
+            var sheet=wb.createSheet(CompanySheetDraftRules.workbookTab(source));
+            var header=sheet.createRow(0);
+            String[] names={"STT","Nội dung","Topic","Ảnh 1","Ảnh 2","Ngày đăng","Trạng thái","link bài đã đăng","Link Facebook","Loại media"};
+            for(int i=0;i<names.length;i++) header.createCell(i).setCellValue(names[i]);
+            for(var r:rows) {
+                var x=sheet.createRow(r.rowNumber()-1);
+                x.createCell(1).setCellValue(r.content()); x.createCell(2).setCellValue(r.topic());
+                x.createCell(3).setCellValue(CompanySheetDraftRules.mediaCell(r));
+                x.createCell(6).setCellValue("Chưa đăng"); x.createCell(9).setCellValue(CompanySheetDraftRules.explicitType(r));
+            }
+            wb.write(out); return new MemoryFile("Company-"+source+".xlsx",out.toByteArray());
+        } catch(IOException e){ throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR,"Không tạo được workbook nội bộ"); }
+    }
+    private record MemoryFile(String originalFilename,byte[] bytes) implements MultipartFile {
+        public String getName(){return "file";} public String getOriginalFilename(){return originalFilename;}
+        public String getContentType(){return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";}
+        public boolean isEmpty(){return bytes.length==0;} public long getSize(){return bytes.length;}
+        public byte[] getBytes(){return bytes.clone();} public InputStream getInputStream(){return new ByteArrayInputStream(bytes);}
+        public void transferTo(File dest)throws IOException{Files.write(dest.toPath(),bytes);}
+    }
+    private static ApiException bad(String m){return new ApiException(HttpStatus.BAD_REQUEST,m);}
+    private static ApiException conflict(String m){return new ApiException(HttpStatus.CONFLICT,m);}
+    private static ApiException busy(){return new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Đang bảo trì hoặc import bận; thử lại sau");}
+}

@@ -1,0 +1,113 @@
+package com.socialhub.googlesheets.company;
+
+import com.socialhub.media.drive.DriveMediaPlan;
+
+import java.text.Normalizer;
+import java.util.*;
+
+/** Read-only company A:Y contract. Eligibility is structural, not permission to publish. */
+public final class CompanySheetRows {
+    private CompanySheetRows() {}
+    public static final int COLUMN_COUNT = 25;
+    public static final List<String> HEADER = List.of("STT", "Chủ đề", "Nội dung chính",
+            "Cuối bài đăng | CTA (Bắt buộc)", "Gộp link media", "Topic", "Duyệt Đăng",
+            "ID_check", "Page_ID", "Account_key", "Loại bài viết", "Link bài viết",
+            "Thời gian đăng", "#REF!", "Link video", "Ảnh 1 (đại diện)", "Ảnh 2", "Ảnh 3",
+            "Ảnh 4", "Ảnh 5", "Ảnh 6", "Ảnh 7", "Ảnh 8", "Ảnh 9", "Ảnh 10");
+
+    public enum Reason { ELIGIBLE, EMPTY, COMPLETED, EXISTING_LINK, NOT_APPROVED,
+        EXISTING_PUBLISH_TIME, MISSING_CONTENT, MISSING_MEDIA, INVALID_MEDIA, TYPE_MISMATCH }
+    public record Media(String column, String sourceUrl, String expectedType) {}
+    public record Row(int rowNumber, Reason reason, String content, String topic, String mediaType,
+                      List<Media> media, String sourceStatus, boolean ctaPresent,
+                      boolean aggregateMediaPresent, String fingerprint, String message) {}
+
+    private static String cell(List<String> cells, int i) {
+        return i < cells.size() ? Objects.toString(cells.get(i), "").strip() : "";
+    }
+    private static String normalized(String value) {
+        return Normalizer.normalize(value.strip(), Normalizer.Form.NFC)
+                .toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+    }
+    public static void validateHeader(List<String> cells) {
+        Objects.requireNonNull(cells, "header");
+        for (int i = 0; i < COLUMN_COUNT; i++) {
+            if (i == 13) continue; // N is intentionally unused, including #REF!.
+            if (!normalized(HEADER.get(i)).equals(normalized(cell(cells, i))))
+                throw new IllegalArgumentException("Sai header cột " + (char) ('A' + i)
+                        + "; cần " + HEADER.get(i));
+        }
+    }
+    public static Row parse(int number, List<String> cells) {
+        if (number < 2) throw new IllegalArgumentException("Data row must start at 2");
+        Objects.requireNonNull(cells, "cells");
+        String main = cell(cells, 2), cta = cell(cells, 3), topic = cell(cells, 5);
+        String content = cta.isBlank() ? main : main + "\n\n" + cta;
+        String status = cell(cells, 6), type = normalized(cell(cells, 10));
+        boolean aggregate = !cell(cells, 4).isBlank();
+        boolean structured = false;
+        for (int i = 14; i < COLUMN_COUNT; i++) structured |= !cell(cells, i).isBlank();
+        if (main.isBlank() && cta.isBlank() && !aggregate && !structured && status.isBlank()
+                && cell(cells, 11).isBlank() && cell(cells, 12).isBlank())
+            return rejected(number, Reason.EMPTY, content, topic, status, cta, aggregate, "Dòng trống");
+        if (normalized(status).equals("hoàn thành"))
+            return rejected(number, Reason.COMPLETED, content, topic, status, cta, aggregate, "Đã hoàn thành");
+        if (!cell(cells, 11).isBlank())
+            return rejected(number, Reason.EXISTING_LINK, content, topic, status, cta, aggregate, "Đã có kết quả ở L");
+        if (!normalized(status).equals("đăng"))
+            return rejected(number, Reason.NOT_APPROVED, content, topic, status, cta, aggregate, "G chưa được duyệt Đăng");
+        if (!cell(cells, 12).isBlank())
+            return rejected(number, Reason.EXISTING_PUBLISH_TIME, content, topic, status, cta, aggregate, "M có thời gian nhưng thiếu link; cần đối soát");
+        if (main.isBlank())
+            return rejected(number, Reason.MISSING_CONTENT, content, topic, status, cta, aggregate, "Thiếu nội dung chính ở C");
+        if (!structured)
+            return rejected(number, Reason.MISSING_MEDIA, content, topic, status, cta, aggregate,
+                    aggregate ? "Chỉ có E; chưa xác định được media từ O:Y" : "Thiếu ảnh/video ở O:Y");
+        List<Media> media = new ArrayList<>();
+        Set<String> unique = new HashSet<>();
+        try {
+            for (int i = 14; i < COLUMN_COUNT; i++) {
+                String url = cell(cells, i);
+                if (url.isBlank()) continue;
+                String expected = i == 14 ? "VIDEO" : "IMAGE";
+                // One URL per structured cell, as defined by the company template.
+                if (url.lines().count() != 1) throw new IllegalArgumentException("One URL per cell");
+                var source = DriveMediaPlan.parse(url);
+                if (source.type() != null && !expected.equals(source.type()))
+                    throw new IllegalArgumentException("Wrong direct media type");
+                String key = source.id() == null ? "url:" + source.url() : "drive:" + source.id();
+                if (!unique.add(key)) throw new IllegalArgumentException("Duplicate media");
+                media.add(new Media(String.valueOf((char) ('A' + i)), url, expected));
+            }
+        } catch (IllegalArgumentException ex) {
+            return rejected(number, Reason.INVALID_MEDIA, content, topic, status, cta, aggregate,
+                    "URL không hợp lệ, sai cột hoặc trùng media ở O:Y");
+        }
+        long videos = media.stream().filter(m -> m.expectedType().equals("VIDEO")).count();
+        String actual = videos == 1 ? "VIDEO" : media.size() == 1 ? "IMAGE" : "CAROUSEL";
+        boolean match = videos == 0 || media.size() == 1;
+        match &= switch (type) {
+            case "" -> true;
+            case "video" -> actual.equals("VIDEO");
+            case "reel" -> actual.equals("VIDEO");
+            case "single photo", "image", "photo", "ảnh" -> actual.equals("IMAGE");
+            case "multi photo", "multiple photos", "multiple photo", "carousel", "nhiều ảnh" -> actual.equals("CAROUSEL");
+            default -> false;
+        };
+        if (!match) return rejected(number, Reason.TYPE_MISMATCH, content, topic, status, cta, aggregate,
+                "Loại bài viết K không khớp media; không trộn video với ảnh");
+        if (type.equals("reel")) actual = "REEL";
+        // Fingerprint content and ordered media only. Status and result cells are not content identity.
+        StringBuilder raw = new StringBuilder();
+        append(raw, main); append(raw, cta); append(raw, topic); append(raw, actual);
+        for (Media m : media) { append(raw, m.column()); append(raw, m.sourceUrl()); append(raw, m.expectedType()); }
+        return new Row(number, Reason.ELIGIBLE, content, topic, actual, List.copyOf(media), status,
+                !cta.isBlank(), aggregate, DriveMediaPlan.sha256(raw.toString()),
+                "Đạt kiểm tra cấu trúc; chưa xác minh quyền Drive, MIME, giới hạn provider hoặc tạo job");
+    }
+    private static void append(StringBuilder b, String v) { b.append(v.length()).append(':').append(v); }
+    private static Row rejected(int number, Reason reason, String content, String topic, String status,
+                                String cta, boolean aggregate, String message) {
+        return new Row(number, reason, content, topic, null, List.of(), status, !cta.isBlank(), aggregate, null, message);
+    }
+}

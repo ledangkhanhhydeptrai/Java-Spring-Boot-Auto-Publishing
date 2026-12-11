@@ -1,0 +1,199 @@
+package com.socialhub.googlesheets.company;
+
+import com.socialhub.common.ApiException;
+import com.socialhub.security.AccessService;
+import com.socialhub.threads.ThreadsPublishingService;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+import java.io.IOException;
+import java.util.*;
+
+/** Scoped permission, source and immutable media checks for the company dispatcher. */
+@Component
+public class CompanySheetDispatchGuard {
+    private final JdbcTemplate db;
+    private final AccessService access;
+    private final CompanySheetWritebackGoogle google;
+    private final boolean enabled;
+    private final int cap;
+    private final boolean fanpageEnabled;
+    private final int fanpageCap;
+    private final boolean groupEnabled;
+    public CompanySheetDispatchGuard(JdbcTemplate db, AccessService access, CompanySheetWritebackGoogle google,
+        @Value("${app.company-sheet.dispatch.enabled:false}") boolean dispatch,
+        @Value("${app.company-sheet.discovery.enabled:false}") boolean discovery,
+        @Value("${app.company-sheet.draft-import.enabled:false}") boolean drafts,
+        @Value("${app.company-sheet.writeback.enabled:false}") boolean writeback,
+        @Value("${app.company-sheet.writeback.worker-enabled:false}") boolean receiptWorker,
+        @Value("${app.automation.live.enabled:false}") boolean competingWorker,
+        @Value("${app.runtime.role:api}") String role,
+        @Value("${app.threads.multi-plan.max-per-24-hours:50}") int cap,
+        @Value("${app.company-sheet.fanpage-dispatch.enabled:false}") boolean fanpageDispatch,
+        @Value("${app.company-sheet.fanpage-draft.enabled:false}") boolean fanpageDraft,
+        @Value("${app.publisher-enabled:false}") boolean publisherEnabled,
+        @Value("${app.facebook.sheet-run.allocation-max-posts-per-day:10}") int fanpageCap,
+        @Value("${app.company-sheet.group-dispatch.enabled:false}") boolean groupDispatch,
+        @Value("${app.company-sheet.group-draft.enabled:false}") boolean groupDraft) {
+        this.db=db; this.access=access; this.google=google;
+        this.cap=cap;this.fanpageCap=fanpageCap;
+        boolean common=discovery && drafts && writeback && receiptWorker && !competingWorker && "api".equalsIgnoreCase(role);
+        this.enabled=dispatch && common && cap>=1 && cap<=100;
+        this.fanpageEnabled=fanpageDispatch && fanpageDraft && publisherEnabled && common && fanpageCap>=1 && fanpageCap<=288;
+        this.groupEnabled=groupDispatch && groupDraft && common;
+    }
+    public boolean enabled(){return enabled;}
+    public boolean fanpageEnabled(){return fanpageEnabled;}
+    public boolean groupEnabled(){return groupEnabled;}
+    public boolean enabled(String platform){return "THREADS".equals(platform)?enabled:"FACEBOOK_PAGE".equals(platform)?fanpageEnabled:"FACEBOOK_GROUP".equals(platform)&&groupEnabled;}
+    public boolean anyEnabled(){return enabled||fanpageEnabled||groupEnabled;}
+    record Row(UUID workspace, UUID source, int number, UUID post, String spreadsheet, int gid,
+               String fingerprint, UUID actor, String content,String platform) {}
+    private record Media(UUID id, String source, String url, String type) {}
+    private static final String BASE="""
+        SELECT s.workspace_id,s.id,d.source_row_number,d.post_id,s.spreadsheet_id,s.tab_gid,d.fingerprint,
+               dis.actor_user_id,p.content,s.target_platform
+        FROM company_sheet_sources s JOIN company_sheet_draft_rows d ON d.source_id=s.id
+        JOIN company_sheet_discovery dis ON dis.source_id=s.id
+        JOIN company_sheet_dispatch_status live ON live.source_id=s.id AND live.live_enabled AND live.actor_user_id=dis.actor_user_id
+        JOIN posts p ON p.id=d.post_id AND p.workspace_id=s.workspace_id
+        WHERE s.desired_enabled AND dis.auto_enabled
+          AND dis.last_cycle_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0
+          AND NOT EXISTS (SELECT 1 FROM company_sheet_sources other WHERE other.id<>s.id
+             AND other.spreadsheet_id=s.spreadsheet_id AND other.tab_gid=s.tab_gid AND other.desired_enabled)
+        """;
+    private Row row(String suffix,Object... args){
+        if(!anyEnabled()) throw conflict("DISPATCH_DISABLED");
+        var rows=db.query(BASE+suffix,(rs,n)->new Row(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getInt(3),
+          rs.getObject(4,UUID.class),rs.getString(5),rs.getInt(6),rs.getString(7),rs.getObject(8,UUID.class),rs.getString(9),rs.getString(10)),args);
+        if(rows.size()!=1) throw conflict("SOURCE_PAUSED_OR_NOT_READY");
+        Row r=rows.getFirst(); if(!enabled(r.platform())) throw conflict("DISPATCH_DISABLED"); access.admin(r.workspace());
+        if(!access.userId().equals(r.actor())) throw conflict("SOURCE_AUTH_CHANGED");
+        return r;
+    }
+    Row draft(UUID source,int number,boolean lock){
+        return row(" AND s.id=? AND d.source_row_number=? AND p.status='DRAFT' AND p.approval_status='NOT_SUBMITTED'"
+            +" AND NOT EXISTS(SELECT 1 FROM publishing_jobs j WHERE j.post_id=p.id) AND NOT EXISTS(SELECT 1 FROM group_publishing_tasks t WHERE t.post_id=p.id)"
+            +(lock?" FOR UPDATE OF s,dis,live,d,p":""),source,number);
+    }
+    private static final String GROUP_FILTER="""
+        AND s.target_platform='FACEBOOK_GROUP' AND EXISTS(
+            SELECT 1 FROM company_sheet_group_tasks m JOIN group_publishing_tasks t ON t.id=m.task_id
+            JOIN group_unipile_task_accounts a ON a.task_id=t.id AND a.workspace_id=s.workspace_id
+            WHERE m.task_id=? AND m.source_id=s.id AND m.source_row_number=d.source_row_number
+              AND t.post_id=p.id AND t.facebook_group_id=s.facebook_group_id AND t.status IN ('READY','PROCESSING')
+              AND p.approval_status='APPROVED' AND p.status IN ('READY','SCHEDULED')
+              AND NOT EXISTS(SELECT 1 FROM publishing_jobs j WHERE j.post_id=p.id)
+              AND NOT EXISTS(SELECT 1 FROM group_publishing_tasks other WHERE other.post_id=p.id AND other.id<>t.id)
+              AND t.published_at IS NULL AND t.published_url IS NULL
+              AND m.media_snapshot=coalesce((SELECT string_agg(pm.id::text||':'||pm.media_type||':'||pm.public_url,chr(10) ORDER BY pm.display_order,pm.id)
+                   FROM post_media pm WHERE pm.post_id=p.id),'') )
+        """;
+    public void lockGroupTask(UUID task){row(GROUP_FILTER+" FOR UPDATE OF s,dis,live,d,p",task);}
+    public void verifyGroupTask(UUID task){
+        Row r=row(GROUP_FILTER,task);verifySource(r);
+        if(!row(GROUP_FILTER,task).equals(r))throw conflict("CLAIM_SCOPE_CHANGED");
+    }
+    private static final String JOB_FILTER="""
+        AND EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m JOIN publishing_jobs j ON j.id=m.job_id
+            JOIN social_accounts a ON a.id=j.social_account_id
+            WHERE m.job_id=? AND m.source_id=s.id AND m.source_row_number=d.source_row_number
+              AND j.post_id=p.id AND a.workspace_id=s.workspace_id AND a.platform=s.target_platform AND a.status='CONNECTED'
+              AND ((a.platform='THREADS' AND a.token_expires_at>now()) OR (a.platform='FACEBOOK_PAGE'
+                AND j.facebook_connection_id IS NOT NULL AND EXISTS(SELECT 1 FROM facebook_page_connections fc
+                   WHERE fc.id=j.facebook_connection_id AND fc.social_account_id=a.id AND fc.status='CONNECTED'
+                   AND nullif(btrim(fc.access_token_encrypted),'') IS NOT NULL AND (fc.token_expires_at IS NULL OR fc.token_expires_at>now())
+                   AND NOT EXISTS(SELECT 1 FROM facebook_authorized_identities fi WHERE fi.workspace_id=a.workspace_id
+                     AND fi.facebook_user_id=fc.facebook_user_id AND (fi.health_status IN ('DISCONNECTED','REAUTH_REQUIRED') OR fi.token_expires_at<=now()))))) AND p.approval_status='APPROVED' AND p.status IN ('READY','SCHEDULED')
+              AND NOT EXISTS(SELECT 1 FROM publishing_jobs other WHERE other.post_id=p.id AND other.id<>j.id)
+              AND NOT EXISTS(SELECT 1 FROM campaign_jobs c WHERE c.publishing_job_id=j.id)
+              AND NOT EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id)
+              AND ((j.status='PENDING' AND j.attempt_count=0) OR (j.status='PROCESSING' AND j.attempt_count=1))
+              AND j.external_post_id IS NULL AND j.published_at IS NULL AND j.published_url IS NULL
+              AND m.media_snapshot=coalesce((SELECT string_agg(pm.id::text||':'||pm.media_type||':'||pm.public_url,chr(10) ORDER BY pm.display_order,pm.id)
+                   FROM post_media pm WHERE pm.post_id=p.id),'') )
+        """;
+    /** In the publisher claim transaction; Pause serializes with claim. */
+    public void lockForClaim(UUID job){row(" AND s.target_platform='THREADS'"+JOB_FILTER+" FOR UPDATE OF s,dis,live,d,p",job);}
+    public void lockForFanpageClaim(UUID job){row(" AND s.target_platform='FACEBOOK_PAGE'"+JOB_FILTER+" FOR UPDATE OF s,dis,live,d,p",job);}
+    public void verifyFanpageJob(UUID job){verifySource(row(" AND s.target_platform='FACEBOOK_PAGE'"+JOB_FILTER,job));}
+    public void verifyClaimedFanpageJob(UUID job,String content,String media,UUID binding,String page){
+        Row r=row(" AND s.target_platform='FACEBOOK_PAGE'"+JOB_FILTER,job);
+        if(!r.content().equals(content)||!verifySource(r).equals(media))throw conflict("CLAIM_SNAPSHOT_CHANGED");
+        if(!row(" AND s.target_platform='FACEBOOK_PAGE'"+JOB_FILTER,job).equals(r))throw conflict("CLAIM_SCOPE_CHANGED");
+        if(binding==null || !Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id
+              WHERE j.id=? AND j.status='PROCESSING' AND j.attempt_count=1 AND j.facebook_connection_id=?
+              AND a.workspace_id=? AND a.external_account_id=? AND a.platform='FACEBOOK_PAGE')
+            """,Boolean.class,job,binding,r.workspace(),page)))throw conflict("CLAIM_ACCOUNT_CHANGED");
+    }
+    /** Re-read actual tab before any external publishing request. No DB locks held here. */
+    public void verifyJob(UUID job){
+        Row r=row(" AND s.target_platform='THREADS'"+JOB_FILTER,job);
+        verifySource(r);
+    }
+    public void verifyClaimedJob(UUID job,String expectedContent,String expectedMedia){
+        Row r=row(" AND s.target_platform='THREADS'"+JOB_FILTER,job);
+        if(!r.content().equals(expectedContent) || !verifySource(r).equals(expectedMedia)) throw conflict("CLAIM_SNAPSHOT_CHANGED");
+        // Recheck persisted permission and exact job/media after the external read.
+        if(!row(" AND s.target_platform='THREADS'"+JOB_FILTER,job).equals(r)) throw conflict("CLAIM_SCOPE_CHANGED");
+    }
+    String verifySource(Row r){
+        try {
+            var grid=google.read(r.spreadsheet(),r.gid(),r.number(),google.token(r.workspace()));
+            CompanySheetRows.validateHeader(grid.header());
+            var source=CompanySheetRows.parse(r.number(),grid.row());
+            if(source.reason()!=CompanySheetRows.Reason.ELIGIBLE || !r.fingerprint().equals(source.fingerprint())
+                || !r.content().equals(source.content()) || grid.formulas().stream().anyMatch(i->i==6||i==11||i==12)
+                || ("THREADS".equals(r.platform()) && r.content().codePointCount(0,r.content().length())>500)) throw conflict("SOURCE_CHANGED_OR_INVALID");
+            var stored=db.query("SELECT id,source_url,public_url,media_type FROM post_media WHERE post_id=? ORDER BY display_order,id",
+                (rs,n)->new Media(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getString(4)),r.post());
+            if(stored.isEmpty() || !stored.stream().map(Media::source).toList().equals(source.media().stream().map(CompanySheetRows.Media::sourceUrl).toList())
+                 || !stored.stream().map(Media::type).toList().equals(CompanySheetDraftRules.expectedTypes(source))) throw conflict("MEDIA_CHANGED");
+            var media=stored.stream().map(m->new ThreadsPublishingService.MediaItem(m.id(),m.url(),m.type())).toList();
+            ThreadsPublishingService.validateMedia(media,false);
+            if ("FACEBOOK_PAGE".equals(r.platform()) && (media.size()>10 || media.isEmpty())) throw conflict("MEDIA_CHANGED");
+            if(!Boolean.TRUE.equals(db.queryForObject("SELECT public.drive_media_sheet_matches(?,string_to_array(?,chr(10)))",Boolean.class,r.post(),CompanySheetDraftRules.mediaCell(source))))
+                throw conflict("MEDIA_MAPPING_CHANGED");
+            return ThreadsPublishingService.mediaSnapshot(media);
+        } catch(InterruptedException ex){Thread.currentThread().interrupt();throw conflict("GOOGLE_INTERRUPTED");}
+        catch(IOException ex){throw conflict("GOOGLE_UNAVAILABLE");}
+        catch(IllegalArgumentException ex){throw conflict("SOURCE_OR_MEDIA_INVALID");}
+    }
+    /** Must be called AFTER existing PublishingClaimGuard acquires the actual-identity lock. */
+    public void checkLocalClaim(UUID job){
+        boolean ok=Boolean.TRUE.equals(db.queryForObject("""
+            WITH identity AS (SELECT a.external_account_id FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id WHERE j.id=? AND a.platform='THREADS'),
+            js AS (SELECT j.id,j.status,j.published_at,j.attempt_count FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id
+                JOIN identity i ON i.external_account_id=a.external_account_id WHERE a.platform='THREADS'),
+            attempts AS (SELECT pa.publishing_job_id,pa.started_at FROM publishing_attempts pa JOIN js ON js.id=pa.publishing_job_id
+                         WHERE pa.started_at>clock_timestamp()-interval '24 hours'),
+            usage AS (SELECT started_at AS used_at FROM attempts UNION ALL SELECT published_at FROM js WHERE status='PUBLISHED'
+                AND published_at>clock_timestamp()-interval '24 hours' AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.publishing_job_id=js.id))
+            SELECT count(*)<? AND NOT coalesce(bool_or(used_at>clock_timestamp()-interval '5 minutes'),false)
+              AND NOT EXISTS (SELECT 1 FROM js WHERE id<>? AND status IN ('PENDING','PROCESSING','RETRY','NEEDS_REVIEW')
+                AND NOT (status='PENDING' AND attempt_count=0 AND EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m WHERE m.job_id=js.id)))
+              AND NOT EXISTS (SELECT 1 FROM social_accounts a JOIN threads_sheet_auto_runs r ON r.account_id=a.id
+                JOIN identity i ON i.external_account_id=a.external_account_id
+                WHERE a.platform='THREADS' AND r.state IN ('QUEUED','PREPARING','RUNNING')) FROM usage
+            """,Boolean.class,job,cap,job));
+        if(!ok) throw conflict("LOCAL_QUOTA_OR_COOLDOWN");
+    }
+    public void checkFanpageLocalClaim(UUID job){
+        boolean ok=Boolean.TRUE.equals(db.queryForObject("""
+            WITH identity AS (SELECT a.external_account_id FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id
+                WHERE j.id=? AND a.platform='FACEBOOK_PAGE'),
+            js AS (SELECT j.id,j.status,j.published_at FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id
+                JOIN identity i ON i.external_account_id=a.external_account_id WHERE a.platform='FACEBOOK_PAGE'),
+            attempts AS (SELECT pa.publishing_job_id,pa.started_at FROM publishing_attempts pa JOIN js ON js.id=pa.publishing_job_id
+                WHERE pa.started_at>clock_timestamp()-interval '24 hours'),
+            usage AS (SELECT started_at AS used_at FROM attempts UNION ALL SELECT published_at FROM js WHERE status='PUBLISHED'
+              AND published_at>clock_timestamp()-interval '24 hours' AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.publishing_job_id=js.id))
+            SELECT count(*)<? AND NOT coalesce(bool_or(used_at>clock_timestamp()-interval '5 minutes'),false)
+              AND NOT EXISTS(SELECT 1 FROM js WHERE id<>? AND status IN ('PROCESSING','NEEDS_REVIEW')) FROM usage
+            """,Boolean.class,job,fanpageCap,job));
+        if(!ok) throw conflict("LOCAL_QUOTA_OR_COOLDOWN");
+    }
+    static ApiException conflict(String state){return new ApiException(HttpStatus.CONFLICT,state);}
+}
