@@ -61,7 +61,7 @@ public class CompanySheetDispatchService implements DisposableBean {
             SELECT s.id,s.brand_name,s.desired_enabled,coalesce(l.live_enabled,false),
                 CASE WHEN NOT s.desired_enabled OR NOT coalesce(l.live_enabled,false) THEN 'PAUSED'
                      WHEN NOT (CASE WHEN s.target_platform='THREADS' THEN CAST(? AS boolean) WHEN s.target_platform='FACEBOOK_PAGE' THEN CAST(? AS boolean) ELSE CAST(? AS boolean) END) THEN 'WORKER_DISABLED'
-                     WHEN EXISTS(SELECT 1 FROM company_sheet_discovery dis WHERE dis.source_id=s.id AND dis.auto_enabled AND dis.last_cycle_at IS NOT NULL
+                     WHEN EXISTS(SELECT 1 FROM company_sheet_discovery dis WHERE dis.source_id=s.id AND dis.auto_enabled AND dis.last_scan_at IS NOT NULL
                         AND dis.consecutive_errors=0 AND NOT dis.last_scan_limit_reached)
                         AND NOT EXISTS(SELECT 1 FROM company_sheet_draft_rows d WHERE d.source_id=s.id AND NOT EXISTS(
                             SELECT 1 FROM company_sheet_dispatch_jobs m JOIN publishing_jobs j ON j.id=m.job_id AND j.post_id=d.post_id
@@ -127,7 +127,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                 var selected=db.query("""
                     WITH ranked AS (
                         SELECT s.workspace_id,s.id,dis.actor_user_id,l.next_check_at,s.target_platform,
-                            (dis.last_cycle_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0) AS scan_ready,
+                            (dis.last_scan_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0) AS scan_ready,
                             row_number() OVER(PARTITION BY s.workspace_id,s.target_platform ORDER BY s.priority,s.created_at,s.id) AS rn
                         FROM company_sheet_sources s JOIN company_sheet_discovery dis ON dis.source_id=s.id
                         JOIN company_sheet_dispatch_status l ON l.source_id=s.id AND l.live_enabled AND l.actor_user_id=dis.actor_user_id

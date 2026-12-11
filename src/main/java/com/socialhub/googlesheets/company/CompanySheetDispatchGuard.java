@@ -59,7 +59,7 @@ public class CompanySheetDispatchGuard {
         JOIN company_sheet_dispatch_status live ON live.source_id=s.id AND live.live_enabled AND live.actor_user_id=dis.actor_user_id
         JOIN posts p ON p.id=d.post_id AND p.workspace_id=s.workspace_id
         WHERE s.desired_enabled AND dis.auto_enabled
-          AND dis.last_cycle_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0
+          AND dis.last_scan_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0
           AND NOT EXISTS (SELECT 1 FROM company_sheet_sources other WHERE other.id<>s.id
              AND other.spreadsheet_id=s.spreadsheet_id AND other.tab_gid=s.tab_gid AND other.desired_enabled)
         """;
