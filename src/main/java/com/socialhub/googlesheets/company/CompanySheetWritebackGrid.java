@@ -10,7 +10,7 @@ final class CompanySheetWritebackGrid {
     private static final Map<String,Integer> COLS=Map.of("G",6,"L",11,"M",12);
 
     static Map<String,Object> readRequest(int gid,int row){
-        if(gid<0 || row<2 || row>10001) throw new IllegalArgumentException("Invalid grid");
+        if(gid<0 || row<2) throw new IllegalArgumentException("Invalid grid");
         return Map.of("includeGridData",true,"dataFilters",List.of(filter(gid,0),filter(gid,row-1)));
     }
     private static Map<String,Object> filter(int gid,int offset){
@@ -44,7 +44,7 @@ final class CompanySheetWritebackGrid {
         return new Grid(header,values,Set.copyOf(formulas));
     }
     static Map<String,Object> writeRequest(int gid,int row,Map<String,String> cells,Set<Integer> formulas){
-        if(gid<0 || row<2 || row>10001 || cells.isEmpty() || cells.size()>3)
+        if(gid<0 || row<2 || cells.isEmpty() || cells.size()>3)
             throw new IllegalArgumentException("Invalid update");
         List<Map<String,Object>> requests=new ArrayList<>();
         for(var entry:cells.entrySet()){

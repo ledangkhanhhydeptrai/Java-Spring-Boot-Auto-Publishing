@@ -55,7 +55,7 @@ public final class CompanySheetReceiptRules {
         return planCells(row,fingerprint,live,url,at);
     }
     private static Result planCells(int row,String fingerprint,List<String> live,String url,OffsetDateTime at){
-        if (row<2 || row>10001 || live==null || fingerprint==null) return result(State.REVIEW_SOURCE);
+        if (row<2 || live==null || fingerprint==null) return result(State.REVIEW_SOURCE);
         String status=norm(cell(live,6)), link=cell(live,11), time=cell(live,12), expectedTime=VN.format(at);
         if (!Set.of("đăng","hoàn thành").contains(status)
                 || (!link.isBlank()&&!link.equals(url))

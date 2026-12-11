@@ -97,7 +97,7 @@ public class CompanySheetWritebackService implements DisposableBean {
     }
     public Result write(UUID workspace,UUID source,int row,boolean confirmed){
         access.admin(workspace);
-        if(!confirmed||row<2||row>10001) throw new ApiException(HttpStatus.BAD_REQUEST,"Cần confirmWrite=true và row hợp lệ");
+        if(!confirmed||row<2) throw new ApiException(HttpStatus.BAD_REQUEST,"Cần confirmWrite=true và row hợp lệ");
         if(!configured) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Company Sheet writeback chưa bật");
         try(var lease=MaintenanceGate.tryEnter()){
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Đang bảo trì");

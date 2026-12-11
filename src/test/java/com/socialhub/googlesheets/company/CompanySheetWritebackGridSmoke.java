@@ -55,6 +55,12 @@ public class CompanySheetWritebackGridSmoke {
             check(req.at("/updateCells/rows/0/values/0/userEnteredValue/stringValue").isTextual());
         }
         check(cols.equals(Set.of(6,11,12)));
+        var highRead=mapper.valueToTree(CompanySheetWritebackGrid.readRequest(gid,25002));
+        check(highRead.at("/dataFilters/1/gridRange/startRowIndex").asInt()==25001);
+        check(highRead.at("/dataFilters/1/gridRange/endRowIndex").asInt()==25002);
+        var highWrite=mapper.valueToTree(CompanySheetWritebackGrid.writeRequest(gid,25002,Map.of("G25002","Hoàn thành"),Set.of()));
+        check(highWrite.at("/requests/0/updateCells/start/rowIndex").asInt()==25001);
+        reject(()->CompanySheetWritebackGrid.writeRequest(gid,25002,Map.of("G25001","bad"),Set.of()));
         System.out.println("CompanySheetWritebackGrid "+count+" checks PASS");
     }
 }

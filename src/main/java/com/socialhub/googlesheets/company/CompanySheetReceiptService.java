@@ -29,7 +29,7 @@ public class CompanySheetReceiptService {
                           boolean writebackIntegrated) {}
     public Preview preview(UUID workspace,UUID sourceId,int row){
         access.admin(workspace);
-        if(row<2 || row>10001) throw new ApiException(HttpStatus.BAD_REQUEST,"row từ 2 đến 10001");
+        if(row<2) throw new ApiException(HttpStatus.BAD_REQUEST,"row phải từ 2 trở lên");
         if(!slots.tryAcquire()) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Đang bận; thử lại");
         try(var lease=MaintenanceGate.tryEnter()){
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Đang bảo trì");

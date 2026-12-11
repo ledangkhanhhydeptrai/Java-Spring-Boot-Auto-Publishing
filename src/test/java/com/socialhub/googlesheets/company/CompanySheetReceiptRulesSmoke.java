@@ -43,6 +43,9 @@ public final class CompanySheetReceiptRulesSmoke {
         check(CompanySheetReceiptRules.plan(2,hash,r,"123","https://threads.com.evil.test/@demo/post/ABC",AT).state()==REVIEW_RECEIPT);
         check(CompanySheetReceiptRules.plan(2,hash,r,"123",URL,null).state()==REVIEW_RECEIPT);
         check(CompanySheetReceiptRules.plan(1,hash,r,"123",URL,AT).state()==REVIEW_SOURCE);
+        var high=CompanySheetReceiptRules.plan(25002,CompanySheetRows.parse(25002,r).fingerprint(),r,"123",URL,AT);
+        check(high.state()==READY);
+        check(high.proposedCells().equals(Map.of("G25002","Hoàn thành","L25002",URL,"M25002",TIME)));
         System.out.println("CompanySheetReceiptRules: "+passed+" checks PASS");
     }
 }

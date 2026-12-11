@@ -164,7 +164,8 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             db.update("""
                     UPDATE company_sheet_discovery SET next_row=?,
                       next_due_at=now()+make_interval(secs=>?),lease_token=NULL,lease_until=NULL,
-                      last_scan_at=now(),last_cycle_at=CASE WHEN ? THEN now() ELSE last_cycle_at END,
+                      last_scan_at=now(),last_cycle_at=CASE WHEN ? THEN now()
+                        WHEN last_scan_limit_reached THEN NULL ELSE last_cycle_at END,
                       last_state=?,last_page_imported=?,last_scan_limit_reached=?,
                       consecutive_errors=0,updated_at=now()
                     WHERE source_id=? AND lease_token=? AND auto_enabled=true
