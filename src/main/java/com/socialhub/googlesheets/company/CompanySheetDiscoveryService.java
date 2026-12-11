@@ -137,6 +137,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
 
     private void scan(Claim c) {
         var previous=SecurityContextHolder.getContext();
+        String stage="AUTHORIZE";
         try {
             String role=db.queryForObject("SELECT role FROM users WHERE id=?",String.class,c.actor());
             if(role==null || role.isBlank()) throw new ApiException(HttpStatus.FORBIDDEN,"Không có quyền chạy tự động");
@@ -146,13 +147,16 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             SecurityContextHolder.setContext(context);
             access.admin(c.workspace());
             if(!sources.get(c.workspace(),c.source()).desiredEnabled()) { release(c); return; }
+            stage="PREVIEW";
             var p=drafts.preview(c.workspace(),c.source(),new CompanySheetDraftService.Request(c.row(),null,false));
             int imported=0;
             if(p.eligible()>0) {
+                stage="CONFIRM_DRAFT";
                 var r=drafts.confirmAutomatic(c.workspace(),c.source(),
                         new CompanySheetDraftService.Request(c.row(),p.fingerprint(),true),c.token());
                 imported=r.imported();
             }
+            stage="ADVANCE_CURSOR";
             var next=CompanySheetDiscoveryRules.afterPage(p.nextRow());
             String state=p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
                     p.scanLimitReached()&&next.cycleComplete()?"SCAN_LIMIT":
@@ -165,6 +169,14 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                       consecutive_errors=0,updated_at=now()
                     WHERE source_id=? AND lease_token=? AND auto_enabled=true
                     """,next.nextRow(),next.delaySeconds(),next.cycleComplete(),state,imported,p.scanLimitReached(),c.source(),c.token());
+        } catch(CompanySheetDraftService.MediaPreparationPending pending) {
+            db.update("""
+                    UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,
+                      next_due_at=now()+interval '15 seconds',last_scan_at=now(),last_state='WAIT_MEDIA',
+                      consecutive_errors=0,updated_at=now()
+                    WHERE source_id=? AND lease_token=? AND auto_enabled=true
+                    """,c.source(),c.token());
+            LoggerFactory.getLogger(getClass()).info("Company Sheet discovery source {} waiting for media preparation",c.source());
         } catch(RuntimeException ex) {
             boolean denied=ex instanceof ApiException a && (a.status==HttpStatus.FORBIDDEN || a.status==HttpStatus.UNAUTHORIZED);
             int errors=Math.min(1000000,c.errors()+1);
@@ -175,7 +187,8 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                        consecutive_errors=?,auto_enabled=CASE WHEN ? THEN false ELSE auto_enabled END,
                        updated_at=now() WHERE source_id=? AND lease_token=?
                     """,CompanySheetDiscoveryRules.errorDelay(errors),denied?"AUTH_REQUIRED":"RETRY_SCAN",errors,denied,c.source(),c.token());
-            LoggerFactory.getLogger(getClass()).warn("Company Sheet discovery source {} failed: {}",c.source(),ex.getClass().getSimpleName());
+            LoggerFactory.getLogger(getClass()).warn("Company Sheet discovery source {} failed: {} stage={} http={}",
+                    c.source(),ex.getClass().getSimpleName(),stage,ex instanceof ApiException a?a.status.value():0);
         } finally {SecurityContextHolder.setContext(previous);}
     }
     private void release(Claim c) {
