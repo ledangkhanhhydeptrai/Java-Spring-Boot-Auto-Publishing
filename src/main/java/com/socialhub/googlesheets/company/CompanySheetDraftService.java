@@ -141,13 +141,16 @@ public class CompanySheetDraftService {
             // Prepare persistent media receipts outside the draft transaction. A failed
             // import must not roll back the receipt for an already uploaded file.
             // Only an explicitly authorized background claim may auto-upload.
+            final Set<Integer> blockedMediaRows;
             if(claim!=null) {
                 requireAutomaticClaim(w,source,claim);
                 var initial=plan(w,source,sources.auditSource(w,source,request.startRow()));
                 if(!initial.preview().confirmEnabled() || !initial.preview().fingerprint().equals(request.fingerprint()))
                     throw conflict("Sheet, tài khoản hoặc dữ liệu import thay đổi; preview lại");
                 if(initial.selected().isEmpty()) throw conflict("Không có dòng mới đủ điều kiện");
-                prepareAutomaticMedia(w,source,claim,initial.selected());
+                blockedMediaRows=prepareAutomaticMedia(w,source,claim,initial.selected());
+            } else {
+                blockedMediaRows=Set.of();
             }
             // Re-read after uploads; the transaction below still verifies the exact
             // fingerprint, actor, lease, approval and source binding before creating posts.
@@ -173,7 +176,11 @@ public class CompanySheetDraftService {
                 if(!p.confirmEnabled()) throw conflict("Company Sheet draft import chưa bật cho nền tảng này");
                 if(!p.fingerprint().equals(request.fingerprint())) throw conflict("Sheet, tài khoản hoặc dữ liệu import thay đổi; preview lại");
                 if(plan.selected().isEmpty()) throw conflict("Không có dòng mới đủ điều kiện");
-                for(var row:plan.selected()) {
+                // Filter only AFTER revalidating the complete preview fingerprint and lease.
+                // No binding is created for a rejected row: the next cycle can retry it.
+                var selected=withoutBlockedMediaRows(plan.selected(),blockedMediaRows);
+                if(selected.isEmpty()) return new Result(source,null,0,p.nextRow(),false);
+                for(var row:selected) {
                     String media=CompanySheetDraftRules.mediaCell(row);
                     if(DriveMediaCenterService.containsDrive(media,"")) {
                         if(drive.beginThreadsImport(w)==null) throw conflict("Cần bật Persistent Drive Mapping");
@@ -183,13 +190,13 @@ public class CompanySheetDraftService {
                 }
                 // Anchor is required by legacy import metadata only. It is NOT the eventual publishing account.
                 ExcelImportDto.View imported="FACEBOOK_GROUP".equals(p.targetPlatform())
-                        ? importer.importCompanyGroupSheet(w,workbook(source,plan.selected()),LocalTime.of(9,0),plan.selected().size())
+                        ? importer.importCompanyGroupSheet(w,workbook(source,selected),LocalTime.of(9,0),selected.size())
                         : "FACEBOOK_PAGE".equals(p.targetPlatform())
-                        ? importer.importCompanyFanpageSheet(w,workbook(source,plan.selected()),p.importAnchor(),LocalTime.of(9,0),plan.selected().size())
-                        : importer.importDirectSheet(w,workbook(source,plan.selected()),p.importAnchor(),LocalTime.of(9,0),plan.selected().size());
-                if(!Objects.equals(imported.importedRows(),plan.selected().size()) || !Objects.equals(imported.skippedRows(),0))
+                        ? importer.importCompanyFanpageSheet(w,workbook(source,selected),p.importAnchor(),LocalTime.of(9,0),selected.size())
+                        : importer.importDirectSheet(w,workbook(source,selected),p.importAnchor(),LocalTime.of(9,0),selected.size());
+                if(!Objects.equals(imported.importedRows(),selected.size()) || !Objects.equals(imported.skippedRows(),0))
                     throw conflict("Số bài DRAFT không khớp; rollback toàn bộ trang");
-                for(var row:plan.selected()) {
+                for(var row:selected) {
                     var posts=db.query("""
                             SELECT p.id FROM excel_import_rows r JOIN posts p ON p.id=r.post_id
                             WHERE r.import_id=? AND r.source_row_number=? AND p.workspace_id=? AND p.status='DRAFT'
@@ -203,7 +210,7 @@ public class CompanySheetDraftService {
                     if(db.update("INSERT INTO company_sheet_draft_rows(source_id,source_row_number,fingerprint,post_id) VALUES(?,?,?,?)",source,row.rowNumber(),row.fingerprint(),post)!=1)
                         throw conflict("Không lưu được liên kết nguồn; rollback");
                 }
-                return new Result(source,imported.id(),plan.selected().size(),p.nextRow(),false);
+                return new Result(source,imported.id(),selected.size(),p.nextRow(),false);
             }));
         } finally {slots.release();}
     }
@@ -221,52 +228,81 @@ public class CompanySheetDraftService {
                 """,Boolean.class,w,source,access.userId(),claim)))
             throw conflict("Sheet đã dừng hoặc quyền chạy tự động đã thay đổi");
     }
-    private void prepareAutomaticMedia(UUID w,UUID source,UUID claim,List<CompanySheetRows.Row> rows) {
+    // Package-private for regression tests. Only called by the authorized automatic path.
+    Set<Integer> prepareAutomaticMedia(UUID w,UUID source,UUID claim,List<CompanySheetRows.Row> rows) {
         int uploaded=0;
         long started=System.nanoTime();
         Set<String> checked=new HashSet<>();
-        for(var row:rows) for(var media:row.media()) {
-            String url=media.sourceUrl();
-            if(!DriveMediaCenterService.containsDrive(url,"")) continue;
-            if(!checked.add(media.expectedType()+"\n"+url)) continue;
-            requireAutomaticClaim(w,source,claim);
-            if(drive.beginThreadsImport(w)==null) throw conflict("Cần bật Persistent Drive Mapping");
-            String stage="RESTORE";
-            try {
-                var restored=drive.restore(w,new DriveMediaCenterService.Request(url,"",null,false));
-                // Company O:Y is one file per cell. Do not upload a folder expansion
-                // or a different MIME type just because the URL parsed successfully.
-                requireSingleMedia(restored,media.expectedType());
-                if(restored.items().getFirst().publicUrl()!=null) continue;
-                // Limit new uploads per scan. Existing receipts are reverified, not
-                // uploaded again. Do not hold a DB transaction during network I/O.
-                if(mediaBudgetReached(uploaded,System.nanoTime()-started))
-                    throw new MediaPreparationPending();
+        Set<Integer> blocked=new LinkedHashSet<>();
+        for(var row:rows) {
+            for(var media:row.media()) {
+                String url=media.sourceUrl();
+                if(!DriveMediaCenterService.containsDrive(url,"")) continue;
+                String key=media.expectedType()+"\n"+url;
+                if(checked.contains(key)) continue;
                 requireAutomaticClaim(w,source,claim);
-                stage="CONVERT";
-                var result=drive.direct(w,new DriveMediaCenterService.Request(url,"",restored.fingerprint(),true),true);
-                requireSingleMedia(result,media.expectedType());
-                if(result.items().getFirst().publicUrl()==null) throw conflict("Chưa có mapping Cloudinary sau chuyển đổi");
-                uploaded++;
-                org.slf4j.LoggerFactory.getLogger(getClass()).info(
-                        "Company Sheet media prepared source={} row={} column={}",source,row.rowNumber(),media.column());
-            } catch(ApiException ex) {
-                // Never log raw provider exceptions, URL, content or credentials.
-                org.slf4j.LoggerFactory.getLogger(getClass()).warn(
-                        "Company Sheet media failed source={} row={} column={} stage={} http={}",
-                        source,row.rowNumber(),media.column(),stage,ex.status.value());
-                throw ex;
+                if(drive.beginThreadsImport(w)==null) throw conflict("Cần bật Persistent Drive Mapping");
+                String stage="RESTORE";
+                try {
+                    var restored=drive.restore(w,new DriveMediaCenterService.Request(url,"",null,false));
+                    // O:Y is one file per cell. Never discard or substitute an attachment.
+                    requireSingleMedia(restored,media.expectedType());
+                    if(restored.items().getFirst().publicUrl()==null) {
+                        if(mediaBudgetReached(uploaded,System.nanoTime()-started))
+                            throw new MediaPreparationPending();
+                        requireAutomaticClaim(w,source,claim);
+                        stage="CONVERT";
+                        var result=drive.direct(w,new DriveMediaCenterService.Request(url,"",restored.fingerprint(),true),true);
+                        requireSingleMedia(result,media.expectedType());
+                        if(result.items().getFirst().publicUrl()==null) throw conflict("Chưa có mapping Cloudinary sau chuyển đổi");
+                        uploaded++;
+                        org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                                "Company Sheet media prepared source={} row={} column={}",source,row.rowNumber(),media.column());
+                    }
+                    // Cache only verified media. A bad shared URL must not let another row pass.
+                    checked.add(key);
+                } catch(ApiException ex) {
+                    if(ex instanceof RowMediaMismatch mismatch) {
+                        blocked.add(row.rowNumber());
+                        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                                "Company Sheet media row deferred source={} row={} column={} stage={} http={} reason={}",
+                                source,row.rowNumber(),media.column(),stage,ex.status.value(),mismatch.reason);
+                        break;
+                    }
+                    // Authorization, provider, mapping, stale source and other errors remain fail-closed.
+                    org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                            "Company Sheet media failed source={} row={} column={} stage={} http={}",
+                            source,row.rowNumber(),media.column(),stage,ex.status.value());
+                    throw ex;
+                }
             }
+        }
+        if(!blocked.isEmpty()) org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                "Company Sheet media preparation source={} selected={} deferred={} ready={}",
+                source,rows.size(),blocked.size(),rows.size()-blocked.size());
+        return Set.copyOf(blocked);
+    }
+    static List<CompanySheetRows.Row> withoutBlockedMediaRows(List<CompanySheetRows.Row> rows,Set<Integer> blocked) {
+        return rows.stream().filter(row->!blocked.contains(row.rowNumber())).toList();
+    }
+    // Distinguish our row-local validation failure from unrelated HTTP 409 errors.
+    private static final class RowMediaMismatch extends ApiException {
+        private final String reason;
+        private RowMediaMismatch(String reason) {
+            super(HttpStatus.CONFLICT,"Media Drive phải là đúng một file ảnh/video khớp cột O:Y");
+            this.reason=reason;
         }
     }
     static boolean mediaBudgetReached(int uploaded,long elapsedNanos) {
         return uploaded>=5 || (uploaded>0 && elapsedNanos>java.util.concurrent.TimeUnit.MINUTES.toNanos(2));
     }
     static void requireSingleMedia(DriveMediaCenterService.Result result,String expected) {
-        if(result==null || result.items().size()!=1 || !result.ignored().isEmpty()
-                || !expected.equals(result.items().getFirst().type())
-                || result.items().getFirst().driveFileId()==null || result.items().getFirst().driveFileId().isBlank())
-            throw conflict("Media Drive phải là đúng một file ảnh/video khớp cột O:Y");
+        if(result==null) throw conflict("Media Drive phải là đúng một file ảnh/video khớp cột O:Y");
+        if(result.items().size()!=1) throw new RowMediaMismatch("MEDIA_COUNT_MISMATCH");
+        if(!result.ignored().isEmpty()) throw new RowMediaMismatch("MEDIA_IGNORED_ENTRIES");
+        var item=result.items().getFirst();
+        if(!expected.equals(item.type())) throw new RowMediaMismatch("MEDIA_TYPE_MISMATCH");
+        if(item.driveFileId()==null || item.driveFileId().isBlank()) throw new RowMediaMismatch("MEDIA_FILE_ID_MISSING");
     }
     private void verifyMedia(UUID w,UUID post,CompanySheetRows.Row row) {
         var stored=db.query("SELECT media_type,source_url,public_url FROM post_media WHERE post_id=? ORDER BY display_order,id",
