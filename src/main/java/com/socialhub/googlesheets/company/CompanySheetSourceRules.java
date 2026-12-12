@@ -52,6 +52,11 @@ public final class CompanySheetSourceRules {
             throw new IllegalArgumentException("Tên Brand phải từ 1 đến 120 ký tự, không chứa ký tự điều khiển");
         return name;
     }
+    /** Default to the tail of the platform queue; ties retain the existing created_at/id order. */
+    static int automaticPriority(Integer maximum) {
+        if (maximum == null || maximum < 100) return 100;
+        return maximum == Integer.MAX_VALUE ? maximum : maximum + 1;
+    }
     public static int priority(Integer value) {
         if (value == null || value < 0) throw new IllegalArgumentException("Thứ tự ưu tiên phải là số nguyên không âm");
         return value;

@@ -148,6 +148,14 @@ public class GoogleSheetsPreviewService {
         return exactTab(readMetadata(workspace, url), numeric);
     }
 
+    /** Read the document title using the same workspace-scoped Google identity. */
+    public String documentTitleForTab(UUID workspace, String url, int gid, String expectedTab) {
+        JsonNode metadata = readMetadata(workspace, url);
+        if (!expectedTab.equals(exactTab(metadata, gid)))
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Tên tab đã thay đổi, vui lòng kiểm tra lại link Sheet.");
+        return metadata.path("properties").path("title").asText("");
+    }
+
     public record GridBounds(int rowCount, int columnCount) {}
 
     /** Read actual grid dimensions so direct import can scan sparse rows safely. */
@@ -178,7 +186,7 @@ public class GoogleSheetsPreviewService {
     private JsonNode readMetadata(UUID workspace, String url) {
         String id = spreadsheetId(url);
         String endpoint = "https://sheets.googleapis.com/v4/spreadsheets/" + id
-                + "?fields=" + encode("sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)))");
+                + "?fields=" + encode("properties(title),sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)))");
         try {
             var req = HttpRequest.newBuilder(URI.create(endpoint))
                     .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + readToken(workspace))

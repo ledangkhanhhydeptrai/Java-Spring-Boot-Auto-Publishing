@@ -81,6 +81,10 @@ public class CompanySheetAuditService {
         return new Page(spreadsheetId, gid, tab, bounds.rowCount(), start, end, end < last ? end + 1 : null,
                 false, Map.copyOf(counts), List.copyOf(rows));
     }
+    String documentTitle(UUID workspace, CompanySheetSourceRules.Identity identity, String expectedTab) {
+        return sheets.documentTitleForTab(workspace, identity.url(), identity.gid(), expectedTab);
+    }
+
     // Page size is a request budget, not a cap on the total number of Sheet rows.
     static int pageEnd(int start, int last) {
         if (start < 2 || last < start) throw new IllegalArgumentException("Invalid page bounds");

@@ -26,6 +26,12 @@ public class CompanySheetSourceController {
     public CompanySheetSourceService.Source create(@PathVariable UUID workspaceId, @RequestBody CompanySheetSourceService.CreateRequest request) {
         access.admin(workspaceId); return service.create(workspaceId, request);
     }
+    @PostMapping("/automatic")
+    @ResponseStatus(HttpStatus.CREATED)
+    public CompanySheetSourceService.Source createAutomatic(@PathVariable UUID workspaceId,
+            @RequestBody CompanySheetSourceService.AutomaticCreateRequest request) {
+        access.admin(workspaceId); return service.createAutomatic(workspaceId, request);
+    }
     @PutMapping("/{sourceId}")
     public CompanySheetSourceService.Source metadata(@PathVariable UUID workspaceId, @PathVariable UUID sourceId,
                                                      @RequestBody CompanySheetSourceService.MetadataRequest request) {

@@ -33,6 +33,7 @@ public class CompanySheetSourceService {
         public CreateRequest(String brandName, String spreadsheetUrl, Integer priority, String targetPlatform) { this(brandName, spreadsheetUrl, priority, targetPlatform, null); }
         public CreateRequest(String brandName, String spreadsheetUrl, Integer priority) { this(brandName, spreadsheetUrl, priority, null); }
     }
+    public record AutomaticCreateRequest(String spreadsheetUrl, String targetPlatform, UUID facebookGroupId) {}
     public record MetadataRequest(String brandName, Integer priority) {}
     public record EnabledRequest(Boolean desiredEnabled) {}
     public record BatchResult(int changed, boolean desiredEnabled, boolean dispatchIntegrated) {}
@@ -45,18 +46,27 @@ public class CompanySheetSourceService {
         return one(db.query("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE workspace_id=? AND id=?", MAP, workspace, id));
     }
     public Source create(UUID workspace, CreateRequest request) {
+        return create(workspace, request, false);
+    }
+    public Source createAutomatic(UUID workspace, AutomaticCreateRequest request) {
+        if (request == null || request.targetPlatform() == null || request.targetPlatform().isBlank())
+            throw bad("Cần chọn nền tảng đăng bài");
+        return create(workspace, new CreateRequest(null, request.spreadsheetUrl(), null,
+                request.targetPlatform(), request.facebookGroupId()), true);
+    }
+    private Source create(UUID workspace, CreateRequest request, boolean automatic) {
         if (request == null) throw bad("Thiếu dữ liệu Brand/Sheet");
         final CompanySheetSourceRules.Identity identity;
-        final String name;
-        final int priority;
+        final String explicitName;
+        final int explicitPriority;
         final String platform;
         final UUID group;
         try {
             identity = CompanySheetSourceRules.identity(request.spreadsheetUrl());
-            name = CompanySheetSourceRules.brand(request.brandName());
+            explicitName = automatic ? null : CompanySheetSourceRules.brand(request.brandName());
             platform = CompanySheetSourceRules.platform(request.targetPlatform());
             group = CompanySheetSourceRules.groupDestination(platform, request.facebookGroupId());
-            priority = request.priority() == null ? 100 : CompanySheetSourceRules.priority(request.priority());
+            explicitPriority = request.priority() == null ? 100 : CompanySheetSourceRules.priority(request.priority());
         } catch (IllegalArgumentException e) { throw bad(e.getMessage()); }
         if (group != null && !Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM public.facebook_groups WHERE workspace_id=? AND id=?)", Boolean.class, workspace, group)))
             throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy Group trong workspace");
@@ -65,6 +75,18 @@ public class CompanySheetSourceService {
         var page = audit.audit(workspace, new CompanySheetAuditService.Request(identity.url(), 2));
         if (!identity.spreadsheetId().equals(page.spreadsheetId()) || !Integer.toString(identity.gid()).equals(page.gid()))
             throw bad("Google Sheets trả về nguồn khác với nguồn yêu cầu");
+        final String name;
+        final int priority;
+        if (automatic) {
+            try { name = CompanySheetSourceRules.brand(audit.documentTitle(workspace, identity, page.tabName())); }
+            catch (IllegalArgumentException e) { throw bad("Tên file Google Sheets không hợp lệ làm tên Brand (1–120 ký tự)."); }
+            Integer maximum = db.queryForObject("SELECT MAX(priority) FROM " + TABLE
+                    + " WHERE workspace_id=? AND target_platform=?", Integer.class, workspace, platform);
+            priority = CompanySheetSourceRules.automaticPriority(maximum);
+        } else {
+            name = explicitName;
+            priority = explicitPriority;
+        }
         var inserted = db.query("INSERT INTO " + TABLE
                 + " (workspace_id,brand_name,spreadsheet_id,tab_gid,tab_name,priority,target_platform,facebook_group_id) VALUES (?,?,?,?,?,?,?,?)"
                 + " ON CONFLICT (workspace_id,spreadsheet_id,tab_gid) DO NOTHING RETURNING " + COLUMNS,
