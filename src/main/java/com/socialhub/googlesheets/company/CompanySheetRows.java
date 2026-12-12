@@ -29,11 +29,16 @@ public final class CompanySheetRows {
         return Normalizer.normalize(value.strip(), Normalizer.Form.NFC)
                 .toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
     }
+    private static String normalizedHeader(String value) {
+        // Unicode spaces from copied spreadsheet labels are formatting, not schema changes.
+        return Normalizer.normalize(value, Normalizer.Form.NFC)
+                .replaceAll("(?U)\\s+", " ").strip().toLowerCase(Locale.ROOT);
+    }
     public static void validateHeader(List<String> cells) {
         Objects.requireNonNull(cells, "header");
         for (int i = 0; i < COLUMN_COUNT; i++) {
             if (i == 13) continue; // N is intentionally unused, including #REF!.
-            if (!normalized(HEADER.get(i)).equals(normalized(cell(cells, i))))
+            if (!normalizedHeader(HEADER.get(i)).equals(normalizedHeader(cell(cells, i))))
                 throw new IllegalArgumentException("Sai header cột " + (char) ('A' + i)
                         + "; cần " + HEADER.get(i));
         }

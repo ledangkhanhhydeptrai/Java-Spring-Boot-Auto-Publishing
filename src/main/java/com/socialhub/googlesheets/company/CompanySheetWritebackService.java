@@ -155,36 +155,61 @@ public class CompanySheetWritebackService implements DisposableBean {
         }finally{SecurityContextHolder.setContext(previous);}
     }
     private Result apply(Target t,boolean automatic){
+        String stage="RECEIPT";
         try{
             if(t.groupId()!=null){
-                if(t.publishedAt()==null || !com.socialhub.grouppublishingtask.dispatch.GroupPublicationLink.matches(t.groupId(),t.url()))return save(t,"REVIEW");
-            }else if(!CompanySheetReceiptRules.validReceipt(t.platform(),t.externalId(),t.url(),t.publishedAt())) return save(t,"REVIEW");
+                if(t.publishedAt()==null || !com.socialhub.grouppublishingtask.dispatch.GroupPublicationLink.matches(t.groupId(),t.url()))return review(t,"INVALID_RECEIPT");
+            }else if(!CompanySheetReceiptRules.validReceipt(t.platform(),t.externalId(),t.url(),t.publishedAt())) return review(t,"INVALID_RECEIPT");
+            stage="READ_GRID";
             String token=google.token(t.workspace());
             var grid=google.read(t.spreadsheet(),t.gid(),t.row(),token);
+            stage="HEADER";
             CompanySheetRows.validateHeader(grid.header());
-            var plan=plan(t,grid.row());
+            stage="PLAN";
+            if(grid.timeMode()==CompanySheetWritebackGrid.TimeMode.UNSUPPORTED)
+                return review(t,"UNSUPPORTED_TIME_FORMULA");
+            var plan=plan(t,grid);
             if(plan.state()==CompanySheetReceiptRules.State.ALREADY_WRITTEN) return save(t,"WRITTEN");
-            if(plan.state()!=CompanySheetReceiptRules.State.READY) return save(t,"REVIEW");
+            if(plan.state()==CompanySheetReceiptRules.State.WAIT_FORMULA_TIME) return save(t,"RETRY");
+            if(plan.state()!=CompanySheetReceiptRules.State.READY) return review(t,plan.state().name());
             access.admin(t.workspace());
             // The exact receipt is row-locked; ensure no second job was added before the write.
             var still=targets(t.groupId()!=null," AND s.workspace_id=? AND s.id=? AND d.source_row_number=?",t.workspace(),t.source(),t.row());
-            if(still.size()!=1||!still.getFirst().job().equals(t.job())) return save(t,"REVIEW");
+            if(still.size()!=1||!still.getFirst().job().equals(t.job())) return review(t,"RECEIPT_SCOPE_CHANGED");
             if(automatic&&!Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM company_sheet_discovery WHERE source_id=? AND auto_enabled=true AND actor_user_id=?)
                 """,Boolean.class,t.source(),t.actor()))) return save(t,"AUTH_REQUIRED");
+            if (plan.proposedCells().keySet().stream().anyMatch(key ->
+                    grid.formulas().contains(key.charAt(0)-'A'))) return review(t,"RESULT_CELL_FORMULA");
+            stage="WRITE_GRID";
             google.write(t.spreadsheet(),t.gid(),t.row(),plan.proposedCells(),grid.formulas(),token);
+            stage="VERIFY_GRID";
             var check=google.read(t.spreadsheet(),t.gid(),t.row(),token);
             CompanySheetRows.validateHeader(check.header());
-            var verified=plan(t,check.row());
-            return save(t,verified.state()==CompanySheetReceiptRules.State.ALREADY_WRITTEN?"WRITTEN":"REVIEW");
-        }catch(IllegalArgumentException ex){return save(t,"REVIEW");}
+            if(check.timeMode()!=grid.timeMode()) return review(t,"TIME_MODE_CHANGED");
+            var verified=plan(t,check);
+            if(verified.state()==CompanySheetReceiptRules.State.WAIT_FORMULA_TIME) return save(t,"RETRY");
+            return verified.state()==CompanySheetReceiptRules.State.ALREADY_WRITTEN
+                    ?save(t,"WRITTEN"):review(t,"VERIFY_"+verified.state().name());
+        }catch(IllegalArgumentException ex){
+            String header=CompanySheetDiagnostics.headerCode(ex.getMessage());
+            return review(t,header==null?"INVALID_"+stage:header);
+        }
         catch(InterruptedException ex){Thread.currentThread().interrupt();return save(t,"RETRY");}
         catch(java.io.IOException ex){return save(t,"RETRY");}
         catch(ApiException ex){
             return save(t,(ex.status==HttpStatus.FORBIDDEN||ex.status==HttpStatus.UNAUTHORIZED)?"AUTH_REQUIRED":"RETRY");
         }
     }
-    private CompanySheetReceiptRules.Result plan(Target t,List<String> live){
+    private Result review(Target t,String reason){
+        LoggerFactory.getLogger(getClass()).warn("Company Sheet writeback source {} row={} job={} reason={}",
+                t.source(),t.row(),t.job(),reason);
+        return save(t,"REVIEW");
+    }
+    private CompanySheetReceiptRules.Result plan(Target t,CompanySheetWritebackGrid.Grid grid){
+        if(grid.timeMode()==CompanySheetWritebackGrid.TimeMode.COMPANY_FORMULA)
+            return CompanySheetReceiptRules.planFormulaTime(t.platform(),t.row(),t.fingerprint(),grid.row(),t.externalId(),t.url(),t.publishedAt(),t.groupId(),grid.timeReady());
+        List<String> live=grid.row();
         return t.groupId()!=null?CompanySheetReceiptRules.planGroup(t.row(),t.fingerprint(),live,t.groupId(),t.url(),t.publishedAt())
             :CompanySheetReceiptRules.plan(t.platform(),t.row(),t.fingerprint(),live,t.externalId(),t.url(),t.publishedAt());
     }

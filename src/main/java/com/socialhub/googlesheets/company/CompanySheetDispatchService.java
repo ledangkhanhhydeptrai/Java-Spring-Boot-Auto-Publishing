@@ -52,7 +52,7 @@ public class CompanySheetDispatchService implements DisposableBean {
     public record SourceStatus(UUID sourceId,String brand,boolean desiredEnabled,boolean liveAuthorized,String state,
         OffsetDateTime nextCheckAt,OffsetDateTime updatedAt,String targetPlatform){}
     public record Report(boolean configured,List<SourceStatus> sources){}
-    private record Source(UUID workspace,UUID source,UUID actor,boolean scanReady,String platform){}
+    private record Source(UUID workspace,UUID source,UUID actor,boolean scanReady,String platform,String discoveryState,int scanErrors,boolean scanLimit){}
     private record Work(int row,UUID post,UUID job,String state,boolean mapped){}
 
     public Report report(UUID w){
@@ -93,9 +93,34 @@ public class CompanySheetDispatchService implements DisposableBean {
                 String platform=db.queryForObject("SELECT target_platform FROM company_sheet_sources WHERE id=?",String.class,id);
                 if(enable&&(!guard.enabled(platform)||("FACEBOOK_PAGE".equals(platform)&&!fanpage.companyReady())||("FACEBOOK_GROUP".equals(platform)&&!group.configured(w))))
                     throw CompanySheetDispatchGuard.conflict("PLATFORM_WORKER_DISABLED");
+                boolean resuming=enable&&!Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM company_sheet_dispatch_status
+                        WHERE source_id=? AND live_enabled)
+                    """,Boolean.class,id));
                 db.update("UPDATE company_sheet_sources SET desired_enabled=?,updated_at=now() WHERE id=? AND workspace_id=?",enable,id,w);
                 // Leave discovery authorization intact when pausing so published receipts can finish.
-                if(enable) discovery.configure(w,id,new CompanySheetDiscoveryService.Request(true));
+                if(enable) {
+                    discovery.configure(w,id,new CompanySheetDiscoveryService.Request(true));
+                    if(resuming) {
+                        discovery.retryAfterResume(id,actor);
+                        // Explicit resume permits one fresh receipt validation, not a new publication.
+                        // The writeback worker still verifies exact receipt, source fingerprint and cells.
+                        db.update("""
+                            UPDATE company_sheet_receipt_writeback wb
+                            SET state='RETRY',next_due_at=now(),updated_at=now()
+                            WHERE wb.source_id=? AND wb.state='REVIEW'
+                              AND wb.written_at IS NULL AND (
+                                EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m
+                                    JOIN publishing_jobs j ON j.id=m.job_id
+                                    WHERE m.source_id=wb.source_id AND m.source_row_number=wb.source_row_number
+                                      AND m.job_id=wb.job_id AND j.status='PUBLISHED')
+                                OR EXISTS(SELECT 1 FROM company_sheet_group_tasks m
+                                    JOIN group_publishing_tasks t ON t.id=m.task_id
+                                    WHERE m.source_id=wb.source_id AND m.source_row_number=wb.source_row_number
+                                      AND m.task_id=wb.job_id AND t.status='PUBLISHED'))
+                            """,id);
+                    }
+                }
                 db.update("""
                     INSERT INTO company_sheet_dispatch_status(source_id,live_enabled,actor_user_id,state,next_check_at)
                     VALUES(?,?,?,?,now()) ON CONFLICT(source_id) DO UPDATE SET live_enabled=excluded.live_enabled,
@@ -128,6 +153,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     WITH ranked AS (
                         SELECT s.workspace_id,s.id,dis.actor_user_id,l.next_check_at,s.target_platform,
                             (dis.last_scan_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0) AS scan_ready,
+                            dis.last_state,dis.consecutive_errors,dis.last_scan_limit_reached,
                             row_number() OVER(PARTITION BY s.workspace_id,s.target_platform ORDER BY s.priority,s.created_at,s.id) AS rn
                         FROM company_sheet_sources s JOIN company_sheet_discovery dis ON dis.source_id=s.id
                         JOIN company_sheet_dispatch_status l ON l.source_id=s.id AND l.live_enabled AND l.actor_user_id=dis.actor_user_id
@@ -141,9 +167,9 @@ public class CompanySheetDispatchService implements DisposableBean {
                                     SELECT 1 FROM company_sheet_group_tasks m JOIN group_publishing_tasks t ON t.id=m.task_id AND t.post_id=d.post_id
                                     JOIN company_sheet_receipt_writeback wb ON wb.job_id=t.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
                                     WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND t.status='PUBLISHED' AND wb.state='WRITTEN')))
-                    ) SELECT workspace_id,id,actor_user_id,scan_ready,target_platform FROM ranked WHERE rn=1 AND next_check_at<=now()
+                    ) SELECT workspace_id,id,actor_user_id,scan_ready,target_platform,last_state,consecutive_errors,last_scan_limit_reached FROM ranked WHERE rn=1 AND next_check_at<=now()
                     ORDER BY next_check_at,id LIMIT 1
-                    """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled());
+                    """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5),rs.getString(6),rs.getInt(7),rs.getBoolean(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled());
                 if(!selected.isEmpty()) process(selected.getFirst());
             }finally{try(var ps=connection.prepareStatement("SELECT pg_advisory_unlock(830154374)")){ps.execute();}}
         }
@@ -156,7 +182,7 @@ public class CompanySheetDispatchService implements DisposableBean {
             var context=SecurityContextHolder.createEmptyContext();
             context.setAuthentication(new UsernamePasswordAuthenticationToken(s.actor().toString(),null,List.of(new SimpleGrantedAuthority("ROLE_"+role))));
             SecurityContextHolder.setContext(context);access.admin(s.workspace());
-            if(!s.scanReady()){state(s,"WAIT_FULL_SCAN",30);return;}
+            if(!s.scanReady()){state(s,CompanySheetDiagnostics.dispatchWait(s.discoveryState(),s.scanErrors(),s.scanLimit()),30);return;}
             if("FACEBOOK_GROUP".equals(s.platform())){state(s,group.run(s.workspace(),s.source()),60);return;}
             var rows=db.query("""
                 SELECT d.source_row_number,d.post_id,j.id,

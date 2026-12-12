@@ -16,7 +16,10 @@ public class CompanySheetAuditService {
     private static final Pattern GID = Pattern.compile("[?#&]gid=([0-9]+)(?=[&#]|$)");
     private static final int PAGE_SIZE = 200;
     private final GoogleSheetsPreviewService sheets;
-    public CompanySheetAuditService(GoogleSheetsPreviewService sheets) { this.sheets = sheets; }
+    private final CompanySheetWritebackGoogle google;
+    public CompanySheetAuditService(GoogleSheetsPreviewService sheets,CompanySheetWritebackGoogle google) {
+        this.sheets = sheets; this.google=google;
+    }
     public record Request(String spreadsheetUrl, Integer startRow) {}
     public record Page(String spreadsheetId, String gid, String tabName, int gridRows, int startRow,
                        int endRow, Integer nextRow, boolean scanLimitReached,
@@ -45,7 +48,17 @@ public class CompanySheetAuditService {
         if (!spreadsheetId.equals(header.spreadsheetId()) || header.rows().size() != 1 || header.rows().getFirst().rowNumber() != 1)
             throw bad("Không đọc được header đúng tab");
         try { CompanySheetRows.validateHeader(header.rows().getFirst().cells()); }
-        catch (IllegalArgumentException ex) { throw bad(ex.getMessage()); }
+        catch (IllegalArgumentException ex) {
+            if(!"HEADER_MISMATCH_M".equals(CompanySheetDiagnostics.headerCode(ex.getMessage()))) throw bad(ex.getMessage());
+            // The values API cannot prove formula ownership. Re-read the exact gid
+            // through a read-only grid request and validate all columns again.
+            try { CompanySheetRows.validateHeader(google.readHeader(workspace,spreadsheetId,Integer.parseInt(gid))); }
+            catch(IllegalArgumentException invalid){ throw bad(invalid.getMessage()); }
+            catch(InterruptedException interrupted){ Thread.currentThread().interrupt();
+                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Đọc header Google Sheets bị gián đoạn"); }
+            catch(java.io.IOException unavailable){
+                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Không đọc được công thức header Google Sheets"); }
+        }
         int last = bounds.rowCount();
         var counts = new EnumMap<CompanySheetRows.Reason, Integer>(CompanySheetRows.Reason.class);
         for (var reason : CompanySheetRows.Reason.values()) counts.put(reason, 0);

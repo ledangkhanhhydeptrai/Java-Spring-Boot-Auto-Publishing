@@ -145,7 +145,7 @@ public class CompanySheetDispatchGuard {
             CompanySheetRows.validateHeader(grid.header());
             var source=CompanySheetRows.parse(r.number(),grid.row());
             if(source.reason()!=CompanySheetRows.Reason.ELIGIBLE || !r.fingerprint().equals(source.fingerprint())
-                || !r.content().equals(source.content()) || grid.formulas().stream().anyMatch(i->i==6||i==11||i==12)
+                || !r.content().equals(source.content()) || grid.unsafePublishResultFormula()
                 || ("THREADS".equals(r.platform()) && r.content().codePointCount(0,r.content().length())>500)) throw conflict("SOURCE_CHANGED_OR_INVALID");
             var stored=db.query("SELECT id,source_url,public_url,media_type FROM post_media WHERE post_id=? ORDER BY display_order,id",
                 (rs,n)->new Media(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getString(4)),r.post());

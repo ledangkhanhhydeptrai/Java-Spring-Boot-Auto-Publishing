@@ -99,6 +99,15 @@ public class CompanySheetDiscoveryService implements DisposableBean {
         return status(w,source);
     }
 
+    /** An explicit paused-to-live transition may wake a failed scan, without clearing its error guard. */
+    void retryAfterResume(UUID source, UUID actor) {
+        db.update("""
+                UPDATE company_sheet_discovery SET next_due_at=now(),updated_at=now()
+                WHERE source_id=? AND actor_user_id=? AND auto_enabled=true AND consecutive_errors>0
+                  AND (lease_until IS NULL OR lease_until<=now())
+                """,source,actor);
+    }
+
     @Scheduled(initialDelay=15000,fixedDelay=10000)
     public void tick() {
         if(!configured || !busy.compareAndSet(false,true)) return;
@@ -181,15 +190,17 @@ public class CompanySheetDiscoveryService implements DisposableBean {
         } catch(RuntimeException ex) {
             boolean denied=ex instanceof ApiException a && (a.status==HttpStatus.FORBIDDEN || a.status==HttpStatus.UNAUTHORIZED);
             int errors=Math.min(1000000,c.errors()+1);
+            int http=ex instanceof ApiException a?a.status.value():0;
+            String failure=denied?"AUTH_REQUIRED":CompanySheetDiagnostics.scanFailure(stage,http,ex.getMessage());
             // Pause on authorization failure; never log content, media URLs, or tokens.
             db.update("""
                     UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,
                        next_due_at=now()+make_interval(secs=>?),last_scan_at=now(),last_state=?,
                        consecutive_errors=?,auto_enabled=CASE WHEN ? THEN false ELSE auto_enabled END,
                        updated_at=now() WHERE source_id=? AND lease_token=?
-                    """,CompanySheetDiscoveryRules.errorDelay(errors),denied?"AUTH_REQUIRED":"RETRY_SCAN",errors,denied,c.source(),c.token());
-            LoggerFactory.getLogger(getClass()).warn("Company Sheet discovery source {} failed: {} stage={} http={}",
-                    c.source(),ex.getClass().getSimpleName(),stage,ex instanceof ApiException a?a.status.value():0);
+                    """,CompanySheetDiscoveryRules.errorDelay(errors),failure,errors,denied,c.source(),c.token());
+            LoggerFactory.getLogger(getClass()).warn("Company Sheet discovery source {} row={} failed: {} stage={} http={} reason={}",
+                    c.source(),c.row(),ex.getClass().getSimpleName(),stage,http,failure);
         } finally {SecurityContextHolder.setContext(previous);}
     }
     private void release(Claim c) {

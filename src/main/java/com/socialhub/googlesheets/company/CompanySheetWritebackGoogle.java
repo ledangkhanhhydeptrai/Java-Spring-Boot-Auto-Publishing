@@ -34,9 +34,23 @@ class CompanySheetWritebackGoogle {
         if(adc.getAccessToken()==null) adc.refresh();
         return adc.getAccessToken().getTokenValue();
     }
+    // A read-only credential for the Audit fallback, not write authorization.
+    List<String> readHeader(UUID workspace,String spreadsheet,int gid) throws IOException,InterruptedException {
+        String token;
+        if(identities.workspaceIdentityEnabled(workspace)) token=identities.workspaceSheetToken(workspace,false);
+        else {
+            var credentials=GoogleCredentials.getApplicationDefault()
+                    .createScoped(List.of("https://www.googleapis.com/auth/spreadsheets.readonly"));
+            credentials.refreshIfExpired();
+            if(credentials.getAccessToken()==null) credentials.refresh();
+            token=credentials.getAccessToken().getTokenValue();
+        }
+        return CompanySheetWritebackGrid.parseHeader(request(spreadsheet,":getByDataFilter?fields="+
+                URLEncoder.encode(GRID_FIELDS,StandardCharsets.UTF_8),CompanySheetWritebackGrid.headerRequest(gid),token),spreadsheet,gid);
+    }
+    private static final String GRID_FIELDS="spreadsheetId,sheets(properties(sheetId),data(startRow,startColumn,rowData(values(formattedValue,userEnteredValue,effectiveValue))))";
     CompanySheetWritebackGrid.Grid read(String spreadsheet,int gid,int row,String token) throws IOException,InterruptedException {
-        String fields="spreadsheetId,sheets(properties(sheetId),data(startRow,startColumn,rowData(values(formattedValue,userEnteredValue))))";
-        var result=request(spreadsheet,":getByDataFilter?fields="+URLEncoder.encode(fields,StandardCharsets.UTF_8),
+        var result=request(spreadsheet,":getByDataFilter?fields="+URLEncoder.encode(GRID_FIELDS,StandardCharsets.UTF_8),
                 CompanySheetWritebackGrid.readRequest(gid,row),token);
         return CompanySheetWritebackGrid.parse(result,spreadsheet,gid,row);
     }

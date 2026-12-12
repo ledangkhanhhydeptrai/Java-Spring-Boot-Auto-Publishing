@@ -9,7 +9,7 @@ import java.util.*;
 /** Pure receipt preflight; never changes a source or invokes a publisher. */
 public final class CompanySheetReceiptRules {
     private CompanySheetReceiptRules() {}
-    public enum State { READY, ALREADY_WRITTEN, REVIEW_SOURCE, REVIEW_RECEIPT }
+    public enum State { READY, ALREADY_WRITTEN, REVIEW_SOURCE, REVIEW_RECEIPT, WAIT_FORMULA_TIME }
     public record Result(State state, Map<String,String> proposedCells) {}
     private static final DateTimeFormatter VN = DateTimeFormatter.ofPattern("dd/MM/uuuu HH:mm:ss")
             .withZone(ZoneId.of("Asia/Ho_Chi_Minh"));
@@ -48,18 +48,26 @@ public final class CompanySheetReceiptRules {
     }
     public static Result plan(String platform,int row,String fingerprint,List<String> live,String externalId,String url,OffsetDateTime at) {
         if (!validReceipt(platform,externalId,url,at)) return result(State.REVIEW_RECEIPT);
-        return planCells(row,fingerprint,live,url,at);
+        return planCells(row,fingerprint,live,url,at,false,false);
     }
     public static Result planGroup(int row,String fingerprint,List<String> live,String groupId,String url,OffsetDateTime at){
         if(at==null || !com.socialhub.grouppublishingtask.dispatch.GroupPublicationLink.matches(groupId,url)) return result(State.REVIEW_RECEIPT);
-        return planCells(row,fingerprint,live,url,at);
+        return planCells(row,fingerprint,live,url,at,false,false);
     }
-    private static Result planCells(int row,String fingerprint,List<String> live,String url,OffsetDateTime at){
+    // Only called after the exact company M1 formula and row ownership are verified.
+    static Result planFormulaTime(String platform,int row,String fingerprint,List<String> live,String externalId,String url,
+                                  OffsetDateTime at,String groupId,boolean timeReady){
+        if(groupId!=null ? at==null || !com.socialhub.grouppublishingtask.dispatch.GroupPublicationLink.matches(groupId,url)
+                : !validReceipt(platform,externalId,url,at)) return result(State.REVIEW_RECEIPT);
+        return planCells(row,fingerprint,live,url,at,true,timeReady);
+    }
+    private static Result planCells(int row,String fingerprint,List<String> live,String url,OffsetDateTime at,
+                                    boolean formulaTime,boolean timeReady){
         if (row<2 || live==null || fingerprint==null) return result(State.REVIEW_SOURCE);
         String status=norm(cell(live,6)), link=cell(live,11), time=cell(live,12), expectedTime=VN.format(at);
         if (!Set.of("đăng","hoàn thành").contains(status)
                 || (!link.isBlank()&&!link.equals(url))
-                || (!time.isBlank()&&!time.equals(expectedTime)))
+                || (!formulaTime && !time.isBlank()&&!time.equals(expectedTime)))
             return result(State.REVIEW_SOURCE);
         // Remove ONLY result fields in a copy, to recover the original content fingerprint.
         List<String> copy=new ArrayList<>(live);
@@ -68,15 +76,17 @@ public final class CompanySheetReceiptRules {
         var parsed=CompanySheetRows.parse(row,copy);
         if(parsed.reason()!=CompanySheetRows.Reason.ELIGIBLE || !fingerprint.equals(parsed.fingerprint()))
             return result(State.REVIEW_SOURCE);
-        if(status.equals("hoàn thành") && link.equals(url) && time.equals(expectedTime))
-            return result(State.ALREADY_WRITTEN);
+        if(status.equals("hoàn thành") && link.equals(url)) {
+            if (formulaTime) return result(timeReady && !time.isBlank() ? State.ALREADY_WRITTEN : State.WAIT_FORMULA_TIME);
+            if (time.equals(expectedTime)) return result(State.ALREADY_WRITTEN);
+        }
         // A partial pre-existing receipt is ambiguous unless the link matches the job.
         if((status.equals("hoàn thành") || !time.isBlank()) && !link.equals(url))
             return result(State.REVIEW_SOURCE);
         Map<String,String> changes=new LinkedHashMap<>();
         if(!status.equals("hoàn thành")) changes.put("G"+row,"Hoàn thành");
         if(link.isBlank()) changes.put("L"+row,url);
-        if(time.isBlank()) changes.put("M"+row,expectedTime);
+        if(!formulaTime && time.isBlank()) changes.put("M"+row,expectedTime);
         return new Result(State.READY,Collections.unmodifiableMap(changes));
     }
     private static Result result(State state) { return new Result(state,Map.of()); }
