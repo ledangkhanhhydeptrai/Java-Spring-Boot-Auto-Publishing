@@ -55,12 +55,18 @@ public final class CompanySheetRows {
         if (main.isBlank() && cta.isBlank() && !aggregate && !structured && status.isBlank()
                 && cell(cells, 11).isBlank() && cell(cells, 12).isBlank())
             return rejected(number, Reason.EMPTY, content, topic, status, cta, aggregate, "Dòng trống");
-        if (normalized(status).equals("hoàn thành"))
+        var approval = CompanySheetApprovalRules.status(status);
+        if (approval == CompanySheetApprovalRules.Status.COMPLETED)
             return rejected(number, Reason.COMPLETED, content, topic, status, cta, aggregate, "Đã hoàn thành");
         if (!cell(cells, 11).isBlank())
             return rejected(number, Reason.EXISTING_LINK, content, topic, status, cta, aggregate, "Đã có kết quả ở L");
-        if (!normalized(status).equals("đăng"))
-            return rejected(number, Reason.NOT_APPROVED, content, topic, status, cta, aggregate, "G chưa được duyệt Đăng");
+        if (approval != CompanySheetApprovalRules.Status.APPROVED)
+            return rejected(number, Reason.NOT_APPROVED, content, topic, status, cta, aggregate,
+                    switch (approval) {
+                        case WAITING -> "G đang Chờ duyệt";
+                        case FAILED -> "G báo Lỗi đăng tải; cần đối soát trước khi duyệt lại";
+                        default -> "G chưa được duyệt Đăng";
+                    });
         if (!cell(cells, 12).isBlank())
             return rejected(number, Reason.EXISTING_PUBLISH_TIME, content, topic, status, cta, aggregate, "M có thời gian nhưng thiếu link; cần đối soát");
         if (main.isBlank())

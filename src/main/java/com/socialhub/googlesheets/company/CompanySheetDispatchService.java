@@ -35,6 +35,7 @@ public class CompanySheetDispatchService implements DisposableBean {
     private final ThreadsPublishingService publisher;
     private final FanpageQueueProcessor fanpage;
     private final CompanySheetGroupDispatch group;
+    private final CompanySheetFailureWriteback failureWriteback;
     private final int fanpageCap;
     private final TransactionTemplate tx;
     private final int cap;
@@ -43,10 +44,11 @@ public class CompanySheetDispatchService implements DisposableBean {
     public CompanySheetDispatchService(JdbcTemplate db,AccessService access,CompanySheetDispatchGuard guard,
         CompanySheetDiscoveryService discovery,PostApprovalService approvals,PublishingJobService jobs,
         ThreadsPublishingService publisher,FanpageQueueProcessor fanpage,CompanySheetGroupDispatch group,TransactionTemplate tx,
+        CompanySheetFailureWriteback failureWriteback,
         @Value("${app.threads.multi-plan.max-per-24-hours:50}") int cap,
         @Value("${app.facebook.sheet-run.allocation-max-posts-per-day:10}") int fanpageCap){
         this.db=db;this.access=access;this.guard=guard;this.discovery=discovery;this.approvals=approvals;
-        this.jobs=jobs;this.publisher=publisher;this.fanpage=fanpage;this.group=group;this.tx=tx;this.cap=cap;this.fanpageCap=fanpageCap;
+        this.jobs=jobs;this.publisher=publisher;this.fanpage=fanpage;this.group=group;this.failureWriteback=failureWriteback;this.tx=tx;this.cap=cap;this.fanpageCap=fanpageCap;
     }
     public record Request(Boolean enabled,Boolean confirmLive){}
     public record SourceStatus(UUID sourceId,String brand,boolean desiredEnabled,boolean liveAuthorized,String state,
@@ -219,6 +221,10 @@ public class CompanySheetDispatchService implements DisposableBean {
                     }
                 });
                 state(s,"WAIT_PROCESSING_OR_REVIEW",60);return;
+            }
+            if("FAILED".equals(work.state())){
+                failureWriteback.mark(s.workspace(),s.source(),work.row(),work.job(),false);
+                state(s,"REVIEW_FAILED",60);return;
             }
             if("PENDING".equals(work.state())){
                 dispatch(s,work.job());return;

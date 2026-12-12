@@ -17,9 +17,11 @@ class CompanySheetGroupDispatch {
     private final UnipileManualPublishService publisher;
     private final PostApprovalService approvals;
     private final TransactionTemplate tx;
+    private final CompanySheetFailureWriteback failureWriteback;
     CompanySheetGroupDispatch(JdbcTemplate db,CompanySheetDispatchGuard guard,UnipileAccountService accounts,
-            UnipileManualPublishService publisher,PostApprovalService approvals,TransactionTemplate tx){
-        this.db=db;this.guard=guard;this.accounts=accounts;this.publisher=publisher;this.approvals=approvals;this.tx=tx;
+            UnipileManualPublishService publisher,PostApprovalService approvals,TransactionTemplate tx,
+            CompanySheetFailureWriteback failureWriteback){
+        this.db=db;this.guard=guard;this.accounts=accounts;this.publisher=publisher;this.approvals=approvals;this.tx=tx;this.failureWriteback=failureWriteback;
     }
     boolean configured(UUID w){
         if(!guard.groupEnabled())return false;
@@ -48,6 +50,10 @@ class CompanySheetGroupDispatch {
         Work work=rows.getFirst();
         if(rows.size()>1&&work.row()==rows.get(1).row())return "MULTIPLE_JOBS_REVIEW";
         if(work.task()!=null&&!work.mapped())return "UNMANAGED_JOB_REVIEW";
+        if("FAILED".equals(work.state())){
+            failureWriteback.mark(w,source,work.row(),work.task(),true);
+            return "REVIEW_FAILED";
+        }
         if("READY".equals(work.state()))return send(w,group,work.task());
         if(!"DRAFT".equals(work.state()))return switch(work.state()){
             case "WAIT_WRITEBACK","WRITEBACK_REVIEW","PROCESSING" -> work.state();
