@@ -26,10 +26,10 @@ public final class CompanySheetDraftRules {
             return Decision.CELL_TOO_LARGE;
         return Decision.READY;
     }
-    /** Group transport supports ordinary video and images, not a distinct Reel operation. */
+    /** Group transport supports text, ordinary video and images, not a distinct Reel operation. */
     static boolean supportedGroupMedia(CompanySheetRows.Row row) {
         return row.reason()==CompanySheetRows.Reason.ELIGIBLE &&
-                Set.of("IMAGE","CAROUSEL","VIDEO").contains(row.mediaType());
+                Set.of("TEXT","IMAGE","CAROUSEL","VIDEO").contains(row.mediaType());
     }
     static String mediaCell(CompanySheetRows.Row row) {
         return row.media().stream().map(CompanySheetRows.Media::sourceUrl).collect(Collectors.joining("\n"));
@@ -39,6 +39,13 @@ public final class CompanySheetDraftRules {
     }
     static List<String> expectedTypes(CompanySheetRows.Row row) {
         return row.media().stream().map(m -> "REEL".equals(row.mediaType()) ? "REEL" : m.expectedType()).toList();
+    }
+    /** The only permitted empty media snapshot is an explicitly approved Text row. */
+    static boolean matchesStoredMedia(CompanySheetRows.Row row, List<String> sources, List<String> types) {
+        return row.reason() == CompanySheetRows.Reason.ELIGIBLE
+                && sources.isEmpty() == "TEXT".equals(row.mediaType())
+                && sources.equals(row.media().stream().map(CompanySheetRows.Media::sourceUrl).toList())
+                && types.equals(expectedTypes(row));
     }
     static String fingerprint(List<String> fields) {
         StringBuilder b = new StringBuilder();

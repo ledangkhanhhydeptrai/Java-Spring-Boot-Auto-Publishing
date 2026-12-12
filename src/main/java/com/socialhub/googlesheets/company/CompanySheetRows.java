@@ -65,6 +65,14 @@ public final class CompanySheetRows {
             return rejected(number, Reason.EXISTING_PUBLISH_TIME, content, topic, status, cta, aggregate, "M có thời gian nhưng thiếu link; cần đối soát");
         if (main.isBlank())
             return rejected(number, Reason.MISSING_CONTENT, content, topic, status, cta, aggregate, "Thiếu nội dung chính ở C");
+        // Only an explicit Text row may have no media. Reject stale media instead
+        // of silently publishing text and dropping the company's attachments.
+        if (type.equals("text")) {
+            if (structured || aggregate)
+                return rejected(number, Reason.TYPE_MISMATCH, content, topic, status, cta, aggregate,
+                        "Loại Text không được có media ở E hoặc O:Y");
+            return eligible(number, main, cta, topic, content, status, aggregate, "TEXT", List.of());
+        }
         if (!structured)
             return rejected(number, Reason.MISSING_MEDIA, content, topic, status, cta, aggregate,
                     aggregate ? "Chỉ có E; chưa xác định được media từ O:Y" : "Thiếu ảnh/video ở O:Y");
@@ -94,14 +102,18 @@ public final class CompanySheetRows {
         match &= switch (type) {
             case "" -> true;
             case "video" -> actual.equals("VIDEO");
-            case "reel" -> actual.equals("VIDEO");
+            case "reel", "reels" -> actual.equals("VIDEO");
             case "single photo", "image", "photo", "ảnh" -> actual.equals("IMAGE");
             case "multi photo", "multiple photos", "multiple photo", "carousel", "nhiều ảnh" -> actual.equals("CAROUSEL");
             default -> false;
         };
         if (!match) return rejected(number, Reason.TYPE_MISMATCH, content, topic, status, cta, aggregate,
                 "Loại bài viết K không khớp media; không trộn video với ảnh");
-        if (type.equals("reel")) actual = "REEL";
+        if (type.equals("reel") || type.equals("reels")) actual = "REEL";
+        return eligible(number, main, cta, topic, content, status, aggregate, actual, media);
+    }
+    private static Row eligible(int number, String main, String cta, String topic, String content,
+                                String status, boolean aggregate, String actual, List<Media> media) {
         // Fingerprint content and ordered media only. Status and result cells are not content identity.
         StringBuilder raw = new StringBuilder();
         append(raw, main); append(raw, cta); append(raw, topic); append(raw, actual);

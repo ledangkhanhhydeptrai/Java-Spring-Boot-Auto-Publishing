@@ -149,12 +149,15 @@ public class CompanySheetDispatchGuard {
                 || ("THREADS".equals(r.platform()) && r.content().codePointCount(0,r.content().length())>500)) throw conflict("SOURCE_CHANGED_OR_INVALID");
             var stored=db.query("SELECT id,source_url,public_url,media_type FROM post_media WHERE post_id=? ORDER BY display_order,id",
                 (rs,n)->new Media(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getString(4)),r.post());
-            if(stored.isEmpty() || !stored.stream().map(Media::source).toList().equals(source.media().stream().map(CompanySheetRows.Media::sourceUrl).toList())
-                 || !stored.stream().map(Media::type).toList().equals(CompanySheetDraftRules.expectedTypes(source))) throw conflict("MEDIA_CHANGED");
+            if ("FACEBOOK_GROUP".equals(r.platform()) && !CompanySheetDraftRules.supportedGroupMedia(source))
+                throw conflict("UNSUPPORTED_GROUP_MEDIA");
+            if (!CompanySheetDraftRules.matchesStoredMedia(source, stored.stream().map(Media::source).toList(),
+                    stored.stream().map(Media::type).toList())) throw conflict("MEDIA_CHANGED");
             var media=stored.stream().map(m->new ThreadsPublishingService.MediaItem(m.id(),m.url(),m.type())).toList();
             ThreadsPublishingService.validateMedia(media,false);
-            if ("FACEBOOK_PAGE".equals(r.platform()) && (media.size()>10 || media.isEmpty())) throw conflict("MEDIA_CHANGED");
-            if(!Boolean.TRUE.equals(db.queryForObject("SELECT public.drive_media_sheet_matches(?,string_to_array(?,chr(10)))",Boolean.class,r.post(),CompanySheetDraftRules.mediaCell(source))))
+            if ("FACEBOOK_PAGE".equals(r.platform()) && media.size()>10) throw conflict("MEDIA_CHANGED");
+            // Text has no media or Drive receipts; exact empty snapshot was checked above.
+            if(!media.isEmpty() && !Boolean.TRUE.equals(db.queryForObject("SELECT public.drive_media_sheet_matches(?,string_to_array(?,chr(10)))",Boolean.class,r.post(),CompanySheetDraftRules.mediaCell(source))))
                 throw conflict("MEDIA_MAPPING_CHANGED");
             return ThreadsPublishingService.mediaSnapshot(media);
         } catch(InterruptedException ex){Thread.currentThread().interrupt();throw conflict("GOOGLE_INTERRUPTED");}

@@ -233,8 +233,8 @@ public class UnipileAccountService {
 
     public String bindCompanyTask(UUID w,UUID g,UUID task,String id){
         var rows=UnipilePilotPayload.load(db,w,g,task);
-        if(rows.size()!=1 || !rows.getFirst().eligibleMedia())
-            throw new ApiException(HttpStatus.CONFLICT,"Company Group media not ready");
+        if(rows.size()!=1 || !(rows.getFirst().eligibleText() || rows.getFirst().eligibleMedia()))
+            throw new ApiException(HttpStatus.CONFLICT,"Company Group content or media not ready");
         String hash=rows.getFirst().sha256();
         accountScope(w,id);
         if(paused(w,id)||!Boolean.TRUE.equals(db.queryForObject("""
