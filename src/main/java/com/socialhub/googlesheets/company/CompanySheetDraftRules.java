@@ -13,6 +13,11 @@ public final class CompanySheetDraftRules {
     public static Decision decide(CompanySheetRows.Row row, Map<Integer, Binding> prior,
                                   Set<String> priorFingerprints, Set<String> seenContent,
                                   boolean workspaceHasContent, boolean accountAvailable) {
+        return decide(row,prior,priorFingerprints,seenContent,workspaceHasContent,accountAvailable,false);
+    }
+    static Decision decide(CompanySheetRows.Row row, Map<Integer, Binding> prior,
+                           Set<String> priorFingerprints, Set<String> seenContent,
+                           boolean workspaceHasContent, boolean accountAvailable,boolean mediaAware) {
         if (row.reason() != CompanySheetRows.Reason.ELIGIBLE) return Decision.NOT_ELIGIBLE;
         Binding previous = prior.get(row.rowNumber());
         if (previous != null) {
@@ -20,11 +25,28 @@ public final class CompanySheetDraftRules {
             return previous.fingerprint().equals(row.fingerprint()) ? Decision.ALREADY_IMPORTED : Decision.SOURCE_CHANGED;
         }
         if (priorFingerprints.contains(row.fingerprint())) return Decision.DUPLICATE_SOURCE;
-        if (workspaceHasContent || !seenContent.add(row.content())) return Decision.DUPLICATE_CONTENT;
+        if (workspaceHasContent || !seenContent.add(mediaAware?contentMediaIdentity(row):row.content())) return Decision.DUPLICATE_CONTENT;
         if (!accountAvailable) return Decision.NO_ACCOUNT;
         if (row.content().length() > 32767 || row.topic().length() > 255 || mediaCell(row).length() > 32767)
             return Decision.CELL_TOO_LARGE;
         return Decision.READY;
+    }
+    /** Same caption + same media identities (even reordered or alternative Drive URL) remains duplicate. */
+    static List<String> mediaIdentities(List<String> urls) {
+        return urls.stream().map(url->{
+            var source=DriveMediaPlan.parse(url);
+            return source.id()==null?"url:"+source.url():"drive:"+source.id();
+        }).distinct().sorted().toList();
+    }
+    static String contentMediaIdentity(CompanySheetRows.Row row) {
+        var fields=new ArrayList<String>();fields.add(row.content());
+        fields.addAll(mediaIdentities(row.media().stream().map(CompanySheetRows.Media::sourceUrl).toList()));
+        return fingerprint(fields);
+    }
+    static boolean existingBlocks(CompanySheetRows.Row row,boolean companyManaged,List<String> existingUrls) {
+        if(!companyManaged || (existingUrls.isEmpty() && !row.media().isEmpty())) return true; // unknown or removed media: do not guess
+        try{return mediaIdentities(existingUrls).equals(mediaIdentities(row.media().stream().map(CompanySheetRows.Media::sourceUrl).toList()));}
+        catch(IllegalArgumentException unavailable){return true;}
     }
     /** Group transport supports text, ordinary video and images, not a distinct Reel operation. */
     static boolean supportedGroupMedia(CompanySheetRows.Row row) {

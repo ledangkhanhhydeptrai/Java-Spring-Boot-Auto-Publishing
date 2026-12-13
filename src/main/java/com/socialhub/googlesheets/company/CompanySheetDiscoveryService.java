@@ -99,6 +99,35 @@ public class CompanySheetDiscoveryService implements DisposableBean {
         return status(w,source);
     }
 
+    /** Explicit rescan of one already-authorized source. Does not enable LIVE, reset
+     * jobs, change the actor, erase an error, or invalidate an active scan lease. */
+    public Status rescan(UUID w, UUID source) {
+        access.admin(w);
+        try (var maintenance=MaintenanceGate.tryEnter()) {
+            if(maintenance==null) throw new ApiException(HttpStatus.CONFLICT,"Backend đang bảo trì");
+            tx.executeWithoutResult(st->{
+                access.admin(w);
+                var locked=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND id=? FOR UPDATE",
+                        (rs,n)->rs.getObject(1,UUID.class),w,source);
+                if(locked.size()!=1) throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy Sheet");
+                var registered=sources.get(w,source);
+                if(!configured || !drafts.importEnabled(registered.targetPlatform()))
+                    throw new ApiException(HttpStatus.CONFLICT,"Worker quét chưa bật");
+                if(!registered.desiredEnabled())
+                    throw new ApiException(HttpStatus.CONFLICT,"Nguồn đang tạm dừng; bật lại tự động nếu được phép trước khi quét");
+                // Serialize with claim() on the discovery row. Never clear a live lease.
+                int changed=db.update("""
+                    UPDATE company_sheet_discovery SET next_row=?,next_due_at=now(),updated_at=now()
+                    WHERE source_id=? AND auto_enabled=true AND actor_user_id=?
+                      AND lease_token IS NULL AND lease_until IS NULL
+                    """,CompanySheetDiscoveryRules.FIRST_ROW,source,access.userId());
+                if(changed!=1) throw new ApiException(HttpStatus.CONFLICT,
+                    "Đang quét hoặc nguồn chưa được cấp quyền bởi tài khoản hiện tại; kiểm tra trạng thái trước khi thử lại");
+            });
+            return status(w,source);
+        }
+    }
+
     /** An explicit paused-to-live transition may wake a failed scan, without clearing its error guard. */
     void retryAfterResume(UUID source, UUID actor) {
         db.update("""
@@ -166,7 +195,17 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                 imported=r.imported();
             }
             stage="ADVANCE_CURSOR";
-            var next=CompanySheetDiscoveryRules.afterPage(p.nextRow());
+            Integer nextRow=p.nextRow();
+            // Only optimize Threads, only after a page selected no new rows. Read the full G column,
+            // not a sample; on any uncertain snapshot fall back to ordinary bounded pagination.
+            if(nextRow!=null && p.eligible()==0 && !p.scanLimitReached() && "THREADS".equals(p.targetPlatform())) {
+                try {nextRow=sources.nextApprovedRow(c.workspace(),c.source(),nextRow);}
+                catch(ApiException | IllegalArgumentException unavailable) {
+                    if(Thread.currentThread().isInterrupted()) throw unavailable;
+                    LoggerFactory.getLogger(getClass()).info("Company Sheet approval cursor fallback source={}",c.source());
+                }
+            }
+            var next=CompanySheetDiscoveryRules.afterPage(nextRow);
             String state=p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
                     p.scanLimitReached()&&next.cycleComplete()?"SCAN_LIMIT":
                     next.cycleComplete()?"WAIT_NEXT_CYCLE":"WAIT_NEXT_PAGE";

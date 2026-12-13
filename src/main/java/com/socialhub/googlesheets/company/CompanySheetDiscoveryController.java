@@ -17,4 +17,8 @@ public class CompanySheetDiscoveryController {
             @RequestBody CompanySheetDiscoveryService.Request request){
         return service.configure(workspaceId,sourceId,request);
     }
+    @PostMapping("/rescan")
+    public CompanySheetDiscoveryService.Status rescan(@PathVariable UUID workspaceId,@PathVariable UUID sourceId){
+        return service.rescan(workspaceId,sourceId);
+    }
 }

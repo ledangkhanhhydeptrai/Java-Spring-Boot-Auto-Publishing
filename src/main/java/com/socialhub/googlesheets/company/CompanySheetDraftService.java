@@ -82,6 +82,25 @@ public class CompanySheetDraftService {
             return plan(w,source,sources.auditSource(w,source,request.startRow())).preview();
         } finally { slots.release(); }
     }
+    private record ExistingMedia(UUID post,boolean managed,boolean present,String url) {}
+    private boolean workspaceHasDuplicate(UUID w,CompanySheetRows.Row row,boolean mediaAware) {
+        if(!mediaAware) return Boolean.TRUE.equals(db.queryForObject(
+            "SELECT EXISTS(SELECT 1 FROM posts WHERE workspace_id=? AND content=?)",Boolean.class,w,row.content()));
+        var existing=db.query("""
+            SELECT p.id,EXISTS(SELECT 1 FROM company_sheet_draft_rows d WHERE d.post_id=p.id),
+                pm.id IS NOT NULL,pm.source_url
+            FROM posts p LEFT JOIN post_media pm ON pm.post_id=p.id
+            WHERE p.workspace_id=? AND p.content=? ORDER BY p.id,pm.display_order,pm.id
+            """,(rs,n)->new ExistingMedia(rs.getObject(1,UUID.class),rs.getBoolean(2),rs.getBoolean(3),rs.getString(4)),w,row.content());
+        Map<UUID,List<ExistingMedia>> byPost=new LinkedHashMap<>();
+        for(var media:existing) byPost.computeIfAbsent(media.post(),key->new ArrayList<>()).add(media);
+        for(var items:byPost.values()) {
+            // Unknown source URLs are treated conservatively as duplicates.
+            var urls=items.stream().filter(ExistingMedia::present).map(ExistingMedia::url).toList();
+            if(CompanySheetDraftRules.existingBlocks(row,items.getFirst().managed(),urls)) return true;
+        }
+        return false;
+    }
     private Plan plan(UUID w, UUID source, CompanySheetAuditService.Page page) {
         var registered=sources.get(w,source);
         String platform=registered.targetPlatform();
@@ -109,11 +128,12 @@ public class CompanySheetDraftService {
         pool.forEach(a->fields.add(a.id().toString()));
         if(group){fields.add(registered.facebookGroupId().toString()); groupPool.forEach(a->fields.add(a.id()));}
         for(var row:page.rows()) {
-            boolean existing=row.reason()==CompanySheetRows.Reason.ELIGIBLE && Boolean.TRUE.equals(db.queryForObject(
-                    "SELECT EXISTS(SELECT 1 FROM posts WHERE workspace_id=? AND content=?)",Boolean.class,w,row.content()));
+            boolean mediaAware="THREADS".equals(platform);
+            boolean existing=row.reason()==CompanySheetRows.Reason.ELIGIBLE && !prior.containsKey(row.rowNumber())
+                    && workspaceHasDuplicate(w,row,mediaAware);
             var decision=group && row.reason()==CompanySheetRows.Reason.ELIGIBLE && !CompanySheetDraftRules.supportedGroupMedia(row)
                     ? CompanySheetDraftRules.Decision.UNSUPPORTED_GROUP_MEDIA
-                    : CompanySheetDraftRules.decide(row,prior,priorFingerprints,seen,existing,group?!groupPool.isEmpty():anchor!=null);
+                    : CompanySheetDraftRules.decide(row,prior,priorFingerprints,seen,existing,group?!groupPool.isEmpty():anchor!=null,mediaAware);
             findings.add(new Finding(row.rowNumber(),decision,row.reason(),row.mediaType()));
             fields.add(Integer.toString(row.rowNumber())); fields.add(decision.name()); fields.add(row.reason().name());
             fields.add(Objects.toString(row.fingerprint(),""));

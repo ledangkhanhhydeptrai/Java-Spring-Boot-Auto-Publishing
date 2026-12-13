@@ -120,6 +120,10 @@ public class CompanySheetSourceService {
         Source source = get(workspace, id);
         return audit.audit(workspace, new CompanySheetAuditService.Request(source.spreadsheetUrl(), startRow));
     }
+    Integer nextApprovedRow(UUID workspace,UUID id,int start) {
+        var source=get(workspace,id);
+        return audit.nextApprovedRow(workspace,source.spreadsheetUrl(),source.gid(),source.tabName(),start);
+    }
     private static boolean requireEnabled(EnabledRequest request) {
         try { return CompanySheetSourceRules.enabled(request == null ? null : request.desiredEnabled()); }
         catch (IllegalArgumentException e) { throw bad(e.getMessage()); }

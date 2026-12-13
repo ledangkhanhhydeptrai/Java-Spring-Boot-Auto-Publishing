@@ -10,6 +10,18 @@ public final class CompanySheetDiscoveryRules {
         if(nextRow<FIRST_ROW) throw new IllegalArgumentException("Invalid next row");
         return new Cursor(nextRow,false,10);
     }
+    /** Entire approval-column snapshot, including sparse rows. Never infer end from an empty page. */
+    static Integer nextApprovedRow(java.util.List<java.util.List<String>> rows,int start) {
+        if(start<FIRST_ROW || rows.isEmpty() || rows.getFirst().isEmpty()
+                || !java.text.Normalizer.normalize(rows.getFirst().getFirst(),java.text.Normalizer.Form.NFC)
+                    .replaceAll("(?U)\\s+"," ").strip().equalsIgnoreCase("Duyệt Đăng"))
+            throw new IllegalArgumentException("Approval snapshot invalid");
+        for(int i=start-1;i<rows.size();i++) {
+            var cells=rows.get(i);
+            if(!cells.isEmpty() && CompanySheetApprovalRules.status(cells.getFirst())==CompanySheetApprovalRules.Status.APPROVED) return i+1;
+        }
+        return null;
+    }
     public static int errorDelay(int consecutiveErrors) {
         if(consecutiveErrors<1) throw new IllegalArgumentException("Invalid error count");
         return Math.min(900, 30*(1 << Math.min(5,consecutiveErrors-1)));

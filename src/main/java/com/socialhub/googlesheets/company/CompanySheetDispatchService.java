@@ -23,7 +23,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** One outstanding company Threads row per active workspace, strict source order. No blind retries. */
+/** One outstanding company row per source; strict mapping permits fair Threads source selection. No blind retries. */
 @Service
 public class CompanySheetDispatchService implements DisposableBean {
     private final JdbcTemplate db;
@@ -40,6 +40,8 @@ public class CompanySheetDispatchService implements DisposableBean {
     private final TransactionTemplate tx;
     private final int cap;
     private final AtomicBoolean busy=new AtomicBoolean();
+    // Executor-local traversal hint only; all job identities, receipts and guards remain durable.
+    private final Map<UUID,Integer> draftCursors=new HashMap<>();
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
     public CompanySheetDispatchService(JdbcTemplate db,AccessService access,CompanySheetDispatchGuard guard,
         CompanySheetDiscoveryService discovery,PostApprovalService approvals,PublishingJobService jobs,
@@ -88,6 +90,16 @@ public class CompanySheetDispatchService implements DisposableBean {
         UUID actor=access.userId();
         tx.executeWithoutResult(st->{
             access.admin(w);
+            // Lock all registered sources for a deterministic multi-brand authorization check.
+            db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? ORDER BY id FOR UPDATE",(rs,n)->rs.getObject(1,UUID.class),w);
+            if(enable && !guard.strictThreadsMapping()) {
+                Integer liveThreads=db.queryForObject("""
+                    SELECT count(*)::int FROM company_sheet_sources
+                    WHERE workspace_id=? AND target_platform='THREADS'
+                      AND (desired_enabled OR CAST(? AS uuid) IS NULL OR id=?)
+                    """,Integer.class,w,source,source);
+                if(liveThreads!=null && liveThreads>1) throw CompanySheetDispatchGuard.conflict("ACCOUNT_MAPPING_REQUIRED_FOR_MULTI_BRAND");
+            }
             var ids=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=?"+(source==null?"":" AND id=?")+" ORDER BY id FOR UPDATE",
                 (rs,n)->rs.getObject(1,UUID.class),source==null?new Object[]{w}:new Object[]{w,source});
             if(ids.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy Sheet");
@@ -150,13 +162,14 @@ public class CompanySheetDispatchService implements DisposableBean {
                 if(!rs.next()||!rs.getBoolean(1)) return;
             }
             try{
-                // First unfinished source per workspace; the backoff never allows a later source to overtake it.
+                // Legacy mode retains strict platform priority; mapped Threads sources get independent due times.
                 var selected=db.query("""
                     WITH ranked AS (
                         SELECT s.workspace_id,s.id,dis.actor_user_id,l.next_check_at,s.target_platform,
                             (dis.last_scan_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0) AS scan_ready,
                             dis.last_state,dis.consecutive_errors,dis.last_scan_limit_reached,
-                            row_number() OVER(PARTITION BY s.workspace_id,s.target_platform ORDER BY s.priority,s.created_at,s.id) AS rn
+                            CASE WHEN s.target_platform='THREADS' AND ? THEN 1 ELSE
+                            row_number() OVER(PARTITION BY s.workspace_id,s.target_platform ORDER BY s.priority,s.created_at,s.id) END AS rn
                         FROM company_sheet_sources s JOIN company_sheet_discovery dis ON dis.source_id=s.id
                         JOIN company_sheet_dispatch_status l ON l.source_id=s.id AND l.live_enabled AND l.actor_user_id=dis.actor_user_id
                         WHERE ((s.target_platform='THREADS' AND ?) OR (s.target_platform='FACEBOOK_PAGE' AND ?) OR (s.target_platform='FACEBOOK_GROUP' AND ?)) AND s.desired_enabled AND dis.auto_enabled AND (
@@ -171,7 +184,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                                     WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND t.status='PUBLISHED' AND wb.state='WRITTEN')))
                     ) SELECT workspace_id,id,actor_user_id,scan_ready,target_platform,last_state,consecutive_errors,last_scan_limit_reached FROM ranked WHERE rn=1 AND next_check_at<=now()
                     ORDER BY next_check_at,id LIMIT 1
-                    """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5),rs.getString(6),rs.getInt(7),rs.getBoolean(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled());
+                    """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5),rs.getString(6),rs.getInt(7),rs.getBoolean(8)),guard.strictThreadsMapping(),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled());
                 if(!selected.isEmpty()) process(selected.getFirst());
             }finally{try(var ps=connection.prepareStatement("SELECT pg_advisory_unlock(830154374)")){ps.execute();}}
         }
@@ -186,6 +199,8 @@ public class CompanySheetDispatchService implements DisposableBean {
             SecurityContextHolder.setContext(context);access.admin(s.workspace());
             if(!s.scanReady()){state(s,CompanySheetDiagnostics.dispatchWait(s.discoveryState(),s.scanErrors(),s.scanLimit()),30);return;}
             if("FACEBOOK_GROUP".equals(s.platform())){state(s,group.run(s.workspace(),s.source()),60);return;}
+            boolean threads="THREADS".equals(s.platform());
+            int cursor=draftCursors.getOrDefault(s.source(),1);
             var rows=db.query("""
                 SELECT d.source_row_number,d.post_id,j.id,
                     CASE WHEN d.post_id IS NULL THEN 'REVIEW'
@@ -199,9 +214,11 @@ public class CompanySheetDispatchService implements DisposableBean {
                 LEFT JOIN company_sheet_dispatch_jobs m ON m.source_id=d.source_id AND m.source_row_number=d.source_row_number
                 LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number AND wb.job_id=j.id
                 WHERE d.source_id=? AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
-                ORDER BY d.source_row_number,j.id LIMIT 2
-                """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source());
-            if(rows.isEmpty()){state(s,"IDLE",30);return;}
+                ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
+                         CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL AND d.source_row_number<=? THEN 1 ELSE 0 END,
+                         d.source_row_number,j.id LIMIT 2
+                """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,threads,cursor);
+            if(rows.isEmpty()){draftCursors.remove(s.source());state(s,"IDLE",30);return;}
             Work work=rows.getFirst();
             if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
             if(work.job()!=null && !work.mapped()){state(s,"UNMANAGED_JOB_REVIEW",120);return;}
@@ -235,9 +252,24 @@ public class CompanySheetDispatchService implements DisposableBean {
             }
             if(!"DRAFT".equals(work.state())){state(s,work.state().equals("WAIT_WRITEBACK")?"WAIT_WRITEBACK":"REVIEW_"+work.state(),60);return;}
             var draft=guard.draft(s.source(),work.row(),false);
-            String media=guard.verifySource(draft);
-            var account="THREADS".equals(s.platform())?choose(s.workspace()):chooseFanpage(s.workspace());
-            if(account.isEmpty()){state(s,"WAIT_ACCOUNT_OR_QUOTA",60);return;}
+            CompanySheetDispatchGuard.VerifiedSource verified;
+            try { verified=guard.verifySourceTarget(draft); }
+            catch(ApiException error) {
+                if(threads && error.status==HttpStatus.CONFLICT && error.getMessage()!=null && Set.of("SOURCE_NOT_APPROVED","SOURCE_CHANGED_OR_INVALID",
+                        "ACCOUNT_KEY_MISSING","ACCOUNT_KEY_INVALID_OR_CONFLICT","ACCOUNT_KEY_NOT_FOUND","PAGE_ID_MISMATCH").contains(error.getMessage())) {
+                    // Only an unclaimed DRAFT can be deferred. Existing jobs are never skipped or reassigned.
+                    draftCursors.put(s.source(),work.row());
+                    LoggerFactory.getLogger(getClass()).info("Company Sheet draft deferred source={} row={} reason={}",s.source(),work.row(),error.getMessage());
+                    state(s,error.getMessage(),15);return;
+                }
+                throw error;
+            }
+            String media=verified.media();
+            var account=threads?choose(s.workspace(),verified.targetExternalId()):chooseFanpage(s.workspace());
+            if(account.isEmpty()){
+                if(threads && verified.targetExternalId()!=null) draftCursors.put(s.source(),work.row());
+                state(s,"WAIT_ACCOUNT_OR_QUOTA",60);return;
+            }
             UUID a=account.get();
             UUID job=Objects.requireNonNull(tx.execute(st->{
                 var locked=guard.draft(s.source(),work.row(),true);
@@ -251,6 +283,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     throw CompanySheetDispatchGuard.conflict("MAPPING_FAILED");
                 return id;
             }));
+            if(threads) draftCursors.put(s.source(),work.row());
             // Commit job + source binding first. A crash before dispatch leaves a resumable PENDING job.
             dispatch(s,job);
         }catch(ApiException e){
@@ -290,10 +323,11 @@ public class CompanySheetDispatchService implements DisposableBean {
             """,(rs,n)->rs.getObject(1,UUID.class),w,fanpageCap);
         return ids.stream().findFirst();
     }
-    private Optional<UUID> choose(UUID w){
+    private Optional<UUID> choose(UUID w,String targetExternalId){
         var ids=db.query("""
             WITH identities AS (SELECT DISTINCT ON(external_account_id) id,external_account_id FROM social_accounts
               WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now()
+                AND (CAST(? AS text) IS NULL OR external_account_id=?)
                 AND external_account_id ~ '^[0-9]+$' ORDER BY external_account_id,id)
             SELECT i.id FROM identities i
             CROSS JOIN LATERAL (
@@ -312,7 +346,7 @@ public class CompanySheetDispatchService implements DisposableBean {
               AND NOT EXISTS(SELECT 1 FROM social_accounts a JOIN threads_sheet_auto_runs r ON r.account_id=a.id
                  WHERE a.platform='THREADS' AND a.external_account_id=i.external_account_id AND r.state IN ('QUEUED','PREPARING','RUNNING'))
             ORDER BY stats.last_used NULLS FIRST,stats.used,i.id LIMIT 10
-            """,(rs,n)->rs.getObject(1,UUID.class),w,cap);
+            """,(rs,n)->rs.getObject(1,UUID.class),w,targetExternalId,targetExternalId,cap);
         for(UUID id:ids){if(Thread.currentThread().isInterrupted())break;if(publisher.companyQuotaAvailable(w,id))return Optional.of(id);}
         return Optional.empty();
     }
