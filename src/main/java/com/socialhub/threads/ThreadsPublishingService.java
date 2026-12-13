@@ -316,10 +316,14 @@ public class ThreadsPublishingService {
                     accountId, response.statusCode(),
                     quotaDiagnosticNumber(error == null ? null : error.path("error").path("code")),
                     quotaDiagnosticNumber(error == null ? null : error.path("error").path("error_subcode")));
+                ThreadsAccountHealth.rejected(db, accountId, response.statusCode(),
+                    quotaDiagnosticNumber(error == null ? null : error.path("error").path("code")),
+                    quotaDiagnosticNumber(error == null ? null : error.path("error").path("error_subcode")));
                 return false;
             }
             JsonNode quota = json.readTree(response.body());
             boolean available = companyQuotaHasRoom(quota);
+            if (companyQuotaResponseValid(quota)) ThreadsAccountHealth.recovered(db, accountId);
             if (!available) {
                 JsonNode data = quota == null ? null : quota.path("data");
                 JsonNode entry = data != null && data.isArray() && data.size() == 1 ? data.get(0) : null;
@@ -342,13 +346,18 @@ public class ThreadsPublishingService {
             ? Long.toString(value.longValue()) : "MISSING_OR_INVALID";
     }
     static boolean companyQuotaHasRoom(JsonNode response) {
+        if (!companyQuotaResponseValid(response)) return false;
+        var data = response.path("data").get(0);
+        return data.path("quota_usage").longValue() < data.path("config").path("quota_total").longValue();
+    }
+    static boolean companyQuotaResponseValid(JsonNode response) {
         if(response==null || !response.path("data").isArray() || response.path("data").size()!=1) return false;
         var data=response.path("data").get(0);
         var usage=data.path("quota_usage"); var total=data.path("config").path("quota_total");
         var duration=data.path("config").path("quota_duration");
         return usage.isIntegralNumber() && total.isIntegralNumber() && duration.isIntegralNumber()
             && usage.canConvertToLong() && total.canConvertToLong() && duration.canConvertToLong()
-            && usage.longValue()>=0 && total.longValue()>0 && duration.longValue()>0 && usage.longValue()<total.longValue();
+            && usage.longValue()>=0 && total.longValue()>0 && duration.longValue()>0;
     }
     private ThreadsPublishingController.Result publishInternal(UUID jobId, boolean requireAdmin, SheetSnapshot dependency, UUID sheetRunId) {
         return publishInternal(jobId,requireAdmin,dependency,sheetRunId,null);
@@ -533,6 +542,7 @@ public class ThreadsPublishingService {
                         """, claim.jobId());
             });
             log.info("[THREADS] Published | jobId={}, postId={}", claim.jobId(), postId);
+            ThreadsAccountHealth.recovered(db, claim.accountId());
 
             // GET only. Never reissue threads_publish to recover a permalink.
             String finalUrl = null;
@@ -548,6 +558,9 @@ public class ThreadsPublishingService {
             return new ThreadsPublishingController.Result(jobId, "PUBLISHED", postId, finalUrl, finalUrl == null ? "Published to Threads; permalink pending reconciliation" : "Published to Threads");
         } catch (Exception ex) {
             if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (ex instanceof ThreadsApiException api) {
+                ThreadsAccountHealth.rejected(db, claim.accountId(), api.httpStatus, api.code, api.subcode);
+            }
             boolean safeFailure = isSafeSheetContainerFailure(sheetRunId != null, requestStarted, publishStarted, ex);
             log.error("[THREADS] Publishing failed. jobId={}, attempt={}, requestStarted={}, publishStarted={}",
                     claim.jobId(), claim.attempt(), requestStarted, publishStarted, ex);
