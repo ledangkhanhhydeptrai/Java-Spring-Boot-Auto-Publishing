@@ -109,7 +109,19 @@ public class CompanySheetDispatchGuard {
               AND NOT EXISTS(SELECT 1 FROM publishing_jobs other WHERE other.post_id=p.id AND other.id<>j.id)
               AND NOT EXISTS(SELECT 1 FROM campaign_jobs c WHERE c.publishing_job_id=j.id)
               AND NOT EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id)
-              AND ((j.status='PENDING' AND j.attempt_count=0) OR (j.status='PROCESSING' AND j.attempt_count=1))
+              AND ((j.status='PENDING' AND j.attempt_count=0) OR (j.status='PROCESSING' AND j.attempt_count=1)
+                OR (a.platform='THREADS'
+                    AND ((j.status='PENDING' AND j.attempt_count BETWEEN 1 AND 2)
+                      OR (j.status='PROCESSING' AND j.attempt_count BETWEEN 2 AND 3))
+                    AND NOT EXISTS(SELECT 1 FROM post_media pm WHERE pm.post_id=p.id AND pm.media_type IS DISTINCT FROM 'IMAGE')
+                    AND NOT EXISTS(SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id AND pa.status='SUCCESS')
+                    AND EXISTS(SELECT 1 FROM publishing_reviews r JOIN publishing_attempts pa
+                      ON pa.publishing_job_id=r.publishing_job_id AND pa.attempt_number=r.attempt_number
+                      WHERE r.publishing_job_id=j.id
+                        AND r.attempt_number=CASE WHEN j.status='PENDING' THEN j.attempt_count ELSE j.attempt_count-1 END
+                        AND r.decision='CONFIRM_NOT_PUBLISHED' AND nullif(btrim(r.evidence),'') IS NOT NULL
+                        AND nullif(btrim(r.note),'') IS NOT NULL AND r.external_post_id IS NULL AND r.published_url IS NULL
+                        AND pa.status IN ('UNKNOWN','FAILED') AND pa.finished_at IS NOT NULL AND r.created_at>=pa.finished_at)))
               AND j.external_post_id IS NULL AND j.published_at IS NULL AND j.published_url IS NULL
               AND m.media_snapshot=coalesce((SELECT string_agg(pm.id::text||':'||pm.media_type||':'||pm.public_url,chr(10) ORDER BY pm.display_order,pm.id)
                    FROM post_media pm WHERE pm.post_id=p.id),'') )

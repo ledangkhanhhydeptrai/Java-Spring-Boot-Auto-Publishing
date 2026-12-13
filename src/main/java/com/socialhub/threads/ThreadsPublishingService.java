@@ -459,7 +459,7 @@ public class ThreadsPublishingService {
                 // Company posts must never escape their own dispatcher via a legacy/manual entry point.
                 sql=sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND NOT EXISTS (SELECT 1 FROM company_sheet_draft_rows cd WHERE cd.post_id=p.id)");
             } else {
-                sql=sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND j.attempt_count=0 AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs cd WHERE cd.job_id=j.id)");
+                sql=sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs cd WHERE cd.job_id=j.id)");
             }
             var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4)), args);
             if (rows.isEmpty()) return null;
