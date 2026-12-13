@@ -496,7 +496,7 @@ public class ThreadsPublishingService {
             if (dependency != null && !mediaSnapshot(media).equals(dependency.mediaHash()))
                 throw new IllegalStateException("Approved media snapshot changed; no Threads request");
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
-            if(company!=null) company.verifyClaimedJob(claim.jobId(),claim.text(),mediaSnapshot(media));
+            if(company!=null) company.verifyClaimedJob(claim.jobId(),claim.text(),mediaSnapshot(media),userId);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
             String creationId = createThreadsContainer(base, token, claim.text(), claim.jobId(), claim.attempt(), media, sheetRunId != null);
@@ -511,7 +511,7 @@ public class ThreadsPublishingService {
             if(company!=null) {
                 if(!companyQuotaAvailable((UUID)info.getFirst().get("workspaceId"),claim.accountId()))
                     throw new IllegalStateException("Company Meta quota unavailable before publish");
-                company.verifyClaimedJob(claim.jobId(),claim.text(),mediaSnapshot(media));
+                company.verifyClaimedJob(claim.jobId(),claim.text(),mediaSnapshot(media),userId);
             }
             log.info("[THREADS] Publishing container | jobId={}, creationId={}", claim.jobId(), creationId);
             publishStarted = true; // Any error after this point remains uncertain.

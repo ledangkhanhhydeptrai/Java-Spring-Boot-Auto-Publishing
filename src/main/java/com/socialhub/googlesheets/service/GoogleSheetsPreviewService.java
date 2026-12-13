@@ -60,6 +60,77 @@ public class GoogleSheetsPreviewService {
         return readValues(workspace, request, DIRECT_IMPORT_SCAN_ROWS, 13);
     }
 
+    /** Internal company mapping reader. Intentionally excludes column D (credentials).
+     * One complete A:C snapshot; a truncated response must never authorize an account. */
+    public List<List<String>> companyAccountSettings(UUID workspace, String url) {
+        return companyValues(workspace,url,"'Cài đặt'!A:C",3);
+    }
+    /** Approval-only snapshot to avoid traversing thousands of unused grid rows. */
+    public List<List<String>> companyApprovalColumn(UUID workspace,String url,String tab) {
+        if(tab==null || tab.isBlank() || tab.length()>80 || tab.contains("'") || tab.contains("\r") || tab.contains("\n"))
+            throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid company tab");
+        return companyValues(workspace,url,"'"+tab+"'!G:G",1);
+    }
+    private List<List<String>> companyValues(UUID workspace,String url,String range,int columns) {
+        String id=spreadsheetId(url);
+        String endpoint="https://sheets.googleapis.com/v4/spreadsheets/"+id+"/values/"
+                +encode(range)+"?valueRenderOption=FORMATTED_VALUE&majorDimension=ROWS";
+        try {
+            var request=HttpRequest.newBuilder(URI.create(endpoint)).timeout(Duration.ofSeconds(30))
+                    .header("Authorization","Bearer "+readToken(workspace)).header("Accept","application/json").GET().build();
+            var response=http.send(request,info->boundedCompanyBody(8*1024*1024));
+            {
+                if(response.statusCode()==401 || response.statusCode()==403)
+                    throw new ApiException(HttpStatus.FORBIDDEN,"Không có quyền đọc tab Cài đặt");
+                if(response.statusCode()==400 || response.statusCode()==404)
+                    throw new ApiException(HttpStatus.CONFLICT,"ACCOUNT_SETTINGS_UNAVAILABLE");
+                if(response.statusCode()!=200)
+                    throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"ACCOUNT_SETTINGS_UNAVAILABLE");
+                JsonNode root=mapper.readTree(response.body());
+                if(root==null) throw new ApiException(HttpStatus.CONFLICT,"ACCOUNT_SETTINGS_INVALID");
+                JsonNode values=root.path("values");
+                if(!values.isArray()) throw new ApiException(HttpStatus.CONFLICT,"ACCOUNT_SETTINGS_INVALID");
+                List<List<String>> rows=new ArrayList<>();
+                for(JsonNode row:values) {
+                    if(!row.isArray() || row.size()>columns) throw new ApiException(HttpStatus.CONFLICT,"ACCOUNT_SETTINGS_INVALID");
+                    List<String> cells=new ArrayList<>();
+                    row.forEach(cell->cells.add(cell.asText("")));
+                    rows.add(List.copyOf(cells));
+                }
+                return List.copyOf(rows);
+            }
+        } catch(InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"ACCOUNT_SETTINGS_INTERRUPTED");
+        } catch(IOException ex) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"ACCOUNT_SETTINGS_UNAVAILABLE");
+        }
+    }
+
+    /** Reject oversized bodies before buffering them in memory. */
+    private static HttpResponse.BodySubscriber<byte[]> boundedCompanyBody(int limit) {
+        var delegate=HttpResponse.BodySubscribers.ofByteArray();
+        return new HttpResponse.BodySubscriber<>() {
+            private java.util.concurrent.Flow.Subscription subscription;
+            private long received;
+            private boolean done;
+            @Override public java.util.concurrent.CompletionStage<byte[]> getBody(){return delegate.getBody();}
+            @Override public void onSubscribe(java.util.concurrent.Flow.Subscription value){
+                subscription=value;delegate.onSubscribe(value);
+            }
+            @Override public void onNext(List<java.nio.ByteBuffer> chunks){
+                if(done) return;
+                for(var chunk:chunks) received+=chunk.remaining();
+                if(received>limit){
+                    done=true;subscription.cancel();delegate.onError(new IOException("Company values response too large"));return;
+                }
+                delegate.onNext(chunks);
+            }
+            @Override public void onError(Throwable error){if(!done){done=true;delegate.onError(error);}}
+            @Override public void onComplete(){if(!done){done=true;delegate.onComplete();}}
+        };
+    }
+
     private GoogleSheetsDto.Preview readValues(UUID workspace, GoogleSheetsDto.PreviewRequest request,
                                               int maxRows, int maxColumns) {
         String spreadsheetId = spreadsheetId(request.spreadsheetUrl());
