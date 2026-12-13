@@ -41,21 +41,26 @@ public class CompanySheetDispatchService implements DisposableBean {
     private final int cap;
     private final AtomicBoolean busy=new AtomicBoolean();
     // Executor-local traversal hint only; all job identities, receipts and guards remain durable.
-    private final Map<UUID,Integer> draftCursors=new HashMap<>();
+    private final Map<UUID,Integer> draftCursors=new ConcurrentHashMap<>();
+    private final CompanySheetScalePilot scalePilot;
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
     public CompanySheetDispatchService(JdbcTemplate db,AccessService access,CompanySheetDispatchGuard guard,
         CompanySheetDiscoveryService discovery,PostApprovalService approvals,PublishingJobService jobs,
         ThreadsPublishingService publisher,FanpageQueueProcessor fanpage,CompanySheetGroupDispatch group,TransactionTemplate tx,
         CompanySheetFailureWriteback failureWriteback,
         @Value("${app.threads.multi-plan.max-per-24-hours:50}") int cap,
-        @Value("${app.facebook.sheet-run.allocation-max-posts-per-day:10}") int fanpageCap){
+        @Value("${app.facebook.sheet-run.allocation-max-posts-per-day:10}") int fanpageCap,
+        @Value("${app.company-sheet.scale-pilot.enabled:false}") boolean scaleEnabled,
+        @Value("${app.company-sheet.scale-pilot.workers:2}") int scaleWorkers){
         this.db=db;this.access=access;this.guard=guard;this.discovery=discovery;this.approvals=approvals;
         this.jobs=jobs;this.publisher=publisher;this.fanpage=fanpage;this.group=group;this.failureWriteback=failureWriteback;this.tx=tx;this.cap=cap;this.fanpageCap=fanpageCap;
+        this.scalePilot=new CompanySheetScalePilot(scaleEnabled,scaleWorkers,guard.strictThreadsMapping(),guard.enabled());
     }
     public record Request(Boolean enabled,Boolean confirmLive){}
     public record SourceStatus(UUID sourceId,String brand,boolean desiredEnabled,boolean liveAuthorized,String state,
         OffsetDateTime nextCheckAt,OffsetDateTime updatedAt,String targetPlatform){}
-    public record Report(boolean configured,List<SourceStatus> sources){}
+    public record ScaleStatus(boolean active,int maxConcurrentSources,boolean strictMapping){}
+    public record Report(boolean configured,List<SourceStatus> sources,ScaleStatus scalePilot){}
     private record Source(UUID workspace,UUID source,UUID actor,boolean scanReady,String platform,String discoveryState,int scanErrors,boolean scanLimit){}
     private record Work(int row,UUID post,UUID job,String state,boolean mapped){}
 
@@ -78,7 +83,8 @@ public class CompanySheetDispatchService implements DisposableBean {
             FROM company_sheet_sources s LEFT JOIN company_sheet_dispatch_status l ON l.source_id=s.id
             WHERE s.workspace_id=? ORDER BY s.priority,s.created_at,s.id
             """,(rs,n)->new SourceStatus(rs.getObject(1,UUID.class),rs.getString(2),rs.getBoolean(3),rs.getBoolean(4),rs.getString(5),
-            rs.getObject(6,OffsetDateTime.class),rs.getObject(7,OffsetDateTime.class),rs.getString(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),group.configured(w),w)));
+            rs.getObject(6,OffsetDateTime.class),rs.getObject(7,OffsetDateTime.class),rs.getString(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),group.configured(w),w)),
+            new ScaleStatus(scalePilot.active(),scalePilot.active()?scalePilot.selectionLimit():1,guard.strictThreadsMapping()));
     }
     /** A separate explicit opt-in to publish; discovery authorization alone is never sufficient. */
     public Report configure(UUID w,UUID source,Request request){
@@ -183,9 +189,26 @@ public class CompanySheetDispatchService implements DisposableBean {
                                     JOIN company_sheet_receipt_writeback wb ON wb.job_id=t.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
                                     WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND t.status='PUBLISHED' AND wb.state='WRITTEN')))
                     ) SELECT workspace_id,id,actor_user_id,scan_ready,target_platform,last_state,consecutive_errors,last_scan_limit_reached FROM ranked WHERE rn=1 AND next_check_at<=now()
-                    ORDER BY next_check_at,id LIMIT 1
-                    """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5),rs.getString(6),rs.getInt(7),rs.getBoolean(8)),guard.strictThreadsMapping(),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled());
-                if(!selected.isEmpty()) process(selected.getFirst());
+                    ORDER BY next_check_at,id LIMIT ?
+                    """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5),rs.getString(6),rs.getInt(7),rs.getBoolean(8)),guard.strictThreadsMapping(),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled(),scalePilot.selectionLimit());
+                var batch=scalePilot.batch(selected,Source::workspace,Source::platform);
+                if(batch.size()==1) process(batch.getFirst());
+                else if(!batch.isEmpty()) {
+                    // Keep the existing global session lock and outer maintenance lease until every
+                    // source finishes. Executor.close waits even if the coordinator is interrupted.
+                    // Existing per-identity claim/quota checks still guard every publishing request.
+                    try(var workers=Executors.newFixedThreadPool(batch.size())) {
+                        var tasks=batch.stream().<Callable<Void>>map(source -> () -> {
+                            try(var lease=MaintenanceGate.tryEnter()) { if(lease!=null) process(source); }
+                            return null;
+                        }).toList();
+                        for(var task:workers.invokeAll(tasks)) {
+                            try { task.get(); } catch(ExecutionException failure) {
+                                LoggerFactory.getLogger(getClass()).warn("Company scale source failed: {}",failure.getCause().getClass().getSimpleName());
+                            }
+                        }
+                    }
+                }
             }finally{try(var ps=connection.prepareStatement("SELECT pg_advisory_unlock(830154374)")){ps.execute();}}
         }
     }
