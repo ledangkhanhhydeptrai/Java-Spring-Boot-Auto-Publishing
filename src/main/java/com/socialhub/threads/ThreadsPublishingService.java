@@ -308,11 +308,38 @@ public class ThreadsPublishingService {
             var request=HttpRequest.newBuilder(URI.create(GRAPH_BASE+a.externalAccountId+"/threads_publishing_limit?fields=quota_usage,config"))
                 .timeout(Duration.ofSeconds(20)).header("Authorization","Bearer "+decrypt(a.accessTokenEncrypted)).GET().build();
             var response=http.send(request,HttpResponse.BodyHandlers.ofString());
-            return response.statusCode()==200 && companyQuotaHasRoom(json.readTree(response.body()));
+            if (response.statusCode() != 200) {
+                JsonNode error = null;
+                try { error = json.readTree(response.body()); }
+                catch (Exception ignored) { /* Keep the original fail-closed behavior. */ }
+                log.warn("[COMPANY THREADS QUOTA] accountId={} reason=HTTP_ERROR http={} code={} subcode={}",
+                    accountId, response.statusCode(),
+                    quotaDiagnosticNumber(error == null ? null : error.path("error").path("code")),
+                    quotaDiagnosticNumber(error == null ? null : error.path("error").path("error_subcode")));
+                return false;
+            }
+            JsonNode quota = json.readTree(response.body());
+            boolean available = companyQuotaHasRoom(quota);
+            if (!available) {
+                JsonNode data = quota == null ? null : quota.path("data");
+                JsonNode entry = data != null && data.isArray() && data.size() == 1 ? data.get(0) : null;
+                log.warn("[COMPANY THREADS QUOTA] accountId={} reason=QUOTA_FULL_OR_INVALID dataCount={} usage={} total={} duration={}",
+                    accountId, data != null && data.isArray() ? data.size() : -1,
+                    quotaDiagnosticNumber(entry == null ? null : entry.path("quota_usage")),
+                    quotaDiagnosticNumber(entry == null ? null : entry.path("config").path("quota_total")),
+                    quotaDiagnosticNumber(entry == null ? null : entry.path("config").path("quota_duration")));
+            }
+            return available;
         } catch(Exception e) {
             if(e instanceof InterruptedException) Thread.currentThread().interrupt();
+            log.warn("[COMPANY THREADS QUOTA] accountId={} reason=CHECK_EXCEPTION type={}",
+                accountId, e.getClass().getSimpleName());
             return false; // No token, response body, or credentials logged.
         }
+    }
+    private static String quotaDiagnosticNumber(JsonNode value) {
+        return value != null && value.isIntegralNumber() && value.canConvertToLong()
+            ? Long.toString(value.longValue()) : "MISSING_OR_INVALID";
     }
     static boolean companyQuotaHasRoom(JsonNode response) {
         if(response==null || !response.path("data").isArray() || response.path("data").size()!=1) return false;
