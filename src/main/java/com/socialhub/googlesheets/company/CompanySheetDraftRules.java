@@ -43,10 +43,16 @@ public final class CompanySheetDraftRules {
         fields.addAll(mediaIdentities(row.media().stream().map(CompanySheetRows.Media::sourceUrl).toList()));
         return fingerprint(fields);
     }
+    enum MediaEvidence { SAME_MEDIA, DIFFERENT_MEDIA, UNKNOWN_HISTORY }
+    static MediaEvidence mediaEvidence(CompanySheetRows.Row row,boolean companyManaged,List<String> existingUrls) {
+        if(!companyManaged || (existingUrls.isEmpty() && !row.media().isEmpty())) return MediaEvidence.UNKNOWN_HISTORY;
+        try {
+            return mediaIdentities(existingUrls).equals(mediaIdentities(row.media().stream().map(CompanySheetRows.Media::sourceUrl).toList()))
+                    ? MediaEvidence.SAME_MEDIA : MediaEvidence.DIFFERENT_MEDIA;
+        } catch(IllegalArgumentException unavailable) { return MediaEvidence.UNKNOWN_HISTORY; }
+    }
     static boolean existingBlocks(CompanySheetRows.Row row,boolean companyManaged,List<String> existingUrls) {
-        if(!companyManaged || (existingUrls.isEmpty() && !row.media().isEmpty())) return true; // unknown or removed media: do not guess
-        try{return mediaIdentities(existingUrls).equals(mediaIdentities(row.media().stream().map(CompanySheetRows.Media::sourceUrl).toList()));}
-        catch(IllegalArgumentException unavailable){return true;}
+        return mediaEvidence(row,companyManaged,existingUrls)!=MediaEvidence.DIFFERENT_MEDIA;
     }
     /** Group transport supports text, ordinary video and images, not a distinct Reel operation. */
     static boolean supportedGroupMedia(CompanySheetRows.Row row) {

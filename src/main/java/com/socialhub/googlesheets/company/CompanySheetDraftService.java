@@ -46,7 +46,8 @@ public class CompanySheetDraftService {
     }
     public record Account(UUID id, String name) {}
     public record GroupAccount(String id,String name) {}
-    public record Finding(int rowNumber, CompanySheetDraftRules.Decision decision, CompanySheetRows.Reason reason, String mediaType) {}
+    public record DuplicateDetail(String kind, String brand, Integer rowNumber, String platform) {}
+    public record Finding(int rowNumber, CompanySheetDraftRules.Decision decision, CompanySheetRows.Reason reason, String mediaType, DuplicateDetail duplicateDetail) {}
     public record Preview(UUID sourceId, int startRow, int endRow, Integer nextRow, boolean scanLimitReached,
                           List<Account> sharedAccounts, UUID importAnchor, int eligible, List<Finding> findings,
                           String fingerprint, boolean confirmEnabled, boolean dispatchIntegrated, String targetPlatform, List<GroupAccount> sharedGroupAccounts) {}
@@ -82,24 +83,36 @@ public class CompanySheetDraftService {
             return plan(w,source,sources.auditSource(w,source,request.startRow())).preview();
         } finally { slots.release(); }
     }
-    private record ExistingMedia(UUID post,boolean managed,boolean present,String url) {}
-    private boolean workspaceHasDuplicate(UUID w,CompanySheetRows.Row row,boolean mediaAware) {
+    private record ExistingMedia(UUID post,boolean managed,boolean present,String url,
+                                 UUID source,String brand,Integer row,String platform) {}
+    /** Explain the existing workspace guard. Do not weaken it for shared account pools. */
+    private DuplicateDetail workspaceDuplicate(UUID w,UUID source,CompanySheetRows.Row row,boolean mediaAware) {
         if(!mediaAware) return Boolean.TRUE.equals(db.queryForObject(
-            "SELECT EXISTS(SELECT 1 FROM posts WHERE workspace_id=? AND content=?)",Boolean.class,w,row.content()));
+            "SELECT EXISTS(SELECT 1 FROM posts WHERE workspace_id=? AND content=?)",Boolean.class,w,row.content()))
+                ? new DuplicateDetail("WORKSPACE_CONTENT",null,null,null) : null;
         var existing=db.query("""
-            SELECT p.id,EXISTS(SELECT 1 FROM company_sheet_draft_rows d WHERE d.post_id=p.id),
-                pm.id IS NOT NULL,pm.source_url
+            SELECT p.id,d.post_id IS NOT NULL,pm.id IS NOT NULL,pm.source_url,
+                   s.id,s.brand_name,CASE WHEN s.id IS NOT NULL THEN d.source_row_number END,s.target_platform
             FROM posts p LEFT JOIN post_media pm ON pm.post_id=p.id
+            LEFT JOIN company_sheet_draft_rows d ON d.post_id=p.id
+            LEFT JOIN company_sheet_sources s ON s.id=d.source_id AND s.workspace_id=p.workspace_id
             WHERE p.workspace_id=? AND p.content=? ORDER BY p.id,pm.display_order,pm.id
-            """,(rs,n)->new ExistingMedia(rs.getObject(1,UUID.class),rs.getBoolean(2),rs.getBoolean(3),rs.getString(4)),w,row.content());
+            """,(rs,n)->new ExistingMedia(rs.getObject(1,UUID.class),rs.getBoolean(2),rs.getBoolean(3),rs.getString(4),
+                    rs.getObject(5,UUID.class),rs.getString(6),rs.getObject(7,Integer.class),rs.getString(8)),w,row.content());
         Map<UUID,List<ExistingMedia>> byPost=new LinkedHashMap<>();
         for(var media:existing) byPost.computeIfAbsent(media.post(),key->new ArrayList<>()).add(media);
+        DuplicateDetail exact=null;
         for(var items:byPost.values()) {
-            // Unknown source URLs are treated conservatively as duplicates.
+            var first=items.getFirst();
             var urls=items.stream().filter(ExistingMedia::present).map(ExistingMedia::url).toList();
-            if(CompanySheetDraftRules.existingBlocks(row,items.getFirst().managed(),urls)) return true;
+            var evidence=CompanySheetDraftRules.mediaEvidence(row,first.managed()&&first.source()!=null,urls);
+            if(evidence==CompanySheetDraftRules.MediaEvidence.UNKNOWN_HISTORY)
+                return new DuplicateDetail("UNKNOWN_HISTORY",first.brand(),first.row(),first.platform());
+            if(evidence==CompanySheetDraftRules.MediaEvidence.SAME_MEDIA && exact==null)
+                exact=new DuplicateDetail(source.equals(first.source())?"SAME_SOURCE_MEDIA":"OTHER_SOURCE_MEDIA",
+                        first.brand(),first.row(),first.platform());
         }
-        return false;
+        return exact;
     }
     private Plan plan(UUID w, UUID source, CompanySheetAuditService.Page page) {
         var registered=sources.get(w,source);
@@ -129,12 +142,15 @@ public class CompanySheetDraftService {
         if(group){fields.add(registered.facebookGroupId().toString()); groupPool.forEach(a->fields.add(a.id()));}
         for(var row:page.rows()) {
             boolean mediaAware="THREADS".equals(platform);
-            boolean existing=row.reason()==CompanySheetRows.Reason.ELIGIBLE && !prior.containsKey(row.rowNumber())
-                    && workspaceHasDuplicate(w,row,mediaAware);
+            DuplicateDetail duplicate=row.reason()==CompanySheetRows.Reason.ELIGIBLE && !prior.containsKey(row.rowNumber())
+                    ? workspaceDuplicate(w,source,row,mediaAware) : null;
+            boolean existing=duplicate!=null;
             var decision=group && row.reason()==CompanySheetRows.Reason.ELIGIBLE && !CompanySheetDraftRules.supportedGroupMedia(row)
                     ? CompanySheetDraftRules.Decision.UNSUPPORTED_GROUP_MEDIA
                     : CompanySheetDraftRules.decide(row,prior,priorFingerprints,seen,existing,group?!groupPool.isEmpty():anchor!=null,mediaAware);
-            findings.add(new Finding(row.rowNumber(),decision,row.reason(),row.mediaType()));
+            DuplicateDetail detail=decision==CompanySheetDraftRules.Decision.DUPLICATE_CONTENT
+                    ? (duplicate==null?new DuplicateDetail("PAGE_DUPLICATE",null,null,null):duplicate) : null;
+            findings.add(new Finding(row.rowNumber(),decision,row.reason(),row.mediaType(),detail));
             fields.add(Integer.toString(row.rowNumber())); fields.add(decision.name()); fields.add(row.reason().name());
             fields.add(Objects.toString(row.fingerprint(),""));
             if(decision==CompanySheetDraftRules.Decision.READY) selected.add(row);
