@@ -3,6 +3,8 @@ package com.socialhub.socialaccount.repository;
 
 import com.socialhub.socialaccount.entity.SocialAccount;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import java.util.List;
 import java.util.Optional;
@@ -10,6 +12,23 @@ import java.util.UUID;
 
 public interface SocialAccountRepository
         extends JpaRepository<SocialAccount, UUID> {
+
+    // PostgreSQL FOR UPDATE conflicts with the FK's FOR KEY SHARE lock on new jobs.
+    // Keep this and the history check inside the same READ COMMITTED transaction.
+    @Query(value = """
+            SELECT a.* FROM social_accounts a
+            WHERE a.id = :id AND a.workspace_id = :workspaceId
+            FOR UPDATE
+            """, nativeQuery = true)
+    Optional<SocialAccount> findForDeletion(
+            @Param("workspaceId") UUID workspaceId, @Param("id") UUID id);
+
+    @Query(value = """
+            SELECT EXISTS (
+                SELECT 1 FROM publishing_jobs j WHERE j.social_account_id = :id
+            )
+            """, nativeQuery = true)
+    boolean hasPublishingJobs(@Param("id") UUID id);
 
     List<SocialAccount> findByWorkspaceId(UUID workspaceId);
 

@@ -5,6 +5,7 @@ import java.util.*;
 import lombok.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.http.HttpStatus;
 import com.socialhub.common.ApiException;
 import com.socialhub.security.AccessService;
@@ -43,17 +44,19 @@ public class SocialAccountServiceImpl implements SocialAccountService {
     }
 
     @Override
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public void delete(UUID workspaceId, UUID id) {
         access.admin(workspaceId);
 
-        SocialAccount e = repo.findById(id)
-                .orElseThrow(() ->
-                        new ApiException(HttpStatus.NOT_FOUND, "Not found")
-                );
+        SocialAccount e = repo.findForDeletion(workspaceId, id)
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Not found"));
 
-        if (!e.getWorkspace().getId().equals(workspaceId)) {
-            throw new ApiException(HttpStatus.NOT_FOUND, "Not found");
+        // Never cascade-delete a publication, attempt, or pending/uncertain job.
+        // Do not change the account, credentials or any job when rejecting deletion.
+        if (repo.hasPublishingJobs(id)) {
+            throw new ApiException(HttpStatus.CONFLICT,
+                    "Không thể xóa tài khoản MXH vì còn lịch đăng hoặc lịch sử đăng bài. "
+                            + "Hệ thống giữ nguyên tài khoản và dữ liệu để tránh mất lịch sử.");
         }
 
         repo.delete(e);
