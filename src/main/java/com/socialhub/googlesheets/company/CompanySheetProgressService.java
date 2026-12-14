@@ -39,6 +39,14 @@ public class CompanySheetProgressService {
                         WHEN gt.processing_n=1 THEN 'PROCESSING'
                         WHEN gt.pending_n=1 THEN 'PENDING'
                         WHEN gt.failed_n=1 THEN 'FAILED' ELSE 'REVIEW' END
+                    -- A verified source-row receipt survives removal of a Threads account/job.
+                    -- Historical progress only: never infer a current account or recreate a job.
+                    WHEN s.target_platform='THREADS' AND jobs.n=0 AND wb.state='WRITTEN' THEN CASE
+                        WHEN wb.written_at IS NOT NULL AND p.approval_status='APPROVED'
+                             AND p.status IN ('READY','SCHEDULED','PUBLISHED') AND gt.n=0
+                             AND NOT EXISTS(SELECT 1 FROM publishing_jobs old WHERE old.id=wb.job_id)
+                             AND NOT EXISTS(SELECT 1 FROM group_publishing_tasks old WHERE old.id=wb.job_id)
+                        THEN 'PUBLISHED' ELSE 'REVIEW' END
                     WHEN jobs.n=0 AND p.status='DRAFT' AND p.approval_status='NOT_SUBMITTED' THEN 'DRAFT'
                     WHEN jobs.n<>1 OR jobs.target_n<>1 THEN 'REVIEW'
                     WHEN jobs.published_n=1 THEN 'PUBLISHED'
@@ -49,6 +57,8 @@ public class CompanySheetProgressService {
                 FROM company_sheet_sources s
                 JOIN company_sheet_draft_rows d ON d.source_id=s.id
                 LEFT JOIN posts p ON p.id=d.post_id AND p.workspace_id=s.workspace_id
+                LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id
+                    AND wb.source_row_number=d.source_row_number AND s.target_platform='THREADS'
                 LEFT JOIN LATERAL (
                     SELECT count(*) n,
                         count(*) FILTER (WHERE a.platform=s.target_platform AND a.workspace_id=s.workspace_id) target_n,
