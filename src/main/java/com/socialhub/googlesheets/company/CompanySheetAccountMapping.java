@@ -23,7 +23,12 @@ public class CompanySheetAccountMapping {
             @Value("${app.company-sheet.threads-account-mapping.enabled:false}") boolean strict) {
         this.sheets=sheets;this.sources=sources;this.db=db;this.access=access;this.strict=strict;
     }
-    boolean strict(){return strict;}
+    boolean strict(){return strict;} // Legacy deployment-wide flag, retained for compatibility.
+    boolean strict(UUID workspace){
+        return strict || Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM company_sheet_multibrand_modes WHERE workspace_id=?)
+            """,Boolean.class,workspace));
+    }
     private CompanySheetAccountMappingRules.Lookup lookup(UUID w,String url) {
         try{return CompanySheetAccountMappingRules.parse(sheets.companyAccountSettings(w,url));}
         catch(IllegalArgumentException e){throw CompanySheetDispatchGuard.conflict("ACCOUNT_SETTINGS_HEADER");}
@@ -44,7 +49,7 @@ public class CompanySheetAccountMapping {
             var s=sources.get(w,source);
             if(!"THREADS".equals(s.targetPlatform())) throw CompanySheetDispatchGuard.conflict("THREADS_ONLY");
             var page=sources.auditSource(w,source,requested);
-            if(page.endRow()<page.startRow()) return new Report(source,strict,page.startRow(),page.endRow(),page.nextRow(),List.of());
+            if(page.endRow()<page.startRow()) return new Report(source,strict(w),page.startRow(),page.endRow(),page.nextRow(),List.of());
             var lookup=lookup(w,s.spreadsheetUrl());
             String range="'"+page.tabName()+"'!I"+page.startRow()+":J"+page.endRow();
             var values=sheets.preview(w,new GoogleSheetsDto.PreviewRequest(s.spreadsheetUrl(),range));
@@ -70,7 +75,7 @@ public class CompanySheetAccountMapping {
                 if(result.target()==null) findings.add(new Finding(row.rowNumber(),result.state(),null));
                 else findings.add(new Finding(row.rowNumber(),Boolean.TRUE.equals(accounts.get(result.target().externalId()))?"MAPPED_CONNECTED":"MAPPED_NOT_CONNECTED",result.target().username()));
             }
-            return new Report(source,strict,page.startRow(),page.endRow(),page.nextRow(),List.copyOf(findings));
+            return new Report(source,strict(w),page.startRow(),page.endRow(),page.nextRow(),List.copyOf(findings));
         }
     }
 }

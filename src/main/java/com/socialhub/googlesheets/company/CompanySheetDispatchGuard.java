@@ -45,6 +45,7 @@ public class CompanySheetDispatchGuard {
         this.groupEnabled=groupDispatch && groupDraft && common;
     }
     boolean strictThreadsMapping(){return mapping.strict();}
+    boolean strictThreadsMapping(UUID workspace){return mapping.strict(workspace);}
     public boolean enabled(){return enabled;}
     public boolean fanpageEnabled(){return fanpageEnabled;}
     public boolean groupEnabled(){return groupEnabled;}
@@ -72,7 +73,7 @@ public class CompanySheetDispatchGuard {
         if(rows.size()!=1) throw conflict("SOURCE_PAUSED_OR_NOT_READY");
         Row r=rows.getFirst(); if(!enabled(r.platform())) throw conflict("DISPATCH_DISABLED"); access.admin(r.workspace());
         if(!access.userId().equals(r.actor())) throw conflict("SOURCE_AUTH_CHANGED");
-        if("THREADS".equals(r.platform()) && !mapping.strict() && Boolean.TRUE.equals(db.queryForObject("""
+        if("THREADS".equals(r.platform()) && !mapping.strict(r.workspace()) && Boolean.TRUE.equals(db.queryForObject("""
             SELECT EXISTS(SELECT 1 FROM company_sheet_sources s WHERE s.workspace_id=? AND s.id<>?
                 AND s.target_platform='THREADS' AND s.desired_enabled)
             """,Boolean.class,r.workspace(),r.source()))) throw conflict("ACCOUNT_MAPPING_REQUIRED_FOR_MULTI_BRAND");
@@ -191,7 +192,7 @@ public class CompanySheetDispatchGuard {
             // Text has no media or Drive receipts; exact empty snapshot was checked above.
             if(!media.isEmpty() && !Boolean.TRUE.equals(db.queryForObject("SELECT public.drive_media_sheet_matches(?,string_to_array(?,chr(10)))",Boolean.class,r.post(),CompanySheetDraftRules.mediaCell(source))))
                 throw conflict("MEDIA_MAPPING_CHANGED");
-            String target="THREADS".equals(r.platform()) && mapping.strict()
+            String target="THREADS".equals(r.platform()) && mapping.strict(r.workspace())
                     ?mapping.requireTarget(r.workspace(),r.spreadsheet(),r.gid(),grid.row()):null;
             return new VerifiedSource(ThreadsPublishingService.mediaSnapshot(media),target);
         } catch(InterruptedException ex){Thread.currentThread().interrupt();throw conflict("GOOGLE_INTERRUPTED");}

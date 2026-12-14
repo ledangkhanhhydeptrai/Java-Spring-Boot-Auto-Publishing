@@ -54,18 +54,21 @@ public class CompanySheetDispatchService implements DisposableBean {
         @Value("${app.company-sheet.scale-pilot.workers:2}") int scaleWorkers){
         this.db=db;this.access=access;this.guard=guard;this.discovery=discovery;this.approvals=approvals;
         this.jobs=jobs;this.publisher=publisher;this.fanpage=fanpage;this.group=group;this.failureWriteback=failureWriteback;this.tx=tx;this.cap=cap;this.fanpageCap=fanpageCap;
-        this.scalePilot=new CompanySheetScalePilot(scaleEnabled,scaleWorkers,guard.strictThreadsMapping(),guard.enabled());
+        this.scalePilot=new CompanySheetScalePilot(scaleEnabled,scaleWorkers,true,guard.enabled());
     }
     public record Request(Boolean enabled,Boolean confirmLive){}
     public record SourceStatus(UUID sourceId,String brand,boolean desiredEnabled,boolean liveAuthorized,String state,
         OffsetDateTime nextCheckAt,OffsetDateTime updatedAt,String targetPlatform){}
     public record ScaleStatus(boolean active,int maxConcurrentSources,boolean strictMapping){}
-    public record Report(boolean configured,List<SourceStatus> sources,ScaleStatus scalePilot){}
+    public record MultiBrandStatus(boolean mappingRequired,boolean canEnable,boolean legacyGlobalMapping){}
+    public record Report(boolean configured,List<SourceStatus> sources,ScaleStatus scalePilot,MultiBrandStatus multiBrand){}
     private record Source(UUID workspace,UUID source,UUID actor,boolean scanReady,String platform,String discoveryState,int scanErrors,boolean scanLimit){}
     private record Work(int row,UUID post,UUID job,String state,boolean mapped){}
 
     public Report report(UUID w){
         access.admin(w);
+        boolean strict=guard.strictThreadsMapping(w);
+        boolean parallel=scalePilot.active() && strict;
         return new Report(guard.anyEnabled(),List.copyOf(db.query("""
             SELECT s.id,s.brand_name,s.desired_enabled,coalesce(l.live_enabled,false),
                 CASE WHEN NOT s.desired_enabled OR NOT coalesce(l.live_enabled,false) THEN 'PAUSED'
@@ -84,8 +87,58 @@ public class CompanySheetDispatchService implements DisposableBean {
             WHERE s.workspace_id=? ORDER BY s.priority,s.created_at,s.id
             """,(rs,n)->new SourceStatus(rs.getObject(1,UUID.class),rs.getString(2),rs.getBoolean(3),rs.getBoolean(4),rs.getString(5),
             rs.getObject(6,OffsetDateTime.class),rs.getObject(7,OffsetDateTime.class),rs.getString(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),group.configured(w),w)),
-            new ScaleStatus(scalePilot.active(),scalePilot.active()?scalePilot.selectionLimit():1,guard.strictThreadsMapping()));
+            new ScaleStatus(parallel,parallel?scalePilot.selectionLimit():1,strict),
+            new MultiBrandStatus(strict,!strict && guard.enabled() && !hasLiveOrUnsettledThreads(w),guard.strictThreadsMapping()));
     }
+    /** One-way, explicit workspace opt-in. It does not enable a source or create a job. */
+    public Report enableMultiBrand(UUID w,Boolean confirm){
+        access.admin(w);
+        if(!Boolean.TRUE.equals(confirm)) throw CompanySheetDispatchGuard.conflict("Cần xác nhận bật ánh xạ bắt buộc");
+        try(var lease=MaintenanceGate.tryEnter()){
+            if(lease==null) throw CompanySheetDispatchGuard.conflict("MAINTENANCE_ACTIVE");
+            tx.executeWithoutResult(st->{
+                access.admin(w);
+                lockWorkspaceSources(w);
+                if(guard.strictThreadsMapping(w)) return; // Idempotent, no downgrade.
+                if(!guard.enabled()) throw CompanySheetDispatchGuard.conflict("PLATFORM_WORKER_DISABLED");
+                if(hasLiveOrUnsettledThreads(w))
+                    throw CompanySheetDispatchGuard.conflict("MULTIBRAND_REQUIRES_IDLE_THREADS");
+                db.update("""
+                    INSERT INTO company_sheet_multibrand_modes(workspace_id,enabled_by)
+                    VALUES(?,?) ON CONFLICT(workspace_id) DO NOTHING
+                    """,w,access.userId());
+            });
+            return report(w);
+        }
+    }
+    private void lockWorkspaceSources(UUID w){
+        // Shared order for activation and start/pause, including a workspace with zero sources.
+        if(db.query("SELECT id FROM workspaces WHERE id=? FOR NO KEY UPDATE",(rs,n)->rs.getObject(1,UUID.class),w).size()!=1)
+            throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy workspace");
+        db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? ORDER BY id FOR UPDATE",(rs,n)->rs.getObject(1,UUID.class),w);
+    }
+    private boolean hasLiveOrUnsettledThreads(UUID w){
+        return Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(
+                SELECT 1 FROM company_sheet_sources s
+                LEFT JOIN company_sheet_dispatch_status l ON l.source_id=s.id
+                LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
+                WHERE s.workspace_id=? AND s.target_platform='THREADS'
+                  AND (s.desired_enabled OR coalesce(l.live_enabled,false)
+                       OR (dis.lease_token IS NOT NULL AND dis.lease_until>now())
+                       OR EXISTS(
+                         SELECT 1 FROM company_sheet_dispatch_jobs m
+                         JOIN publishing_jobs j ON j.id=m.job_id
+                         LEFT JOIN company_sheet_receipt_writeback wb
+                           ON wb.source_id=m.source_id AND wb.source_row_number=m.source_row_number AND wb.job_id=j.id
+                         WHERE m.source_id=s.id
+                           AND (j.status IS DISTINCT FROM 'PUBLISHED'
+                             OR nullif(btrim(j.published_url),'') IS NULL
+                             OR wb.state IS DISTINCT FROM 'WRITTEN')))
+            )
+            """,Boolean.class,w));
+    }
+
     /** A separate explicit opt-in to publish; discovery authorization alone is never sufficient. */
     public Report configure(UUID w,UUID source,Request request){
         access.admin(w);
@@ -96,14 +149,16 @@ public class CompanySheetDispatchService implements DisposableBean {
         UUID actor=access.userId();
         tx.executeWithoutResult(st->{
             access.admin(w);
-            // Lock all registered sources for a deterministic multi-brand authorization check.
-            db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? ORDER BY id FOR UPDATE",(rs,n)->rs.getObject(1,UUID.class),w);
-            if(enable && !guard.strictThreadsMapping()) {
+            lockWorkspaceSources(w);
+            if(enable && !guard.strictThreadsMapping(w)) {
                 Integer liveThreads=db.queryForObject("""
-                    SELECT count(*)::int FROM company_sheet_sources
-                    WHERE workspace_id=? AND target_platform='THREADS'
-                      AND (desired_enabled OR CAST(? AS uuid) IS NULL OR id=?)
-                    """,Integer.class,w,source,source);
+                    SELECT count(*)::int FROM company_sheet_sources s
+                    WHERE s.workspace_id=? AND s.target_platform='THREADS'
+                      AND (s.desired_enabled OR CAST(? AS uuid) IS NULL OR s.id=?)
+                      AND (CAST(? AS uuid) IS NULL OR EXISTS(
+                           SELECT 1 FROM company_sheet_sources requested
+                           WHERE requested.workspace_id=s.workspace_id AND requested.id=? AND requested.target_platform='THREADS'))
+                    """,Integer.class,w,source,source,source,source);
                 if(liveThreads!=null && liveThreads>1) throw CompanySheetDispatchGuard.conflict("ACCOUNT_MAPPING_REQUIRED_FOR_MULTI_BRAND");
             }
             var ids=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=?"+(source==null?"":" AND id=?")+" ORDER BY id FOR UPDATE",
@@ -174,7 +229,9 @@ public class CompanySheetDispatchService implements DisposableBean {
                         SELECT s.workspace_id,s.id,dis.actor_user_id,l.next_check_at,s.target_platform,
                             (dis.last_scan_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0) AS scan_ready,
                             dis.last_state,dis.consecutive_errors,dis.last_scan_limit_reached,
-                            CASE WHEN s.target_platform='THREADS' AND ? THEN 1 ELSE
+                            CASE WHEN s.target_platform='THREADS' AND (? OR EXISTS(
+                                SELECT 1 FROM company_sheet_multibrand_modes mode WHERE mode.workspace_id=s.workspace_id
+                            )) THEN 1 ELSE
                             row_number() OVER(PARTITION BY s.workspace_id,s.target_platform ORDER BY s.priority,s.created_at,s.id) END AS rn
                         FROM company_sheet_sources s JOIN company_sheet_discovery dis ON dis.source_id=s.id
                         JOIN company_sheet_dispatch_status l ON l.source_id=s.id AND l.live_enabled AND l.actor_user_id=dis.actor_user_id
@@ -191,7 +248,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     ) SELECT workspace_id,id,actor_user_id,scan_ready,target_platform,last_state,consecutive_errors,last_scan_limit_reached FROM ranked WHERE rn=1 AND next_check_at<=now()
                     ORDER BY next_check_at,id LIMIT ?
                     """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5),rs.getString(6),rs.getInt(7),rs.getBoolean(8)),guard.strictThreadsMapping(),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled(),scalePilot.selectionLimit());
-                var batch=scalePilot.batch(selected,Source::workspace,Source::platform);
+                var batch=scalePilot.batch(selected,Source::workspace,Source::platform,guard::strictThreadsMapping);
                 if(batch.size()==1) process(batch.getFirst());
                 else if(!batch.isEmpty()) {
                     // Keep the existing global session lock and outer maintenance lease until every
