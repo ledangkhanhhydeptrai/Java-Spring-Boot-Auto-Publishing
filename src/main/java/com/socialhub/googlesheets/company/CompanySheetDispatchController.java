@@ -6,10 +6,10 @@ import java.util.UUID;
 public class CompanySheetDispatchController {
     private final CompanySheetDispatchService service;
     public CompanySheetDispatchController(CompanySheetDispatchService service){this.service=service;}
-    public record MultiBrandRequest(Boolean confirm){}
+    public record MultiBrandRequest(Boolean confirm,Boolean confirmWorkspacePool){}
     @PostMapping("/multi-brand/enable")
     public CompanySheetDispatchService.Report multiBrand(@PathVariable UUID workspaceId,@RequestBody MultiBrandRequest request){
-        return service.enableMultiBrand(workspaceId,request==null?null:request.confirm());
+        return service.enableMultiBrand(workspaceId,request==null?null:request.confirm(),request==null?null:request.confirmWorkspacePool());
     }
     @GetMapping("/dispatch")
     public CompanySheetDispatchService.Report report(@PathVariable UUID workspaceId){return service.report(workspaceId);}

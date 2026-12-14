@@ -46,6 +46,9 @@ public class CompanySheetDispatchGuard {
     }
     boolean strictThreadsMapping(){return mapping.strict();}
     boolean strictThreadsMapping(UUID workspace){return mapping.strict(workspace);}
+    CompanySheetAccountMapping.AccountSource accountSource(UUID workspace){return mapping.accountSource(workspace);}
+    boolean sheetMappingRequired(UUID workspace){return mapping.sheetMappingRequired(workspace);}
+    List<CompanySheetAccountMapping.PoolAccount> poolAccounts(UUID workspace){return mapping.poolAccounts(workspace);}
     public boolean enabled(){return enabled;}
     public boolean fanpageEnabled(){return fanpageEnabled;}
     public boolean groupEnabled(){return groupEnabled;}
@@ -158,7 +161,14 @@ public class CompanySheetDispatchGuard {
         var verified=verifySourceTarget(r);
         if(!r.content().equals(expectedContent) || !verified.media().equals(expectedMedia)) throw conflict("CLAIM_SNAPSHOT_CHANGED");
         if(verified.targetExternalId()!=null && !verified.targetExternalId().equals(claimedExternalId)) throw conflict("CLAIM_ACCOUNT_CHANGED");
-        requireJobTarget(job,r,verified.targetExternalId());
+        // For the explicitly approved Workspace pool, the actual claimed identity must
+        // still match the persisted job; never substitute a different account on retry.
+        String target=verified.targetExternalId();
+        if(accountSource(r.workspace())==CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL){
+            if(claimedExternalId==null || claimedExternalId.isBlank()) throw conflict("CLAIM_ACCOUNT_CHANGED");
+            target=claimedExternalId;
+        }
+        requireJobTarget(job,r,target);
         // Recheck persisted permission and exact job/media after the external read.
         if(!row(" AND s.target_platform='THREADS'"+JOB_FILTER,job).equals(r)) throw conflict("CLAIM_SCOPE_CHANGED");
     }
@@ -166,7 +176,8 @@ public class CompanySheetDispatchGuard {
         if(target==null) return; // legacy single-brand mode remains unchanged
         if(!Boolean.TRUE.equals(db.queryForObject("""
             SELECT EXISTS(SELECT 1 FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id
-              WHERE j.id=? AND j.post_id=? AND a.workspace_id=? AND a.platform='THREADS' AND a.external_account_id=?)
+              WHERE j.id=? AND j.post_id=? AND a.workspace_id=? AND a.platform='THREADS' AND a.external_account_id=?
+                AND a.status='CONNECTED' AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL)
             """,Boolean.class,job,r.post(),r.workspace(),target))) throw conflict("CLAIM_ACCOUNT_CHANGED");
     }
     record VerifiedSource(String media,String targetExternalId) {}
@@ -192,7 +203,7 @@ public class CompanySheetDispatchGuard {
             // Text has no media or Drive receipts; exact empty snapshot was checked above.
             if(!media.isEmpty() && !Boolean.TRUE.equals(db.queryForObject("SELECT public.drive_media_sheet_matches(?,string_to_array(?,chr(10)))",Boolean.class,r.post(),CompanySheetDraftRules.mediaCell(source))))
                 throw conflict("MEDIA_MAPPING_CHANGED");
-            String target="THREADS".equals(r.platform()) && mapping.strict(r.workspace())
+            String target="THREADS".equals(r.platform()) && mapping.sheetMappingRequired(r.workspace())
                     ?mapping.requireTarget(r.workspace(),r.spreadsheet(),r.gid(),grid.row()):null;
             return new VerifiedSource(ThreadsPublishingService.mediaSnapshot(media),target);
         } catch(InterruptedException ex){Thread.currentThread().interrupt();throw conflict("GOOGLE_INTERRUPTED");}

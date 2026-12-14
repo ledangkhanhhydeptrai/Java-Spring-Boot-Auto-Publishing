@@ -1,12 +1,10 @@
 package com.socialhub.googlesheets.company;
 
-import com.socialhub.common.ApiException;
 import com.socialhub.googlesheets.dto.GoogleSheetsDto;
 import com.socialhub.googlesheets.service.GoogleSheetsPreviewService;
 import com.socialhub.maintenance.MaintenanceGate;
 import com.socialhub.security.AccessService;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import java.util.*;
@@ -23,11 +21,26 @@ public class CompanySheetAccountMapping {
             @Value("${app.company-sheet.threads-account-mapping.enabled:false}") boolean strict) {
         this.sheets=sheets;this.sources=sources;this.db=db;this.access=access;this.strict=strict;
     }
+    public enum AccountSource { STANDARD, SHEET_MAPPING, WORKSPACE_POOL }
     boolean strict(){return strict;} // Legacy deployment-wide flag, retained for compatibility.
-    boolean strict(UUID workspace){
-        return strict || Boolean.TRUE.equals(db.queryForObject("""
-            SELECT EXISTS(SELECT 1 FROM company_sheet_multibrand_modes WHERE workspace_id=?)
-            """,Boolean.class,workspace));
+    AccountSource accountSource(UUID workspace){
+        if(strict) return AccountSource.SHEET_MAPPING;
+        var modes=db.query("SELECT account_source FROM company_sheet_multibrand_modes WHERE workspace_id=?",
+                (rs,n)->AccountSource.valueOf(rs.getString(1)),workspace);
+        return modes.isEmpty()?AccountSource.STANDARD:modes.getFirst();
+    }
+    boolean strict(UUID workspace){return accountSource(workspace)!=AccountSource.STANDARD;}
+    boolean sheetMappingRequired(UUID workspace){return accountSource(workspace)==AccountSource.SHEET_MAPPING;}
+    public record PoolAccount(UUID id,String name,boolean connectionReady) {}
+    List<PoolAccount> poolAccounts(UUID workspace){
+        return List.copyOf(db.query("""
+            SELECT id,coalesce(nullif(btrim(display_name),''),external_account_id),
+                   coalesce(status='CONNECTED' AND token_expires_at>now()
+                     AND nullif(btrim(access_token_encrypted),'') IS NOT NULL
+                     AND external_account_id ~ '^[0-9]+$',false)
+            FROM social_accounts WHERE workspace_id=? AND platform='THREADS'
+            ORDER BY display_name,id
+            """,(rs,n)->new PoolAccount(rs.getObject(1,UUID.class),rs.getString(2),rs.getBoolean(3)),workspace));
     }
     private CompanySheetAccountMappingRules.Lookup lookup(UUID w,String url) {
         try{return CompanySheetAccountMappingRules.parse(sheets.companyAccountSettings(w,url));}
@@ -40,7 +53,7 @@ public class CompanySheetAccountMapping {
         return result.target().externalId();
     }
     public record Finding(int rowNumber,String state,String username) {}
-    public record Report(UUID sourceId,boolean strictEnabled,int startRow,int endRow,Integer nextRow,List<Finding> findings) {}
+    public record Report(UUID sourceId,boolean strictEnabled,int startRow,int endRow,Integer nextRow,List<Finding> findings,AccountSource accountSource,List<PoolAccount> accounts) {}
     /** Read-only preflight of the selected page, including unapproved rows. */
     public Report preview(UUID w,UUID source,Integer requested) {
         access.admin(w);
@@ -49,7 +62,15 @@ public class CompanySheetAccountMapping {
             var s=sources.get(w,source);
             if(!"THREADS".equals(s.targetPlatform())) throw CompanySheetDispatchGuard.conflict("THREADS_ONLY");
             var page=sources.auditSource(w,source,requested);
-            if(page.endRow()<page.startRow()) return new Report(source,strict(w),page.startRow(),page.endRow(),page.nextRow(),List.of());
+            var mode=accountSource(w);
+            var pool=poolAccounts(w);
+            if(page.endRow()<page.startRow()) return new Report(source,mode==AccountSource.SHEET_MAPPING,page.startRow(),page.endRow(),page.nextRow(),List.of(),mode,pool);
+            if(mode!=AccountSource.SHEET_MAPPING){
+                boolean ready=pool.stream().anyMatch(PoolAccount::connectionReady);
+                var findings=page.rows().stream().map(row->new Finding(row.rowNumber(),
+                    row.reason()==CompanySheetRows.Reason.ELIGIBLE?(ready?"POOL_READY":"POOL_NO_ACCOUNT"):"POOL_NOT_ELIGIBLE",null)).toList();
+                return new Report(source,false,page.startRow(),page.endRow(),page.nextRow(),findings,mode,pool);
+            }
             var lookup=lookup(w,s.spreadsheetUrl());
             String range="'"+page.tabName()+"'!I"+page.startRow()+":J"+page.endRow();
             var values=sheets.preview(w,new GoogleSheetsDto.PreviewRequest(s.spreadsheetUrl(),range));
@@ -75,7 +96,7 @@ public class CompanySheetAccountMapping {
                 if(result.target()==null) findings.add(new Finding(row.rowNumber(),result.state(),null));
                 else findings.add(new Finding(row.rowNumber(),Boolean.TRUE.equals(accounts.get(result.target().externalId()))?"MAPPED_CONNECTED":"MAPPED_NOT_CONNECTED",result.target().username()));
             }
-            return new Report(source,strict(w),page.startRow(),page.endRow(),page.nextRow(),List.copyOf(findings));
+            return new Report(source,true,page.startRow(),page.endRow(),page.nextRow(),List.copyOf(findings),mode,pool);
         }
     }
 }

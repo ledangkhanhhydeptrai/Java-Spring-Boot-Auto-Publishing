@@ -60,14 +60,19 @@ public class CompanySheetDispatchService implements DisposableBean {
     public record SourceStatus(UUID sourceId,String brand,boolean desiredEnabled,boolean liveAuthorized,String state,
         OffsetDateTime nextCheckAt,OffsetDateTime updatedAt,String targetPlatform){}
     public record ScaleStatus(boolean active,int maxConcurrentSources,boolean strictMapping){}
-    public record MultiBrandStatus(boolean mappingRequired,boolean canEnable,boolean legacyGlobalMapping){}
+    public record MultiBrandStatus(boolean mappingRequired,boolean canEnable,boolean legacyGlobalMapping,
+        boolean enabled,CompanySheetAccountMapping.AccountSource accountSource,List<CompanySheetAccountMapping.PoolAccount> accounts){}
     public record Report(boolean configured,List<SourceStatus> sources,ScaleStatus scalePilot,MultiBrandStatus multiBrand){}
     private record Source(UUID workspace,UUID source,UUID actor,boolean scanReady,String platform,String discoveryState,int scanErrors,boolean scanLimit){}
     private record Work(int row,UUID post,UUID job,String state,boolean mapped){}
 
     public Report report(UUID w){
         access.admin(w);
-        boolean strict=guard.strictThreadsMapping(w);
+        var mode=guard.accountSource(w);
+        boolean strict=mode==CompanySheetAccountMapping.AccountSource.SHEET_MAPPING;
+        boolean poolEnabled=mode==CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL;
+        var pool=guard.poolAccounts(w);
+        // The shared pool remains serial until cross-source account reservation is validated.
         boolean parallel=scalePilot.active() && strict;
         return new Report(guard.anyEnabled(),List.copyOf(db.query("""
             SELECT s.id,s.brand_name,s.desired_enabled,coalesce(l.live_enabled,false),
@@ -88,24 +93,31 @@ public class CompanySheetDispatchService implements DisposableBean {
             """,(rs,n)->new SourceStatus(rs.getObject(1,UUID.class),rs.getString(2),rs.getBoolean(3),rs.getBoolean(4),rs.getString(5),
             rs.getObject(6,OffsetDateTime.class),rs.getObject(7,OffsetDateTime.class),rs.getString(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),group.configured(w),w)),
             new ScaleStatus(parallel,parallel?scalePilot.selectionLimit():1,strict),
-            new MultiBrandStatus(strict,!strict && guard.enabled() && !hasLiveOrUnsettledThreads(w),guard.strictThreadsMapping()));
+            new MultiBrandStatus(strict,!poolEnabled && !guard.strictThreadsMapping() && guard.enabled()
+                && pool.stream().anyMatch(CompanySheetAccountMapping.PoolAccount::connectionReady) && !hasLiveOrUnsettledThreads(w),
+                guard.strictThreadsMapping(),strict||poolEnabled,mode,pool));
     }
     /** One-way, explicit workspace opt-in. It does not enable a source or create a job. */
-    public Report enableMultiBrand(UUID w,Boolean confirm){
+    public Report enableMultiBrand(UUID w,Boolean confirm,Boolean confirmWorkspacePool){
         access.admin(w);
-        if(!Boolean.TRUE.equals(confirm)) throw CompanySheetDispatchGuard.conflict("Cần xác nhận bật ánh xạ bắt buộc");
+        if(!Boolean.TRUE.equals(confirm)||!Boolean.TRUE.equals(confirmWorkspacePool))
+            throw CompanySheetDispatchGuard.conflict("WORKSPACE_POOL_CONFIRM_REQUIRED");
         try(var lease=MaintenanceGate.tryEnter()){
             if(lease==null) throw CompanySheetDispatchGuard.conflict("MAINTENANCE_ACTIVE");
             tx.executeWithoutResult(st->{
                 access.admin(w);
                 lockWorkspaceSources(w);
-                if(guard.strictThreadsMapping(w)) return; // Idempotent, no downgrade.
+                if(guard.strictThreadsMapping()) throw CompanySheetDispatchGuard.conflict("LEGACY_MAPPING_ACTIVE");
+                if(guard.accountSource(w)==CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL) return;
+                if(guard.poolAccounts(w).stream().noneMatch(CompanySheetAccountMapping.PoolAccount::connectionReady))
+                    throw CompanySheetDispatchGuard.conflict("WORKSPACE_POOL_NO_ACCOUNT");
                 if(!guard.enabled()) throw CompanySheetDispatchGuard.conflict("PLATFORM_WORKER_DISABLED");
                 if(hasLiveOrUnsettledThreads(w))
                     throw CompanySheetDispatchGuard.conflict("MULTIBRAND_REQUIRES_IDLE_THREADS");
                 db.update("""
-                    INSERT INTO company_sheet_multibrand_modes(workspace_id,enabled_by)
-                    VALUES(?,?) ON CONFLICT(workspace_id) DO NOTHING
+                    INSERT INTO company_sheet_multibrand_modes(workspace_id,enabled_by,account_source)
+                    VALUES(?,?,'WORKSPACE_POOL') ON CONFLICT(workspace_id) DO UPDATE
+                    SET account_source=excluded.account_source,enabled_by=excluded.enabled_by,enabled_at=now()
                     """,w,access.userId());
             });
             return report(w);
@@ -248,7 +260,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     ) SELECT workspace_id,id,actor_user_id,scan_ready,target_platform,last_state,consecutive_errors,last_scan_limit_reached FROM ranked WHERE rn=1 AND next_check_at<=now()
                     ORDER BY next_check_at,id LIMIT ?
                     """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5),rs.getString(6),rs.getInt(7),rs.getBoolean(8)),guard.strictThreadsMapping(),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled(),scalePilot.selectionLimit());
-                var batch=scalePilot.batch(selected,Source::workspace,Source::platform,guard::strictThreadsMapping);
+                var batch=scalePilot.batch(selected,Source::workspace,Source::platform,guard::sheetMappingRequired);
                 if(batch.size()==1) process(batch.getFirst());
                 else if(!batch.isEmpty()) {
                     // Keep the existing global session lock and outer maintenance lease until every
@@ -408,6 +420,7 @@ public class CompanySheetDispatchService implements DisposableBean {
             WITH identities AS (SELECT DISTINCT ON(external_account_id) id,external_account_id FROM social_accounts
               WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now()
                 AND (CAST(? AS text) IS NULL OR external_account_id=?)
+                AND nullif(btrim(access_token_encrypted),'') IS NOT NULL
                 AND external_account_id ~ '^[0-9]+$' ORDER BY external_account_id,id)
             SELECT i.id FROM identities i
             CROSS JOIN LATERAL (
