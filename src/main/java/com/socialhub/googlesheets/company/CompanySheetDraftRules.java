@@ -9,7 +9,18 @@ public final class CompanySheetDraftRules {
     private CompanySheetDraftRules() {}
     public record Binding(int row, String fingerprint, boolean postExists) {}
     public enum Decision { READY, NOT_ELIGIBLE, ALREADY_IMPORTED, SOURCE_CHANGED, POST_REMOVED,
-        DUPLICATE_SOURCE, DUPLICATE_CONTENT, NO_ACCOUNT, CELL_TOO_LARGE, UNSUPPORTED_GROUP_MEDIA }
+        DUPLICATE_SOURCE, DUPLICATE_CONTENT, NO_ACCOUNT, CELL_TOO_LARGE, UNSUPPORTED_GROUP_MEDIA, READY_HELD, IMPORTED_HELD }
+    static boolean importAsHeld(boolean pool, String kind, String platform) {
+        return pool && "OTHER_SOURCE_MEDIA".equals(kind) && "THREADS".equals(platform);
+    }
+    static Decision withHold(Decision decision, boolean crossSource, boolean previouslyHeld) {
+        if(decision==Decision.READY && crossSource) return Decision.READY_HELD;
+        if(decision==Decision.ALREADY_IMPORTED && previouslyHeld) return Decision.IMPORTED_HELD;
+        return decision;
+    }
+    static boolean selected(Decision decision) {
+        return decision==Decision.READY || decision==Decision.READY_HELD;
+    }
     public static Decision decide(CompanySheetRows.Row row, Map<Integer, Binding> prior,
                                   Set<String> priorFingerprints, Set<String> seenContent,
                                   boolean workspaceHasContent, boolean accountAvailable) {

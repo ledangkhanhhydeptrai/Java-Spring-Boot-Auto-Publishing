@@ -58,7 +58,13 @@ public class CompanySheetDispatchService implements DisposableBean {
     }
     public record Request(Boolean enabled,Boolean confirmLive){}
     public record SourceStatus(UUID sourceId,String brand,boolean desiredEnabled,boolean liveAuthorized,String state,
-        OffsetDateTime nextCheckAt,OffsetDateTime updatedAt,String targetPlatform){}
+        OffsetDateTime nextCheckAt,OffsetDateTime updatedAt,String targetPlatform,String stateLabel){
+        public SourceStatus(UUID sourceId,String brand,boolean desiredEnabled,boolean liveAuthorized,String state,
+            OffsetDateTime nextCheckAt,OffsetDateTime updatedAt,String targetPlatform){
+            this(sourceId,brand,desiredEnabled,liveAuthorized,state,nextCheckAt,updatedAt,targetPlatform,
+                CompanySheetStateLabels.label(state));
+        }
+    }
     public record ScaleStatus(boolean active,int maxConcurrentSources,boolean strictMapping){}
     public record MultiBrandStatus(boolean mappingRequired,boolean canEnable,boolean legacyGlobalMapping,
         boolean enabled,CompanySheetAccountMapping.AccountSource accountSource,List<CompanySheetAccountMapping.PoolAccount> accounts){}
@@ -305,12 +311,16 @@ public class CompanySheetDispatchService implements DisposableBean {
                 LEFT JOIN publishing_jobs j ON j.post_id=d.post_id
                 LEFT JOIN company_sheet_dispatch_jobs m ON m.source_id=d.source_id AND m.source_row_number=d.source_row_number
                 LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number AND wb.job_id=j.id
-                WHERE d.source_id=? AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
+                WHERE d.source_id=? AND d.hold_reason IS NULL AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
                 ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
                          CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL AND d.source_row_number<=? THEN 1 ELSE 0 END,
                          d.source_row_number,j.id LIMIT 2
                 """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,threads,cursor);
-            if(rows.isEmpty()){draftCursors.remove(s.source());state(s,"IDLE",30);return;}
+            if(rows.isEmpty()){
+                draftCursors.remove(s.source());
+                boolean held=Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows WHERE source_id=? AND hold_reason IS NOT NULL)",Boolean.class,s.source()));
+                state(s,held?"REVIEW_DUPLICATE_CONTENT":"IDLE",30);return;
+            }
             Work work=rows.getFirst();
             if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
             if(work.job()!=null && !work.mapped()){state(s,"UNMANAGED_JOB_REVIEW",120);return;}

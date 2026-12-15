@@ -53,7 +53,7 @@ public class CompanySheetDraftService {
                           String fingerprint, boolean confirmEnabled, boolean dispatchIntegrated, String targetPlatform, List<GroupAccount> sharedGroupAccounts) {}
     public record Request(Integer startRow, String fingerprint, boolean confirmImport) {}
     public record Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated) {}
-    private record Plan(Preview preview, List<CompanySheetRows.Row> selected) {}
+    private record Plan(Preview preview, List<CompanySheetRows.Row> selected, Set<Integer> heldRows) {}
     private record StoredMedia(String type, String source, String publicUrl) {}
     boolean importEnabled(String platform) {
         return enabled && ("THREADS".equals(platform) || ("FACEBOOK_PAGE".equals(platform) && fanpageEnabled) || ("FACEBOOK_GROUP".equals(platform) && groupEnabled));
@@ -85,7 +85,7 @@ public class CompanySheetDraftService {
     }
     private record ExistingMedia(UUID post,boolean managed,boolean present,String url,
                                  UUID source,String brand,Integer row,String platform) {}
-    /** Explain the existing workspace guard. Do not weaken it for shared account pools. */
+    /** Same-source and unknown-history conflicts always take precedence over other-source matches. */
     private DuplicateDetail workspaceDuplicate(UUID w,UUID source,CompanySheetRows.Row row,boolean mediaAware) {
         if(!mediaAware) return Boolean.TRUE.equals(db.queryForObject(
             "SELECT EXISTS(SELECT 1 FROM posts WHERE workspace_id=? AND content=?)",Boolean.class,w,row.content()))
@@ -108,9 +108,12 @@ public class CompanySheetDraftService {
             var evidence=CompanySheetDraftRules.mediaEvidence(row,first.managed()&&first.source()!=null,urls);
             if(evidence==CompanySheetDraftRules.MediaEvidence.UNKNOWN_HISTORY)
                 return new DuplicateDetail("UNKNOWN_HISTORY",first.brand(),first.row(),first.platform());
-            if(evidence==CompanySheetDraftRules.MediaEvidence.SAME_MEDIA && exact==null)
-                exact=new DuplicateDetail(source.equals(first.source())?"SAME_SOURCE_MEDIA":"OTHER_SOURCE_MEDIA",
-                        first.brand(),first.row(),first.platform());
+            if(evidence==CompanySheetDraftRules.MediaEvidence.SAME_MEDIA) {
+                boolean same=source.equals(first.source());
+                if(same || exact==null || (!"SAME_SOURCE_MEDIA".equals(exact.kind()) && !"THREADS".equals(first.platform())))
+                    exact=new DuplicateDetail(same?"SAME_SOURCE_MEDIA":"OTHER_SOURCE_MEDIA",
+                            first.brand(),first.row(),first.platform());
+            }
         }
         return exact;
     }
@@ -118,6 +121,10 @@ public class CompanySheetDraftService {
         var registered=sources.get(w,source);
         String platform=registered.targetPlatform();
         boolean group="FACEBOOK_GROUP".equals(platform);
+        // Only explicitly enabled shared-pool Threads sources gain independent held imports.
+        boolean poolMode="THREADS".equals(platform) && Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM company_sheet_multibrand_modes WHERE workspace_id=? AND account_source='WORKSPACE_POOL')
+            """,Boolean.class,w));
         if(group && registered.facebookGroupId()==null) throw conflict("Sheet chưa có Group đích");
         var pool=group?List.<Account>of():accounts(w,platform);
         // Provider-scoped cached accounts are sufficient for DRAFT only. Live membership
@@ -127,16 +134,19 @@ public class CompanySheetDraftService {
         UUID anchor=pool.isEmpty()?null:pool.getFirst().id();
         Map<Integer,CompanySheetDraftRules.Binding> prior=new HashMap<>();
         Set<String> priorFingerprints=new HashSet<>();
+        Set<Integer> previouslyHeld=new HashSet<>();
         db.query("""
-                SELECT d.source_row_number,d.fingerprint,d.post_id IS NOT NULL AS post_exists
+                SELECT d.source_row_number,d.fingerprint,d.post_id IS NOT NULL AS post_exists,d.hold_reason
                 FROM company_sheet_draft_rows d JOIN company_sheet_sources s ON s.id=d.source_id
                 WHERE s.workspace_id=? AND s.id=?
                 """,rs->{ var b=new CompanySheetDraftRules.Binding(rs.getInt(1),rs.getString(2),rs.getBoolean(3));
-                    prior.put(b.row(),b); priorFingerprints.add(b.fingerprint()); },w,source);
+                    prior.put(b.row(),b); priorFingerprints.add(b.fingerprint());
+                    if(rs.getString(4)!=null) previouslyHeld.add(b.row()); },w,source);
         Set<String> seen=new HashSet<>();
         List<CompanySheetRows.Row> selected=new ArrayList<>();
+        Set<Integer> heldRows=new HashSet<>();
         List<Finding> findings=new ArrayList<>();
-        List<String> fields=new ArrayList<>(List.of("company-draft-v2",platform,w.toString(),access.userId().toString(),source.toString(),
+        List<String> fields=new ArrayList<>(List.of("company-draft-v3",Boolean.toString(poolMode),platform,w.toString(),access.userId().toString(),source.toString(),
                 page.spreadsheetId(),page.gid(),page.tabName(),Integer.toString(page.startRow()),Integer.toString(page.endRow())));
         pool.forEach(a->fields.add(a.id().toString()));
         if(group){fields.add(registered.facebookGroupId().toString()); groupPool.forEach(a->fields.add(a.id()));}
@@ -144,19 +154,26 @@ public class CompanySheetDraftService {
             boolean mediaAware="THREADS".equals(platform);
             DuplicateDetail duplicate=row.reason()==CompanySheetRows.Reason.ELIGIBLE && !prior.containsKey(row.rowNumber())
                     ? workspaceDuplicate(w,source,row,mediaAware) : null;
-            boolean existing=duplicate!=null;
+            boolean hold=duplicate!=null && CompanySheetDraftRules.importAsHeld(poolMode,duplicate.kind(),duplicate.platform());
+            boolean existing=duplicate!=null && !hold;
             var decision=group && row.reason()==CompanySheetRows.Reason.ELIGIBLE && !CompanySheetDraftRules.supportedGroupMedia(row)
                     ? CompanySheetDraftRules.Decision.UNSUPPORTED_GROUP_MEDIA
                     : CompanySheetDraftRules.decide(row,prior,priorFingerprints,seen,existing,group?!groupPool.isEmpty():anchor!=null,mediaAware);
-            DuplicateDetail detail=decision==CompanySheetDraftRules.Decision.DUPLICATE_CONTENT
-                    ? (duplicate==null?new DuplicateDetail("PAGE_DUPLICATE",null,null,null):duplicate) : null;
+            decision=CompanySheetDraftRules.withHold(decision,hold,previouslyHeld.contains(row.rowNumber()));
+            if(decision==CompanySheetDraftRules.Decision.READY_HELD) heldRows.add(row.rowNumber());
+            DuplicateDetail detail=switch(decision) {
+                case READY_HELD -> new DuplicateDetail("CROSS_SOURCE_HOLD",duplicate.brand(),duplicate.rowNumber(),duplicate.platform());
+                case IMPORTED_HELD -> new DuplicateDetail("IMPORTED_HOLD",null,null,platform);
+                case DUPLICATE_CONTENT -> (duplicate==null || hold?new DuplicateDetail("PAGE_DUPLICATE",null,null,null):duplicate);
+                default -> null;
+            };
             findings.add(new Finding(row.rowNumber(),decision,row.reason(),row.mediaType(),detail));
             fields.add(Integer.toString(row.rowNumber())); fields.add(decision.name()); fields.add(row.reason().name());
             fields.add(Objects.toString(row.fingerprint(),""));
-            if(decision==CompanySheetDraftRules.Decision.READY) selected.add(row);
+            if(CompanySheetDraftRules.selected(decision)) selected.add(row);
         }
         return new Plan(new Preview(source,page.startRow(),page.endRow(),page.nextRow(),page.scanLimitReached(),pool,anchor,
-                selected.size(),List.copyOf(findings),CompanySheetDraftRules.fingerprint(fields),importEnabled(platform),false,platform,groupPool),List.copyOf(selected));
+                selected.size(),List.copyOf(findings),CompanySheetDraftRules.fingerprint(fields),importEnabled(platform),false,platform,groupPool),List.copyOf(selected),Set.copyOf(heldRows));
     }
     public Result confirm(UUID w, UUID source, Request request) {
         return confirmInternal(w, source, request, null);
@@ -243,7 +260,8 @@ public class CompanySheetDraftService {
                     verifyMedia(w,post,row);
                     if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM publishing_jobs WHERE post_id=?) OR EXISTS(SELECT 1 FROM group_publishing_tasks WHERE post_id=?)",Boolean.class,post,post)))
                         throw conflict("Import bất ngờ tạo job; rollback");
-                    if(db.update("INSERT INTO company_sheet_draft_rows(source_id,source_row_number,fingerprint,post_id) VALUES(?,?,?,?)",source,row.rowNumber(),row.fingerprint(),post)!=1)
+                    if(db.update("INSERT INTO company_sheet_draft_rows(source_id,source_row_number,fingerprint,post_id,hold_reason) VALUES(?,?,?,?,?)",
+                            source,row.rowNumber(),row.fingerprint(),post,plan.heldRows().contains(row.rowNumber())?"CROSS_SOURCE_DUPLICATE":null)!=1)
                         throw conflict("Không lưu được liên kết nguồn; rollback");
                 }
                 return new Result(source,imported.id(),selected.size(),p.nextRow(),false);

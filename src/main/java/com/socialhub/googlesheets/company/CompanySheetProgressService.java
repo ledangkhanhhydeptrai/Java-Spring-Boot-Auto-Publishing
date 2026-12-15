@@ -31,7 +31,7 @@ public class CompanySheetProgressService {
             WITH row_state AS (
                 SELECT d.source_id,d.source_row_number,
                     CASE
-                    WHEN p.id IS NULL THEN 'REVIEW'
+                    WHEN p.id IS NULL OR d.hold_reason IS NOT NULL THEN 'REVIEW'
                     WHEN s.target_platform='FACEBOOK_GROUP' THEN CASE
                         WHEN gt.n=0 AND jobs.n=0 AND p.status='DRAFT' AND p.approval_status='NOT_SUBMITTED' THEN 'DRAFT'
                         WHEN gt.n<>1 OR gt.target_n<>1 OR jobs.n<>0 THEN 'REVIEW'
