@@ -186,14 +186,38 @@ public class CompanySheetDispatchGuard {
     record VerifiedSource(String media,String targetExternalId) {}
     String verifySource(Row r){return verifySourceTarget(r).media();}
     VerifiedSource verifySourceTarget(Row r){
+        return verifySourceTarget(r,false).orElseThrow(() -> conflict("SOURCE_CHANGED_OR_INVALID"));
+    }
+    // Only the unclaimed DRAFT dispatcher may interpret a complete Sheet row as a skip.
+    Optional<VerifiedSource> verifyDraftSourceTarget(Row r){
+        return verifySourceTarget(r,true);
+    }
+    private Optional<VerifiedSource> verifySourceTarget(Row r,boolean allowCompletedDraft){
         try {
             var grid=google.read(r.spreadsheet(),r.gid(),r.number(),google.token(r.workspace()));
             CompanySheetRows.validateHeader(grid.header());
             var source=CompanySheetRows.parse(r.number(),grid.row());
+            if(allowCompletedDraft && "THREADS".equals(r.platform())
+                    && source.reason()==CompanySheetRows.Reason.COMPLETED){
+                var completion=CompanySheetCompletedDraftRules.check(r.number(),r.fingerprint(),r.content(),grid.row(),
+                        grid.unsafePublishResultFormula(),grid.timeReady(),
+                        grid.timeMode()==CompanySheetWritebackGrid.TimeMode.COMPANY_FORMULA);
+                if(completion==CompanySheetCompletedDraftRules.Decision.SKIP) return Optional.empty();
+                org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                    "Company Sheet completed DRAFT requires review source={} row={} reason={}",r.source(),r.number(),completion);
+            }
             if("THREADS".equals(r.platform()) && source.reason()==CompanySheetRows.Reason.NOT_APPROVED) throw conflict("SOURCE_NOT_APPROVED");
-            if(source.reason()!=CompanySheetRows.Reason.ELIGIBLE || !r.fingerprint().equals(source.fingerprint())
-                || !r.content().equals(source.content()) || grid.unsafePublishResultFormula()
-                || ("THREADS".equals(r.platform()) && r.content().codePointCount(0,r.content().length())>500)) throw conflict("SOURCE_CHANGED_OR_INVALID");
+            boolean eligible=source.reason()==CompanySheetRows.Reason.ELIGIBLE;
+            boolean fingerprintMatches=r.fingerprint().equals(source.fingerprint());
+            boolean contentMatches=r.content().equals(source.content());
+            boolean unsafeFormula=grid.unsafePublishResultFormula();
+            boolean tooLong="THREADS".equals(r.platform()) && r.content().codePointCount(0,r.content().length())>500;
+            if(!eligible || !fingerprintMatches || !contentMatches || unsafeFormula || tooLong){
+                if("THREADS".equals(r.platform())) org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                    "Company Sheet source check rejected source={} row={} reason={} fingerprintMatches={} contentMatches={} unsafeFormula={} tooLong={}",
+                    r.source(),r.number(),source.reason(),fingerprintMatches,contentMatches,unsafeFormula,tooLong);
+                throw conflict("SOURCE_CHANGED_OR_INVALID");
+            }
             var stored=db.query("SELECT id,source_url,public_url,media_type FROM post_media WHERE post_id=? ORDER BY display_order,id",
                 (rs,n)->new Media(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getString(4)),r.post());
             if ("FACEBOOK_GROUP".equals(r.platform()) && !CompanySheetDraftRules.supportedGroupMedia(source))
@@ -208,7 +232,7 @@ public class CompanySheetDispatchGuard {
                 throw conflict("MEDIA_MAPPING_CHANGED");
             String target="THREADS".equals(r.platform()) && mapping.sheetMappingRequired(r.workspace())
                     ?mapping.requireTarget(r.workspace(),r.spreadsheet(),r.gid(),grid.row()):null;
-            return new VerifiedSource(ThreadsPublishingService.mediaSnapshot(media),target);
+            return Optional.of(new VerifiedSource(ThreadsPublishingService.mediaSnapshot(media),target));
         } catch(InterruptedException ex){Thread.currentThread().interrupt();throw conflict("GOOGLE_INTERRUPTED");}
         catch(IOException ex){throw conflict("GOOGLE_UNAVAILABLE");}
         catch(IllegalArgumentException ex){throw conflict("SOURCE_OR_MEDIA_INVALID");}

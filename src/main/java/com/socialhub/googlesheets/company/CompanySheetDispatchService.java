@@ -296,93 +296,108 @@ public class CompanySheetDispatchService implements DisposableBean {
             if(!s.scanReady()){state(s,CompanySheetDiagnostics.dispatchWait(s.discoveryState(),s.scanErrors(),s.scanLimit()),30);return;}
             if("FACEBOOK_GROUP".equals(s.platform())){state(s,group.run(s.workspace(),s.source()),60);return;}
             boolean threads="THREADS".equals(s.platform());
-            var rows=db.query("""
-                SELECT d.source_row_number,d.post_id,j.id,
-                    CASE WHEN d.post_id IS NULL THEN 'REVIEW'
-                         WHEN j.id IS NULL THEN 'DRAFT'
-                         WHEN j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL THEN 'MISSING_LINK'
-                         WHEN j.status='PUBLISHED' AND wb.state IN ('REVIEW','AUTH_REQUIRED') THEN 'WRITEBACK_REVIEW'
-                         WHEN j.status='PUBLISHED' THEN 'WAIT_WRITEBACK' ELSE j.status END,
-                    m.job_id IS NOT NULL AND m.job_id=j.id
-                FROM company_sheet_draft_rows d
-                LEFT JOIN publishing_jobs j ON j.post_id=d.post_id
-                LEFT JOIN company_sheet_dispatch_jobs m ON m.source_id=d.source_id AND m.source_row_number=d.source_row_number
-                LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number AND wb.job_id=j.id
-                WHERE d.source_id=? AND d.hold_reason IS NULL AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
-                ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
-                         d.source_row_number,j.id LIMIT 2
-                """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads);
-            if(rows.isEmpty()){
-                boolean held=Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows WHERE source_id=? AND hold_reason IS NOT NULL)",Boolean.class,s.source()));
-                state(s,held?"REVIEW_DUPLICATE_CONTENT":"IDLE",30);return;
-            }
-            Work work=rows.getFirst();
-            if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
-            if(work.job()!=null && !work.mapped()){state(s,"UNMANAGED_JOB_REVIEW",120);return;}
-            if("FACEBOOK_PAGE".equals(s.platform()) && "PROCESSING".equals(work.state()) && work.mapped()){
-                // A crash after claim is ambiguous; never retry. Lease + grace protects an in-flight request.
-                tx.executeWithoutResult(st->{
-                    if(db.update("""
-                        UPDATE publishing_jobs SET status='NEEDS_REVIEW',last_error='Company Fanpage lease expired; verify outcome',
-                            locked_until=NULL,next_retry_at=NULL
-                        WHERE id=? AND status='PROCESSING' AND attempt_count=1 AND locked_until<now()-interval '5 minutes'
-                          AND EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs WHERE job_id=?)
-                        """,work.job(),work.job())==1){
-                        db.update("""
-                            UPDATE publishing_attempts SET status='UNKNOWN',error_message='Company Fanpage lease expired; verify outcome',finished_at=now()
-                            WHERE publishing_job_id=? AND attempt_number=1 AND status='PROCESSING'
-                            """,work.job());
+            // A skip is local to this pass; re-read earlier completed rows on the next pass.
+            // Preserve existing-job priority and never rotate past a changed/ambiguous draft.
+            int afterCompletedRow=0;
+            while(true){
+                var rows=db.query("""
+                    SELECT d.source_row_number,d.post_id,j.id,
+                        CASE WHEN d.post_id IS NULL THEN 'REVIEW'
+                             WHEN j.id IS NULL THEN 'DRAFT'
+                             WHEN j.status='PUBLISHED' AND nullif(btrim(j.published_url),'') IS NULL THEN 'MISSING_LINK'
+                             WHEN j.status='PUBLISHED' AND wb.state IN ('REVIEW','AUTH_REQUIRED') THEN 'WRITEBACK_REVIEW'
+                             WHEN j.status='PUBLISHED' THEN 'WAIT_WRITEBACK' ELSE j.status END,
+                        m.job_id IS NOT NULL AND m.job_id=j.id
+                    FROM company_sheet_draft_rows d
+                    LEFT JOIN publishing_jobs j ON j.post_id=d.post_id
+                    LEFT JOIN company_sheet_dispatch_jobs m ON m.source_id=d.source_id AND m.source_row_number=d.source_row_number
+                    LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number AND wb.job_id=j.id
+                    WHERE d.source_id=? AND d.hold_reason IS NULL AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
+                    AND (NOT ? OR j.id IS NOT NULL OR d.post_id IS NULL OR d.source_row_number>?)
+                    ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
+                             d.source_row_number,j.id LIMIT 2
+                    """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,afterCompletedRow,threads);
+                if(rows.isEmpty()){
+                    boolean held=Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows WHERE source_id=? AND hold_reason IS NOT NULL)",Boolean.class,s.source()));
+                    state(s,held?"REVIEW_DUPLICATE_CONTENT":afterCompletedRow>0?"SHEET_COMPLETED_DRAFTS":"IDLE",30);return;
+                }
+                Work work=rows.getFirst();
+                if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
+                if(work.job()!=null && !work.mapped()){state(s,"UNMANAGED_JOB_REVIEW",120);return;}
+                if("FACEBOOK_PAGE".equals(s.platform()) && "PROCESSING".equals(work.state()) && work.mapped()){
+                    // A crash after claim is ambiguous; never retry. Lease + grace protects an in-flight request.
+                    tx.executeWithoutResult(st->{
+                        if(db.update("""
+                            UPDATE publishing_jobs SET status='NEEDS_REVIEW',last_error='Company Fanpage lease expired; verify outcome',
+                                locked_until=NULL,next_retry_at=NULL
+                            WHERE id=? AND status='PROCESSING' AND attempt_count=1 AND locked_until<now()-interval '5 minutes'
+                              AND EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs WHERE job_id=?)
+                            """,work.job(),work.job())==1){
+                            db.update("""
+                                UPDATE publishing_attempts SET status='UNKNOWN',error_message='Company Fanpage lease expired; verify outcome',finished_at=now()
+                                WHERE publishing_job_id=? AND attempt_number=1 AND status='PROCESSING'
+                                """,work.job());
+                        }
+                    });
+                    state(s,"WAIT_PROCESSING_OR_REVIEW",60);return;
+                }
+                if("FAILED".equals(work.state())){
+                    failureWriteback.mark(s.workspace(),s.source(),work.row(),work.job(),false);
+                    state(s,"REVIEW_FAILED",60);return;
+                }
+                if("PENDING".equals(work.state())){
+                    if(threads && Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM publishing_jobs WHERE id=? AND next_retry_at>now())",Boolean.class,work.job()))){
+                        state(s,"WAIT_ACCOUNT_OR_QUOTA",30);return;
                     }
-                });
-                state(s,"WAIT_PROCESSING_OR_REVIEW",60);return;
-            }
-            if("FAILED".equals(work.state())){
-                failureWriteback.mark(s.workspace(),s.source(),work.row(),work.job(),false);
-                state(s,"REVIEW_FAILED",60);return;
-            }
-            if("PENDING".equals(work.state())){
-                if(threads && Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM publishing_jobs WHERE id=? AND next_retry_at>now())",Boolean.class,work.job()))){
-                    state(s,"WAIT_ACCOUNT_OR_QUOTA",30);return;
+                    dispatch(s,work.job());return;
                 }
-                dispatch(s,work.job());return;
-            }
-            if("MISSING_LINK".equals(work.state())){
-                if(!"THREADS".equals(s.platform())){state(s,"REVIEW_MISSING_LINK",60);return;}
-                state(s,publisher.recoverCompanyPermalink(s.workspace(),work.job(),guard)?"WAIT_WRITEBACK":"REVIEW_MISSING_LINK",60);return;
-            }
-            if(!"DRAFT".equals(work.state())){state(s,work.state().equals("WAIT_WRITEBACK")?"WAIT_WRITEBACK":"REVIEW_"+work.state(),60);return;}
-            var draft=guard.draft(s.source(),work.row(),false);
-            CompanySheetDispatchGuard.VerifiedSource verified;
-            try { verified=guard.verifySourceTarget(draft); }
-            catch(ApiException error) {
-                if(threads && error.status==HttpStatus.CONFLICT && error.getMessage()!=null && Set.of("SOURCE_NOT_APPROVED","SOURCE_CHANGED_OR_INVALID",
-                        "ACCOUNT_KEY_MISSING","ACCOUNT_KEY_INVALID_OR_CONFLICT","ACCOUNT_KEY_NOT_FOUND","PAGE_ID_MISMATCH").contains(error.getMessage())) {
-                    // Strict order: retry this lowest eligible DRAFT rather than rotating past it.
-                    LoggerFactory.getLogger(getClass()).info("Company Sheet draft deferred source={} row={} reason={}",s.source(),work.row(),error.getMessage());
-                    state(s,error.getMessage(),15);return;
+                if("MISSING_LINK".equals(work.state())){
+                    if(!"THREADS".equals(s.platform())){state(s,"REVIEW_MISSING_LINK",60);return;}
+                    state(s,publisher.recoverCompanyPermalink(s.workspace(),work.job(),guard)?"WAIT_WRITEBACK":"REVIEW_MISSING_LINK",60);return;
                 }
-                throw error;
+                if(!"DRAFT".equals(work.state())){state(s,work.state().equals("WAIT_WRITEBACK")?"WAIT_WRITEBACK":"REVIEW_"+work.state(),60);return;}
+                var draft=guard.draft(s.source(),work.row(),false);
+                Optional<CompanySheetDispatchGuard.VerifiedSource> checked;
+                try { checked=threads?guard.verifyDraftSourceTarget(draft):Optional.of(guard.verifySourceTarget(draft)); }
+                catch(ApiException error) {
+                    if(threads && error.status==HttpStatus.CONFLICT && error.getMessage()!=null && Set.of("SOURCE_NOT_APPROVED","SOURCE_CHANGED_OR_INVALID",
+                            "ACCOUNT_KEY_MISSING","ACCOUNT_KEY_INVALID_OR_CONFLICT","ACCOUNT_KEY_NOT_FOUND","PAGE_ID_MISMATCH").contains(error.getMessage())) {
+                        // Strict order: retry this lowest eligible DRAFT rather than rotating past it.
+                        LoggerFactory.getLogger(getClass()).info("Company Sheet draft deferred source={} row={} reason={}",s.source(),work.row(),error.getMessage());
+                        state(s,error.getMessage(),15);return;
+                    }
+                    throw error;
+                }
+                if(checked.isEmpty()){
+                    // Recheck that it is still exactly the same unclaimed, authorized DRAFT.
+                    if(!guard.draft(s.source(),work.row(),false).equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
+                    if(work.row()<=afterCompletedRow) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
+                    afterCompletedRow=work.row();
+                    LoggerFactory.getLogger(getClass()).info("Company Sheet completed DRAFT skipped source={} row={}",s.source(),work.row());
+                    continue;
+                }
+                var verified=checked.get();
+                String media=verified.media();
+                var account=threads?choose(s.workspace(),verified.targetExternalId()):chooseFanpage(s.workspace());
+                if(account.isEmpty()){
+                    state(s,"WAIT_ACCOUNT_OR_QUOTA",60);return;
+                }
+                UUID a=account.get();
+                UUID job=Objects.requireNonNull(tx.execute(st->{
+                    var locked=guard.draft(s.source(),work.row(),true);
+                    if(!locked.equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
+                    // Create the READY/APPROVED Post with the existing approval history service.
+                    if(db.update("UPDATE posts SET status='READY' WHERE id=? AND workspace_id=? AND status='DRAFT' AND approval_status='NOT_SUBMITTED'",draft.post(),s.workspace())!=1)
+                        throw CompanySheetDispatchGuard.conflict("POST_CHANGED");
+                    approvals.submit(draft.post());approvals.approve(draft.post());
+                    UUID id=("THREADS".equals(s.platform())?jobs.createCompanyThreads(draft.post(),a,OffsetDateTime.now()):jobs.createCompanyFanpage(draft.post(),a,OffsetDateTime.now())).id();
+                    if(db.update("INSERT INTO company_sheet_dispatch_jobs(job_id,source_id,source_row_number,media_snapshot) VALUES(?,?,?,?)",id,s.source(),work.row(),media)!=1)
+                        throw CompanySheetDispatchGuard.conflict("MAPPING_FAILED");
+                    return id;
+                }));
+                // Commit job + source binding first. A crash before dispatch leaves a resumable PENDING job.
+                dispatch(s,job);return;
             }
-            String media=verified.media();
-            var account=threads?choose(s.workspace(),verified.targetExternalId()):chooseFanpage(s.workspace());
-            if(account.isEmpty()){
-                state(s,"WAIT_ACCOUNT_OR_QUOTA",60);return;
-            }
-            UUID a=account.get();
-            UUID job=Objects.requireNonNull(tx.execute(st->{
-                var locked=guard.draft(s.source(),work.row(),true);
-                if(!locked.equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
-                // Create the READY/APPROVED Post with the existing approval history service.
-                if(db.update("UPDATE posts SET status='READY' WHERE id=? AND workspace_id=? AND status='DRAFT' AND approval_status='NOT_SUBMITTED'",draft.post(),s.workspace())!=1)
-                    throw CompanySheetDispatchGuard.conflict("POST_CHANGED");
-                approvals.submit(draft.post());approvals.approve(draft.post());
-                UUID id=("THREADS".equals(s.platform())?jobs.createCompanyThreads(draft.post(),a,OffsetDateTime.now()):jobs.createCompanyFanpage(draft.post(),a,OffsetDateTime.now())).id();
-                if(db.update("INSERT INTO company_sheet_dispatch_jobs(job_id,source_id,source_row_number,media_snapshot) VALUES(?,?,?,?)",id,s.source(),work.row(),media)!=1)
-                    throw CompanySheetDispatchGuard.conflict("MAPPING_FAILED");
-                return id;
-            }));
-            // Commit job + source binding first. A crash before dispatch leaves a resumable PENDING job.
-            dispatch(s,job);
         }catch(ApiException e){
             String message=e.getMessage();
             String code=message!=null && message.matches("[A-Z_]{1,45}")?message:"CHECK_REQUIRED";
