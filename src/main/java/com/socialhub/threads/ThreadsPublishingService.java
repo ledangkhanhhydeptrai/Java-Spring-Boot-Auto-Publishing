@@ -396,7 +396,8 @@ public class ThreadsPublishingService {
                       AND p.status IN ('READY','SCHEDULED')
                       AND p.approval_status='APPROVED'
                       AND (
-                          (j.attempt_count=0
+                          (/* COMPANY_SAFE_RETRY */ FALSE)
+                          OR (j.attempt_count=0
                               AND j.external_post_id IS NULL
                               AND j.published_at IS NULL
                               AND j.published_url IS NULL)
@@ -454,6 +455,10 @@ public class ThreadsPublishingService {
             }
             if (sheetRunId == null) {
                 sql = sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs sj WHERE sj.job_id=j.id)");
+            }
+            if(company!=null) {
+                // Only this scoped claim accepts the durable machine proof. Legacy/manual entry points do not.
+                sql=sql.replace("/* COMPANY_SAFE_RETRY */ FALSE", CompanyThreadsRetryPolicy.CLAIM);
             }
             if(company==null) {
                 // Company posts must never escape their own dispatcher via a legacy/manual entry point.
@@ -562,19 +567,27 @@ public class ThreadsPublishingService {
                 ThreadsAccountHealth.rejected(db, claim.accountId(), api.httpStatus, api.code, api.subcode);
             }
             boolean safeFailure = isSafeSheetContainerFailure(sheetRunId != null, requestStarted, publishStarted, ex);
+            boolean companySafe = company != null && !publishStarted && (
+                    (ex instanceof ApiException api && api.status == HttpStatus.CONFLICT
+                            && "SOURCE_PAUSED_OR_NOT_READY".equals(api.getMessage()))
+                    || (requestStarted && isTransientContainerFailure(ex)));
+            boolean companyRetry = CompanyThreadsRetryPolicy.canRetry(company != null, publishStarted, companySafe, claim.attempt());
             log.error("[THREADS] Publishing failed. jobId={}, attempt={}, requestStarted={}, publishStarted={}",
                     claim.jobId(), claim.attempt(), requestStarted, publishStarted, ex);
-            String message = safeFailure
+            String message = companyRetry ? CompanyThreadsRetryPolicy.PROOF
+                    : companySafe ? "Company Threads pre-publish attempts exhausted; no publish request submitted."
+                    : safeFailure
                     ? SAFE_CONTAINER_FAILURE + "Container preparation timed out or returned HTTP 5xx; no publish request submitted. No automatic job retry."
                     : requestStarted ? "Threads result uncertain. Review Backend logs and Threads before any retry."
                     : "Threads validation failed before sending request";
-            String jobStatus = requestStarted && !safeFailure ? "NEEDS_REVIEW" : "FAILED";
-            String attemptStatus = requestStarted && !safeFailure ? "UNKNOWN" : "FAILED";
+            String jobStatus = companyRetry ? "PENDING" : requestStarted && !safeFailure && !companySafe ? "NEEDS_REVIEW" : "FAILED";
+            String attemptStatus = requestStarted && !safeFailure && !companySafe ? "UNKNOWN" : "FAILED";
             tx.executeWithoutResult(s -> {
                 int changed = db.update("""
-                        UPDATE publishing_jobs SET status=?,last_error=?,locked_until=NULL,next_retry_at=NULL
+                        UPDATE publishing_jobs SET status=?,last_error=?,locked_until=NULL,
+                            next_retry_at=CASE WHEN ? THEN now()+interval '5 minutes' ELSE NULL END
                         WHERE id=? AND status='PROCESSING' AND attempt_count=?
-                        """, jobStatus, message, claim.jobId(), claim.attempt());
+                        """, jobStatus, message, companyRetry, claim.jobId(), claim.attempt());
                 if (changed != 1) throw new IllegalStateException("Job state changed during failure handling; review required");
                 int attemptChanged = db.update("""
                         UPDATE publishing_attempts SET status=?,error_message=?,finished_at=NOW()

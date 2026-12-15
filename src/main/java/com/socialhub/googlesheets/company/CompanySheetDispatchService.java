@@ -40,8 +40,6 @@ public class CompanySheetDispatchService implements DisposableBean {
     private final TransactionTemplate tx;
     private final int cap;
     private final AtomicBoolean busy=new AtomicBoolean();
-    // Executor-local traversal hint only; all job identities, receipts and guards remain durable.
-    private final Map<UUID,Integer> draftCursors=new ConcurrentHashMap<>();
     private final CompanySheetScalePilot scalePilot;
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
     public CompanySheetDispatchService(JdbcTemplate db,AccessService access,CompanySheetDispatchGuard guard,
@@ -298,7 +296,6 @@ public class CompanySheetDispatchService implements DisposableBean {
             if(!s.scanReady()){state(s,CompanySheetDiagnostics.dispatchWait(s.discoveryState(),s.scanErrors(),s.scanLimit()),30);return;}
             if("FACEBOOK_GROUP".equals(s.platform())){state(s,group.run(s.workspace(),s.source()),60);return;}
             boolean threads="THREADS".equals(s.platform());
-            int cursor=draftCursors.getOrDefault(s.source(),1);
             var rows=db.query("""
                 SELECT d.source_row_number,d.post_id,j.id,
                     CASE WHEN d.post_id IS NULL THEN 'REVIEW'
@@ -313,11 +310,9 @@ public class CompanySheetDispatchService implements DisposableBean {
                 LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number AND wb.job_id=j.id
                 WHERE d.source_id=? AND d.hold_reason IS NULL AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
                 ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
-                         CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL AND d.source_row_number<=? THEN 1 ELSE 0 END,
                          d.source_row_number,j.id LIMIT 2
-                """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,threads,cursor);
+                """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads);
             if(rows.isEmpty()){
-                draftCursors.remove(s.source());
                 boolean held=Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows WHERE source_id=? AND hold_reason IS NOT NULL)",Boolean.class,s.source()));
                 state(s,held?"REVIEW_DUPLICATE_CONTENT":"IDLE",30);return;
             }
@@ -346,6 +341,9 @@ public class CompanySheetDispatchService implements DisposableBean {
                 state(s,"REVIEW_FAILED",60);return;
             }
             if("PENDING".equals(work.state())){
+                if(threads && Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM publishing_jobs WHERE id=? AND next_retry_at>now())",Boolean.class,work.job()))){
+                    state(s,"WAIT_ACCOUNT_OR_QUOTA",30);return;
+                }
                 dispatch(s,work.job());return;
             }
             if("MISSING_LINK".equals(work.state())){
@@ -359,8 +357,7 @@ public class CompanySheetDispatchService implements DisposableBean {
             catch(ApiException error) {
                 if(threads && error.status==HttpStatus.CONFLICT && error.getMessage()!=null && Set.of("SOURCE_NOT_APPROVED","SOURCE_CHANGED_OR_INVALID",
                         "ACCOUNT_KEY_MISSING","ACCOUNT_KEY_INVALID_OR_CONFLICT","ACCOUNT_KEY_NOT_FOUND","PAGE_ID_MISMATCH").contains(error.getMessage())) {
-                    // Only an unclaimed DRAFT can be deferred. Existing jobs are never skipped or reassigned.
-                    draftCursors.put(s.source(),work.row());
+                    // Strict order: retry this lowest eligible DRAFT rather than rotating past it.
                     LoggerFactory.getLogger(getClass()).info("Company Sheet draft deferred source={} row={} reason={}",s.source(),work.row(),error.getMessage());
                     state(s,error.getMessage(),15);return;
                 }
@@ -369,7 +366,6 @@ public class CompanySheetDispatchService implements DisposableBean {
             String media=verified.media();
             var account=threads?choose(s.workspace(),verified.targetExternalId()):chooseFanpage(s.workspace());
             if(account.isEmpty()){
-                if(threads && verified.targetExternalId()!=null) draftCursors.put(s.source(),work.row());
                 state(s,"WAIT_ACCOUNT_OR_QUOTA",60);return;
             }
             UUID a=account.get();
@@ -385,7 +381,6 @@ public class CompanySheetDispatchService implements DisposableBean {
                     throw CompanySheetDispatchGuard.conflict("MAPPING_FAILED");
                 return id;
             }));
-            if(threads) draftCursors.put(s.source(),work.row());
             // Commit job + source binding first. A crash before dispatch leaves a resumable PENDING job.
             dispatch(s,job);
         }catch(ApiException e){

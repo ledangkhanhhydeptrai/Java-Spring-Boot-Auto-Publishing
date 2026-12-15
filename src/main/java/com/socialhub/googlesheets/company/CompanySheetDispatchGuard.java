@@ -3,6 +3,7 @@ package com.socialhub.googlesheets.company;
 import com.socialhub.common.ApiException;
 import com.socialhub.security.AccessService;
 import com.socialhub.threads.ThreadsPublishingService;
+import com.socialhub.threads.CompanyThreadsRetryPolicy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -120,6 +121,8 @@ public class CompanySheetDispatchGuard {
               AND NOT EXISTS(SELECT 1 FROM campaign_jobs c WHERE c.publishing_job_id=j.id)
               AND NOT EXISTS(SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id)
               AND ((j.status='PENDING' AND j.attempt_count=0) OR (j.status='PROCESSING' AND j.attempt_count=1)
+                OR (a.platform='THREADS' AND (""" + CompanyThreadsRetryPolicy.GUARD + """
+                    ))
                 OR (a.platform='THREADS'
                     AND ((j.status='PENDING' AND j.attempt_count BETWEEN 1 AND 2)
                       OR (j.status='PROCESSING' AND j.attempt_count BETWEEN 2 AND 3))
