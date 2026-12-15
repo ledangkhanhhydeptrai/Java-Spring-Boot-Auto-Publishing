@@ -296,9 +296,9 @@ public class CompanySheetDispatchService implements DisposableBean {
             if(!s.scanReady()){state(s,CompanySheetDiagnostics.dispatchWait(s.discoveryState(),s.scanErrors(),s.scanLimit()),30);return;}
             if("FACEBOOK_GROUP".equals(s.platform())){state(s,group.run(s.workspace(),s.source()),60);return;}
             boolean threads="THREADS".equals(s.platform());
-            // A skip is local to this pass; re-read earlier completed rows on the next pass.
-            // Preserve existing-job priority and never rotate past a changed/ambiguous draft.
-            int afterCompletedRow=0;
+            // A skip is local to this pass; re-read earlier non-publishable rows on the next pass.
+            // Preserve existing-job priority and never rotate past a changed eligible draft.
+            int afterSkippedRow=0;
             while(true){
                 var rows=db.query("""
                     SELECT d.source_row_number,d.post_id,j.id,
@@ -316,10 +316,10 @@ public class CompanySheetDispatchService implements DisposableBean {
                     AND (NOT ? OR j.id IS NOT NULL OR d.post_id IS NULL OR d.source_row_number>?)
                     ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
                              d.source_row_number,j.id LIMIT 2
-                    """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,afterCompletedRow,threads);
+                    """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,afterSkippedRow,threads);
                 if(rows.isEmpty()){
                     boolean held=Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows WHERE source_id=? AND hold_reason IS NOT NULL)",Boolean.class,s.source()));
-                    state(s,held?"REVIEW_DUPLICATE_CONTENT":afterCompletedRow>0?"SHEET_COMPLETED_DRAFTS":"IDLE",30);return;
+                    state(s,held?"REVIEW_DUPLICATE_CONTENT":afterSkippedRow>0?"SHEET_COMPLETED_DRAFTS":"IDLE",30);return;
                 }
                 Work work=rows.getFirst();
                 if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
@@ -362,7 +362,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                 catch(ApiException error) {
                     if(threads && error.status==HttpStatus.CONFLICT && error.getMessage()!=null && Set.of("SOURCE_NOT_APPROVED","SOURCE_CHANGED_OR_INVALID",
                             "ACCOUNT_KEY_MISSING","ACCOUNT_KEY_INVALID_OR_CONFLICT","ACCOUNT_KEY_NOT_FOUND","PAGE_ID_MISMATCH").contains(error.getMessage())) {
-                        // Strict order: retry this lowest eligible DRAFT rather than rotating past it.
+                        // Strict order: changed/invalid eligible drafts and account errors still block.
                         LoggerFactory.getLogger(getClass()).info("Company Sheet draft deferred source={} row={} reason={}",s.source(),work.row(),error.getMessage());
                         state(s,error.getMessage(),15);return;
                     }
@@ -371,9 +371,9 @@ public class CompanySheetDispatchService implements DisposableBean {
                 if(checked.isEmpty()){
                     // Recheck that it is still exactly the same unclaimed, authorized DRAFT.
                     if(!guard.draft(s.source(),work.row(),false).equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
-                    if(work.row()<=afterCompletedRow) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
-                    afterCompletedRow=work.row();
-                    LoggerFactory.getLogger(getClass()).info("Company Sheet completed DRAFT skipped source={} row={}",s.source(),work.row());
+                    if(work.row()<=afterSkippedRow) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
+                    afterSkippedRow=work.row();
+                    LoggerFactory.getLogger(getClass()).info("Company Sheet non-publishable DRAFT skipped source={} row={}",s.source(),work.row());
                     continue;
                 }
                 var verified=checked.get();

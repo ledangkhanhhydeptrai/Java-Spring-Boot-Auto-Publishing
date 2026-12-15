@@ -188,7 +188,7 @@ public class CompanySheetDispatchGuard {
     VerifiedSource verifySourceTarget(Row r){
         return verifySourceTarget(r,false).orElseThrow(() -> conflict("SOURCE_CHANGED_OR_INVALID"));
     }
-    // Only the unclaimed DRAFT dispatcher may interpret a complete Sheet row as a skip.
+    // Only the unclaimed DRAFT dispatcher may skip a non-publishable Sheet row.
     Optional<VerifiedSource> verifyDraftSourceTarget(Row r){
         return verifySourceTarget(r,true);
     }
@@ -198,13 +198,22 @@ public class CompanySheetDispatchGuard {
             CompanySheetRows.validateHeader(grid.header());
             var source=CompanySheetRows.parse(r.number(),grid.row());
             if(allowCompletedDraft && "THREADS".equals(r.platform())
-                    && source.reason()==CompanySheetRows.Reason.COMPLETED){
-                var completion=CompanySheetCompletedDraftRules.check(r.number(),r.fingerprint(),r.content(),grid.row(),
-                        grid.unsafePublishResultFormula(),grid.timeReady(),
-                        grid.timeMode()==CompanySheetWritebackGrid.TimeMode.COMPANY_FORMULA);
-                if(completion==CompanySheetCompletedDraftRules.Decision.SKIP) return Optional.empty();
+                    && CompanySheetCompletedDraftRules.skipWithoutPublishing(source.reason())){
+                if(source.reason()==CompanySheetRows.Reason.COMPLETED){
+                    var completion=CompanySheetCompletedDraftRules.check(r.number(),r.fingerprint(),r.content(),grid.row(),
+                            grid.unsafePublishResultFormula(),grid.timeReady(),
+                            grid.timeMode()==CompanySheetWritebackGrid.TimeMode.COMPANY_FORMULA);
+                    if(completion!=CompanySheetCompletedDraftRules.Decision.SKIP)
+                        org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                            "Company Sheet completed DRAFT requires review source={} row={} reason={} action=SKIP_NO_PUBLISH",
+                            r.source(),r.number(),completion);
+                }
                 org.slf4j.LoggerFactory.getLogger(getClass()).info(
-                    "Company Sheet completed DRAFT requires review source={} row={} reason={}",r.source(),r.number(),completion);
+                    "Company Sheet non-publishable DRAFT source={} row={} reason={} action=SKIP_NO_PUBLISH",
+                    r.source(),r.number(),source.reason());
+                // No approval to publish this row. This is not a verified
+                // receipt: do not change DB, G/L/M, or any existing job.
+                return Optional.empty();
             }
             if("THREADS".equals(r.platform()) && source.reason()==CompanySheetRows.Reason.NOT_APPROVED) throw conflict("SOURCE_NOT_APPROVED");
             boolean eligible=source.reason()==CompanySheetRows.Reason.ELIGIBLE;

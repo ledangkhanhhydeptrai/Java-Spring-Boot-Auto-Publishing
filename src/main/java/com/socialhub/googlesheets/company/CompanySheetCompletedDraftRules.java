@@ -17,6 +17,19 @@ final class CompanySheetCompletedDraftRules {
 
     enum Decision { SKIP, INVALID_INPUT, UNSAFE_FORMULA, NOT_COMPLETED, INVALID_LINK, INVALID_TIME, IDENTITY_CHANGED }
 
+    /**
+     * Eligibility to publish and proof of a receipt are distinct. This is only
+     * a read-only selection rule for an unclaimed Threads DRAFT. A non-eligible
+     * row can be revisited next cycle, but must not block the next eligible row.
+     * Never use this to mark a receipt written or to resume an existing job.
+     */
+    static boolean skipWithoutPublishing(CompanySheetRows.Reason reason) {
+        return switch (reason) {
+            case COMPLETED, EXISTING_LINK, NOT_APPROVED, EXISTING_PUBLISH_TIME -> true;
+            default -> false;
+        };
+    }
+
     static Decision check(int row, String fingerprint, String content, List<String> cells,
                         boolean unsafeFormula, boolean numericTimeReady, boolean formulaTime) {
         if (row < 2 || fingerprint == null || content == null || cells == null || cells.size() < 13)
