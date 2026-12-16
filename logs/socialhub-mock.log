@@ -1,18 +1,18 @@
-2026-12-07 10:50:19.316 INFO  [main] c.s.e.ExcelImportRollbackTest - Starting ExcelImportRollbackTest using Java 25.0.2 with PID 17984 (started by Khanhhy in D:\vox-social-media\SocialHub_Automation_2K_Phase1_SafePatch\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend)
-2026-12-07 10:50:19.325 INFO  [main] c.s.e.ExcelImportRollbackTest - The following 1 profile is active: "test"
-2026-12-07 10:50:31.452 INFO  [main] o.s.d.r.c.RepositoryConfigurationDelegate - Bootstrapping Spring Data JPA repositories in DEFAULT mode.
-2026-12-07 10:50:31.812 INFO  [main] o.s.d.r.c.RepositoryConfigurationDelegate - Finished Spring Data repository scanning in 349 ms. Found 16 JPA repository interfaces.
-2026-12-07 10:50:33.090 INFO  [main] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Starting...
-2026-12-07 10:50:34.444 WARN  [main] o.s.w.c.s.GenericWebApplicationContext - Exception encountered during context initialization - cancelling refresh attempt: org.springframework.beans.factory.BeanCreationException: Error creating bean with name 'entityManagerFactory' defined in class path resource [org/springframework/boot/hibernate/autoconfigure/HibernateJpaConfiguration.class]: Failed to initialize dependency 'flywayInitializer' of LoadTimeWeaverAware bean 'entityManagerFactory': Error creating bean with name 'flywayInitializer' defined in class path resource [org/springframework/boot/flyway/autoconfigure/FlywayAutoConfiguration$FlywayConfiguration.class]: Unable to obtain connection from database: FATAL: password authentication failed for user "postgres"
+2026-12-15 16:07:13.997 INFO  [main] c.s.e.ExcelImportRollbackTest - Starting ExcelImportRollbackTest using Java 25.0.2 with PID 34500 (started by Khanhhy in D:\vox-social-media\SocialHub_Automation_2K_Phase1_SafePatch\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend-Threads-AutoPublishing-v1\SocialHub-Backend)
+2026-12-15 16:07:14.008 INFO  [main] c.s.e.ExcelImportRollbackTest - The following 1 profile is active: "test"
+2026-12-15 16:07:35.896 INFO  [main] o.s.d.r.c.RepositoryConfigurationDelegate - Bootstrapping Spring Data JPA repositories in DEFAULT mode.
+2026-12-15 16:07:36.200 INFO  [main] o.s.d.r.c.RepositoryConfigurationDelegate - Finished Spring Data repository scanning in 290 ms. Found 16 JPA repository interfaces.
+2026-12-15 16:07:38.201 INFO  [main] com.zaxxer.hikari.HikariDataSource - HikariPool-1 - Starting...
+2026-12-15 16:07:39.551 WARN  [main] o.s.w.c.s.GenericWebApplicationContext - Exception encountered during context initialization - cancelling refresh attempt: org.springframework.beans.factory.BeanCreationException: Error creating bean with name 'entityManagerFactory' defined in class path resource [org/springframework/boot/hibernate/autoconfigure/HibernateJpaConfiguration.class]: Failed to initialize dependency 'flywayInitializer' of LoadTimeWeaverAware bean 'entityManagerFactory': Error creating bean with name 'flywayInitializer' defined in class path resource [org/springframework/boot/flyway/autoconfigure/FlywayAutoConfiguration$FlywayConfiguration.class]: Unable to obtain connection from database: FATAL: password authentication failed for user "postgres"
 ----------------------------------------------------------------------------------------------------
 SQL State  : 28P01
 Error Code : 0
 Message    : FATAL: password authentication failed for user "postgres"
 
-2026-12-07 10:50:34.464 INFO  [main] o.s.b.a.l.ConditionEvaluationReportLogger - 
+2026-12-15 16:07:39.579 INFO  [main] o.s.b.a.l.ConditionEvaluationReportLogger - 
 
 Error starting ApplicationContext. To display the condition evaluation report re-run your application with 'debug' enabled.
-2026-12-07 10:50:34.489 ERROR [main] o.s.boot.SpringApplication - Application run failed
+2026-12-15 16:07:39.607 ERROR [main] o.s.boot.SpringApplication - Application run failed
 org.springframework.beans.factory.BeanCreationException: Error creating bean with name 'entityManagerFactory' defined in class path resource [org/springframework/boot/hibernate/autoconfigure/HibernateJpaConfiguration.class]: Failed to initialize dependency 'flywayInitializer' of LoadTimeWeaverAware bean 'entityManagerFactory': Error creating bean with name 'flywayInitializer' defined in class path resource [org/springframework/boot/flyway/autoconfigure/FlywayAutoConfiguration$FlywayConfiguration.class]: Unable to obtain connection from database: FATAL: password authentication failed for user "postgres"
 ----------------------------------------------------------------------------------------------------
 SQL State  : 28P01
@@ -168,8 +168,8 @@ Caused by: org.postgresql.util.PSQLException: FATAL: password authentication fai
 	at com.zaxxer.hikari.HikariDataSource.getConnection(HikariDataSource.java:111)
 	at org.flywaydb.core.internal.jdbc.JdbcUtils.openConnection(JdbcUtils.java:73)
 	... 115 common frames omitted
-2026-12-07 10:50:34.496 WARN  [main] o.s.test.context.TestContextManager - Caught exception while allowing TestExecutionListener [org.springframework.test.context.web.ServletTestExecutionListener] to prepare test instance [com.socialhub.excelimport.ExcelImportRollbackTest@71904ea8]
-java.lang.IllegalStateException: Failed to load ApplicationContext for [WebMergedContextConfiguration@35cc5b75 testClass = com.socialhub.excelimport.ExcelImportRollbackTest, locations = [], classes = [com.socialhub.SocialHubApplication], contextInitializerClasses = [], activeProfiles = ["test"], propertySourceDescriptors = [], propertySourceProperties = ["app.publisher-enabled=false", "app.facebook.publishing-mode=MOCK", "app.facebook.bulk-enabled=false", "app.facebook.multi-job-enabled=false", "app.threads.publisher-enabled=false", "app.meta.base-url=http://127.0.0.1:9090", "org.springframework.boot.test.context.SpringBootTestContextBootstrapper=true"], contextCustomizers = [org.springframework.boot.test.context.PropertyMappingContextCustomizer@0, org.springframework.boot.test.context.filter.ExcludeFilterContextCustomizer@46cf8c07, org.springframework.boot.test.json.DuplicateJsonObjectContextCustomizerFactory$DuplicateJsonObjectContextCustomizer@5da6b13d, org.springframework.boot.test.autoconfigure.OnFailureConditionReportContextCustomizerFactory$OnFailureConditionReportContextCustomizer@71bb8b34, org.springframework.test.context.bean.override.BeanOverrideContextCustomizer@9b34dd90, org.springframework.test.context.support.DynamicPropertiesContextCustomizer@0, org.springframework.boot.web.server.context.SpringBootTestRandomPortContextCustomizer@3855d9b2, org.springframework.boot.test.context.SpringBootTestAnnotation@cb30f7b1], resourceBasePath = "src/main/webapp", contextLoader = org.springframework.boot.test.context.SpringBootContextLoader, parent = null]
+2026-12-15 16:07:39.616 WARN  [main] o.s.test.context.TestContextManager - Caught exception while allowing TestExecutionListener [org.springframework.test.context.web.ServletTestExecutionListener] to prepare test instance [com.socialhub.excelimport.ExcelImportRollbackTest@7902a4d7]
+java.lang.IllegalStateException: Failed to load ApplicationContext for [WebMergedContextConfiguration@673ce246 testClass = com.socialhub.excelimport.ExcelImportRollbackTest, locations = [], classes = [com.socialhub.SocialHubApplication], contextInitializerClasses = [], activeProfiles = ["test"], propertySourceDescriptors = [], propertySourceProperties = ["app.publisher-enabled=false", "app.facebook.publishing-mode=MOCK", "app.facebook.bulk-enabled=false", "app.facebook.multi-job-enabled=false", "app.threads.publisher-enabled=false", "app.meta.base-url=http://127.0.0.1:9090", "org.springframework.boot.test.context.SpringBootTestContextBootstrapper=true"], contextCustomizers = [org.springframework.boot.test.context.PropertyMappingContextCustomizer@0, org.springframework.boot.test.context.filter.ExcludeFilterContextCustomizer@1d17423f, org.springframework.boot.test.json.DuplicateJsonObjectContextCustomizerFactory$DuplicateJsonObjectContextCustomizer@6eede35e, org.springframework.boot.test.autoconfigure.OnFailureConditionReportContextCustomizerFactory$OnFailureConditionReportContextCustomizer@66a82a13, org.springframework.test.context.bean.override.BeanOverrideContextCustomizer@f96958b6, org.springframework.test.context.support.DynamicPropertiesContextCustomizer@0, org.springframework.boot.web.server.context.SpringBootTestRandomPortContextCustomizer@6b9697ae, org.springframework.boot.test.context.SpringBootTestAnnotation@cb30f7b1], resourceBasePath = "src/main/webapp", contextLoader = org.springframework.boot.test.context.SpringBootContextLoader, parent = null]
 	at org.springframework.test.context.cache.DefaultCacheAwareContextLoaderDelegate.lambda$loadContext$0(DefaultCacheAwareContextLoaderDelegate.java:195)
 	at org.springframework.test.context.cache.DefaultContextCache.put(DefaultContextCache.java:214)
 	at org.springframework.test.context.cache.DefaultCacheAwareContextLoaderDelegate.loadContext(DefaultCacheAwareContextLoaderDelegate.java:160)
@@ -327,12 +327,25 @@ Caused by: org.postgresql.util.PSQLException: FATAL: password authentication fai
 	at com.zaxxer.hikari.HikariDataSource.getConnection(HikariDataSource.java:111)
 	at org.flywaydb.core.internal.jdbc.JdbcUtils.openConnection(JdbcUtils.java:73)
 	... 115 common frames omitted
-2026-12-07 10:50:35.506 INFO  [main] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=MOCK | bulkEnabled=false | automationLiveEnabled=false
-2026-12-07 10:50:35.506 INFO  [main] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
-2026-12-07 10:50:35.507 INFO  [main] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
-2026-12-07 10:50:35.512 INFO  [main] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=MOCK | bulkEnabled=false | automationLiveEnabled=false
-2026-12-07 10:50:35.513 INFO  [main] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
-2026-12-07 10:50:35.513 INFO  [main] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
-2026-12-07 10:50:35.520 INFO  [main] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=MOCK | bulkEnabled=false | automationLiveEnabled=false
-2026-12-07 10:50:35.520 INFO  [main] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
-2026-12-07 10:50:35.520 INFO  [main] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-12-15 16:07:42.624 WARN  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media failed source=ed271aba-2fa0-42f6-a3f3-1468d3f10f26 row=127 column=P stage=CONVERT http=409
+2026-12-15 16:07:42.633 WARN  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media row deferred source=b48d7cc9-2ce9-44db-8363-1b4f342cf7b7 row=127 column=P stage=RESTORE http=409 reason=MEDIA_COUNT_MISMATCH
+2026-12-15 16:07:42.633 INFO  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media preparation source=b48d7cc9-2ce9-44db-8363-1b4f342cf7b7 selected=1 deferred=1 ready=0
+2026-12-15 16:07:42.717 WARN  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media row deferred source=e81951db-f43f-4567-ac86-304d29ad3759 row=127 column=P stage=RESTORE http=409 reason=MEDIA_TYPE_MISMATCH
+2026-12-15 16:07:42.719 WARN  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media row deferred source=e81951db-f43f-4567-ac86-304d29ad3759 row=128 column=P stage=RESTORE http=409 reason=MEDIA_TYPE_MISMATCH
+2026-12-15 16:07:42.724 INFO  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media preparation source=e81951db-f43f-4567-ac86-304d29ad3759 selected=5 deferred=2 ready=3
+2026-12-15 16:07:42.756 WARN  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media failed source=42aca633-7c44-40ce-b307-68a58bf59126 row=127 column=P stage=RESTORE http=409
+2026-12-15 16:07:42.757 WARN  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media failed source=42aca633-7c44-40ce-b307-68a58bf59126 row=127 column=P stage=RESTORE http=403
+2026-12-15 16:07:42.759 WARN  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media failed source=42aca633-7c44-40ce-b307-68a58bf59126 row=127 column=P stage=RESTORE http=401
+2026-12-15 16:07:42.761 WARN  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media failed source=42aca633-7c44-40ce-b307-68a58bf59126 row=127 column=P stage=RESTORE http=429
+2026-12-15 16:07:42.763 WARN  [main] c.s.g.c.CompanySheetDraftService - Company Sheet media failed source=42aca633-7c44-40ce-b307-68a58bf59126 row=127 column=P stage=RESTORE http=503
+2026-12-15 16:07:44.739 INFO  [main] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=MOCK | bulkEnabled=false | automationLiveEnabled=false
+2026-12-15 16:07:44.739 INFO  [main] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-12-15 16:07:44.740 INFO  [main] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-12-15 16:07:44.742 INFO  [main] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=MOCK | bulkEnabled=false | automationLiveEnabled=false
+2026-12-15 16:07:44.742 INFO  [main] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-12-15 16:07:44.742 INFO  [main] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-12-15 16:07:44.745 INFO  [main] c.s.p.s.implement.PublisherScheduler - [SCHEDULER] tick | facebookEnabled=false | threadsEnabled=false | mode=MOCK | bulkEnabled=false | automationLiveEnabled=false
+2026-12-15 16:07:44.747 INFO  [main] c.s.p.s.implement.PublisherScheduler - [FACEBOOK] Publisher disabled
+2026-12-15 16:07:44.747 INFO  [main] c.s.p.s.implement.PublisherScheduler - [THREADS] Publisher disabled
+2026-12-15 16:07:46.187 WARN  [main] c.s.threads.ThreadsAccountHealth - [THREADS HEALTH] alert storage failed accountId=9eb85228-0a79-4b77-95cd-bcbf69e74c31 type=IllegalStateException
+2026-12-15 16:07:46.188 WARN  [main] c.s.threads.ThreadsAccountHealth - [THREADS HEALTH] recovery storage failed accountId=9eb85228-0a79-4b77-95cd-bcbf69e74c31 type=IllegalStateException

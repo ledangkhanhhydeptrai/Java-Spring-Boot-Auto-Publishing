@@ -64,14 +64,7 @@ final class CompanySheetTimeBackfill {
             String link=before.row().get(11).strip();
             String path=URI.create(link).getRawPath();
             String user=path.substring(2,path.indexOf("/post/"));
-            var accounts=db.query("""
-                SELECT a.id,a.external_account_id,a.access_token_encrypted FROM social_accounts a
-                WHERE a.workspace_id=? AND a.platform='THREADS' AND a.status='CONNECTED'
-                  AND lower(btrim(a.display_name))=lower(?) AND a.token_expires_at>now()
-                  AND a.external_account_id ~ '^[0-9]+$' AND a.access_token_encrypted IS NOT NULL
-                  AND NOT EXISTS (SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
-                        AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')) LIMIT 2
-                """,(rs,n)->new Account(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3)),r.workspace(),user);
+            var accounts=historyAccounts(r.workspace(),user);
             if(accounts.size()!=1) return review(r,"ACCOUNT_UNAVAILABLE_OR_AMBIGUOUS");
             var account=accounts.getFirst();
             var timestamp=lookup(account,path,r.content());
@@ -112,6 +105,28 @@ final class CompanySheetTimeBackfill {
                 grid.unsafePublishResultFormula(),false,false)==CompanySheetCompletedDraftRules.Decision.INVALID_TIME;
     }
 
+    record HistoryTime(String state,String time){}
+    private List<Account> historyAccounts(UUID workspace,String user){
+        return db.query("""
+                SELECT a.id,a.external_account_id,a.access_token_encrypted FROM social_accounts a
+                WHERE a.workspace_id=? AND a.platform='THREADS' AND a.status='CONNECTED'
+                  AND lower(btrim(a.display_name))=lower(?) AND a.token_expires_at>now()
+                  AND a.external_account_id ~ '^[0-9]+$' AND a.access_token_encrypted IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                        AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')) LIMIT 2
+                """,(rs,n)->new Account(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3)),workspace,user);
+    }
+    HistoryTime history(UUID workspace,String path,String content)throws Exception{
+        if(!enabled)return new HistoryTime("DISABLED",null);
+        String user=path.substring(2,path.indexOf("/post/"));
+        var accounts=historyAccounts(workspace,user);
+        if(accounts.size()!=1)return new HistoryTime("ACCOUNT",null);
+        try{
+            var at=lookup(accounts.getFirst(),path,content);
+            return at.isPresent()?new HistoryTime("READY",VN.format(at.get())):new HistoryTime("NO_MATCH",null);
+        }catch(InterruptedException e){throw e;}
+        catch(Exception e){return new HistoryTime("PROVIDER",null);}
+    }
     private static final class Account {
         final UUID id;
         final String external,encrypted;
