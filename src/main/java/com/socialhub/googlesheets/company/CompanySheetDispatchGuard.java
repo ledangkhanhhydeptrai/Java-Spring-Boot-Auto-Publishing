@@ -186,13 +186,16 @@ public class CompanySheetDispatchGuard {
     record VerifiedSource(String media,String targetExternalId) {}
     String verifySource(Row r){return verifySourceTarget(r).media();}
     VerifiedSource verifySourceTarget(Row r){
-        return verifySourceTarget(r,false).orElseThrow(() -> conflict("SOURCE_CHANGED_OR_INVALID"));
+        return verifySourceTarget(r,false, ignored -> {}).orElseThrow(() -> conflict("SOURCE_CHANGED_OR_INVALID"));
     }
     // Only the unclaimed DRAFT dispatcher may skip a non-publishable Sheet row.
     Optional<VerifiedSource> verifyDraftSourceTarget(Row r){
-        return verifySourceTarget(r,true);
+        return verifyDraftSourceTarget(r, ignored -> {});
     }
-    private Optional<VerifiedSource> verifySourceTarget(Row r,boolean allowCompletedDraft){
+    Optional<VerifiedSource> verifyDraftSourceTarget(Row r, java.util.function.Consumer<CompanySheetCompletedDraftRules.Decision> result){
+        return verifySourceTarget(r,true,result);
+    }
+    private Optional<VerifiedSource> verifySourceTarget(Row r,boolean allowCompletedDraft, java.util.function.Consumer<CompanySheetCompletedDraftRules.Decision> result){
         try {
             var grid=google.read(r.spreadsheet(),r.gid(),r.number(),google.token(r.workspace()));
             CompanySheetRows.validateHeader(grid.header());
@@ -203,6 +206,7 @@ public class CompanySheetDispatchGuard {
                     var completion=CompanySheetCompletedDraftRules.check(r.number(),r.fingerprint(),r.content(),grid.row(),
                             grid.unsafePublishResultFormula(),grid.timeReady(),
                             grid.timeMode()==CompanySheetWritebackGrid.TimeMode.COMPANY_FORMULA);
+                    result.accept(completion);
                     if(completion!=CompanySheetCompletedDraftRules.Decision.SKIP)
                         org.slf4j.LoggerFactory.getLogger(getClass()).info(
                             "Company Sheet completed DRAFT requires review source={} row={} reason={} action=SKIP_NO_PUBLISH",

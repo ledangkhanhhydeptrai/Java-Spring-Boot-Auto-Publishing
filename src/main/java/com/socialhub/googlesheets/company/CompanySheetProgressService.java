@@ -15,7 +15,7 @@ public class CompanySheetProgressService {
     public CompanySheetProgressService(JdbcTemplate db,AccessService access) { this.db=db;this.access=access; }
     public record Source(UUID sourceId,String brand,String gid,int priority,boolean desiredEnabled,
                          boolean discoveryEnabled,String discoveryState,int nextScanRow,OffsetDateTime lastScanAt,
-                         long importedRows,long drafts,long pending,long processing,long published,
+                         long importedRows,long drafts,long sheetCompleted,List<Integer> timeReviewRows,long pending,long processing,long published,
                          long failed,long review,String targetPlatform,boolean dispatchIntegrated,boolean writebackIntegrated) {}
     public record Account(UUID accountId,String displayName,String status,long jobs,long pending,
                           long processing,long published,long failed,long review,String platform) {}
@@ -30,6 +30,8 @@ public class CompanySheetProgressService {
         var sources=db.query("""
             WITH row_state AS (
                 SELECT d.source_id,d.source_row_number,
+                    CASE WHEN s.target_platform='THREADS' AND wb.job_id IS NULL AND gt.n=0
+                         THEN d.source_row_number::text || ':' || d.post_id::text || ':' || d.fingerprint END AS candidate,
                     CASE
                     WHEN p.id IS NULL OR d.hold_reason IS NOT NULL THEN 'REVIEW'
                     WHEN s.target_platform='FACEBOOK_GROUP' THEN CASE
@@ -87,6 +89,7 @@ public class CompanySheetProgressService {
             ), totals AS (
                 SELECT source_id,count(*) total,
                     count(*) FILTER (WHERE state='DRAFT') drafts,
+                    string_agg(candidate,',' ORDER BY source_row_number) FILTER (WHERE state='DRAFT') candidates,
                     count(*) FILTER (WHERE state='PENDING') pending,
                     count(*) FILTER (WHERE state='PROCESSING') processing,
                     count(*) FILTER (WHERE state='PUBLISHED') published,
@@ -104,14 +107,16 @@ public class CompanySheetProgressService {
                      ELSE dis.last_state END,
                 coalesce(dis.next_row,2),dis.last_scan_at,
                 coalesce(t.total,0),coalesce(t.drafts,0),coalesce(t.pending,0),
-                coalesce(t.processing,0),coalesce(t.published,0),coalesce(t.failed,0),coalesce(t.review,0),s.target_platform
+                coalesce(t.processing,0),coalesce(t.published,0),coalesce(t.failed,0),coalesce(t.review,0),s.target_platform,t.candidates
             FROM company_sheet_sources s
             LEFT JOIN totals t ON t.source_id=s.id
             LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
             WHERE s.workspace_id=? ORDER BY s.priority,s.created_at,s.id
-            """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getInt(4),
+            """,(rs,n)->{
+                var observed=SheetCompletionView.summarize(workspace,rs.getObject(1,UUID.class),rs.getString(18));
+                return new Source(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getInt(4),
                 rs.getBoolean(5),rs.getBoolean(6),rs.getString(7),rs.getInt(8),rs.getObject(9,OffsetDateTime.class),
-                rs.getLong(10),rs.getLong(11),rs.getLong(12),rs.getLong(13),rs.getLong(14),rs.getLong(15),rs.getLong(16),rs.getString(17),integrated(rs.getString(17)),integrated(rs.getString(17))),
+                rs.getLong(10),rs.getLong(11)-observed.completed(),observed.completed(),observed.timeReviewRows(),rs.getLong(12),rs.getLong(13),rs.getLong(14),rs.getLong(15),rs.getLong(16),rs.getString(17),integrated(rs.getString(17)),integrated(rs.getString(17)));},
                 workspace,workspace);
         var accounts=db.query("""
             WITH jobs AS (

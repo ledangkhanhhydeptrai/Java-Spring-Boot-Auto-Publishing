@@ -7,7 +7,10 @@ import java.util.*;
 final class CompanySheetWritebackGrid {
     private CompanySheetWritebackGrid(){}
     enum TimeMode { LITERAL, COMPANY_FORMULA, UNSUPPORTED }
-    record Grid(List<String> header,List<String> row,Set<Integer> formulas,TimeMode timeMode,boolean timeReady){
+    record Grid(List<String> header,List<String> row,Set<Integer> formulas,TimeMode timeMode,boolean timeReady,boolean emptyTimeCell){
+        Grid(List<String> header,List<String> row,Set<Integer> formulas,TimeMode mode,boolean ready){
+            this(header,row,formulas,mode,ready,false);
+        }
         Grid(List<String> header,List<String> row,Set<Integer> formulas){
             this(header,row,formulas,TimeMode.LITERAL,false);
         }
@@ -90,7 +93,7 @@ final class CompanySheetWritebackGrid {
         List<String> header=null,values=null;
         Set<Integer> formulas=new HashSet<>();
         String headerFormula=null;
-        boolean rowTimeOverride=false, timeReady=false, timeInvalid=false;
+        boolean emptyTimeCell=false, rowTimeOverride=false, timeReady=false, timeInvalid=false;
         for(JsonNode grid:sheet.path("data")){
             int start=grid.path("startRow").asInt(0);
             if(grid.path("startColumn").asInt(0)!=0 || grid.path("rowData").size()!=1)
@@ -106,6 +109,7 @@ final class CompanySheetWritebackGrid {
                 if(i==12 && start==row-1){
                     rowTimeOverride=cell.path("userEnteredValue").size()>0;
                     JsonNode effective=cell.path("effectiveValue");
+                    emptyTimeCell=!rowTimeOverride && effective.size()==0 && parsed.get(i).isEmpty();
                     JsonNode number=effective.path("numberValue");
                     timeReady=number.isNumber() && Double.isFinite(number.asDouble()) &&
                             number.asDouble()>0 && !parsed.get(i).isBlank();
@@ -125,7 +129,7 @@ final class CompanySheetWritebackGrid {
                 isCompanyFormula(headerFormula) && !rowTimeOverride && !timeInvalid
                         ? TimeMode.COMPANY_FORMULA : TimeMode.UNSUPPORTED;
         if(headerFormula!=null) formulas.add(12);
-        return new Grid(header,values,Set.copyOf(formulas),mode,timeReady);
+        return new Grid(header,values,Set.copyOf(formulas),mode,timeReady,emptyTimeCell);
     }
     static Map<String,Object> writeRequest(int gid,int row,Map<String,String> cells,Set<Integer> formulas){
         if(gid<0 || row<2 || cells.isEmpty() || cells.size()>3)

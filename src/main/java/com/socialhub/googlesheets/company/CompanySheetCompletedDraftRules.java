@@ -39,17 +39,17 @@ final class CompanySheetCompletedDraftRules {
             return Decision.NOT_COMPLETED;
         if (!threadsPermalink(Objects.toString(cells.get(11), "").strip())) return Decision.INVALID_LINK;
         String time = Objects.toString(cells.get(12), "").strip();
-        if (time.isBlank() || (!numericTimeReady && (formulaTime || !literalTime(time)))) return Decision.INVALID_TIME;
+        boolean badTime = time.isBlank() || (!numericTimeReady && (formulaTime || !literalTime(time)));
         // Reconstruct only the original content identity in memory. Never write G/L/M.
         var copy = new ArrayList<>(cells);
         copy.set(6, "Đăng"); copy.set(11, ""); copy.set(12, "");
         var parsed = CompanySheetRows.parse(row, copy);
         return parsed.reason() == CompanySheetRows.Reason.ELIGIBLE
                 && fingerprint.equals(parsed.fingerprint()) && content.equals(parsed.content())
-                ? Decision.SKIP : Decision.IDENTITY_CHANGED;
+                ? (badTime ? Decision.INVALID_TIME : Decision.SKIP) : Decision.IDENTITY_CHANGED;
     }
 
-    private static boolean threadsPermalink(String value) {
+    static boolean threadsPermalink(String value) {
         try {
             URI uri = URI.create(value);
             return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null

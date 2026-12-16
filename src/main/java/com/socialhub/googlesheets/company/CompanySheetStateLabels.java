@@ -22,6 +22,7 @@ final class CompanySheetStateLabels {
             case "WRITTEN" -> "Đã ghi về bảng tính";
             case "REVIEW", "REVIEW_REVIEW", "REVIEW_NEEDS_REVIEW" -> "Cần đối soát";
             case "WAIT_NEW_CONTENT" -> "Chờ nội dung mới";
+            case "SHEET_CAUGHT_UP" -> "Đã hoàn thành – Chờ nội dung mới";
             case "SHEET_COMPLETED_DRAFTS" -> "Chờ bài đủ điều kiện — đã bỏ qua bản nháp không đủ điều kiện trên Sheet";
             case "WAIT_ACCOUNT_OR_QUOTA" -> "Chờ tài khoản, hạn mức hoặc lịch đăng";
             case "WAIT_PROCESSING_OR_REVIEW" -> "Chờ xác minh kết quả";

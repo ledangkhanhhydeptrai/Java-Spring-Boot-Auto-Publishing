@@ -39,6 +39,8 @@ public class CompanySheetDispatchService implements DisposableBean {
     private final int fanpageCap;
     private final TransactionTemplate tx;
     private final int cap;
+    @org.springframework.beans.factory.annotation.Autowired
+    private CompanySheetTimeBackfill timeBackfill;
     private final AtomicBoolean busy=new AtomicBoolean();
     private final CompanySheetScalePilot scalePilot;
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
@@ -299,6 +301,8 @@ public class CompanySheetDispatchService implements DisposableBean {
             // A skip is local to this pass; re-read earlier non-publishable rows on the next pass.
             // Preserve existing-job priority and never rotate past a changed eligible draft.
             int afterSkippedRow=0;
+            boolean onlyCompleted=true;
+            boolean timeLookupUsed=false;
             while(true){
                 var rows=db.query("""
                     SELECT d.source_row_number,d.post_id,j.id,
@@ -319,7 +323,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,afterSkippedRow,threads);
                 if(rows.isEmpty()){
                     boolean held=Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows WHERE source_id=? AND hold_reason IS NOT NULL)",Boolean.class,s.source()));
-                    state(s,held?"REVIEW_DUPLICATE_CONTENT":afterSkippedRow>0?"SHEET_COMPLETED_DRAFTS":"IDLE",30);return;
+                    state(s,held?"REVIEW_DUPLICATE_CONTENT":afterSkippedRow==0?"IDLE":onlyCompleted?"SHEET_CAUGHT_UP":"SHEET_COMPLETED_DRAFTS",30);return;
                 }
                 Work work=rows.getFirst();
                 if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
@@ -358,8 +362,10 @@ public class CompanySheetDispatchService implements DisposableBean {
                 if(!"DRAFT".equals(work.state())){state(s,work.state().equals("WAIT_WRITEBACK")?"WAIT_WRITEBACK":"REVIEW_"+work.state(),60);return;}
                 var draft=guard.draft(s.source(),work.row(),false);
                 Optional<CompanySheetDispatchGuard.VerifiedSource> checked;
-                try { checked=threads?guard.verifyDraftSourceTarget(draft):Optional.of(guard.verifySourceTarget(draft)); }
+                var result=new java.util.concurrent.atomic.AtomicReference<CompanySheetCompletedDraftRules.Decision>();
+                try { checked=threads?guard.verifyDraftSourceTarget(draft,result::set):Optional.of(guard.verifySourceTarget(draft)); }
                 catch(ApiException error) {
+                    if(threads) SheetCompletionView.observe(s.workspace(),s.source(),work.row(),draft.post(),draft.fingerprint(),null);
                     if(threads && error.status==HttpStatus.CONFLICT && error.getMessage()!=null && Set.of("SOURCE_NOT_APPROVED","SOURCE_CHANGED_OR_INVALID",
                             "ACCOUNT_KEY_MISSING","ACCOUNT_KEY_INVALID_OR_CONFLICT","ACCOUNT_KEY_NOT_FOUND","PAGE_ID_MISMATCH").contains(error.getMessage())) {
                         // Strict order: changed/invalid eligible drafts and account errors still block.
@@ -373,9 +379,21 @@ public class CompanySheetDispatchService implements DisposableBean {
                     if(!guard.draft(s.source(),work.row(),false).equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
                     if(work.row()<=afterSkippedRow) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
                     afterSkippedRow=work.row();
+                    var decision=result.get();
+                    onlyCompleted &= decision==CompanySheetCompletedDraftRules.Decision.SKIP
+                            || decision==CompanySheetCompletedDraftRules.Decision.INVALID_TIME;
+                    if(decision==CompanySheetCompletedDraftRules.Decision.INVALID_TIME && !timeLookupUsed){
+                        var repair=timeBackfill.repair(draft);
+                        timeLookupUsed=repair!=CompanySheetTimeBackfill.Result.SKIPPED;
+                        if(repair==CompanySheetTimeBackfill.Result.WRITTEN)
+                            decision=CompanySheetCompletedDraftRules.Decision.SKIP;
+                        if(Thread.currentThread().isInterrupted()) return;
+                    }
+                    SheetCompletionView.observe(s.workspace(),s.source(),work.row(),draft.post(),draft.fingerprint(),decision);
                     LoggerFactory.getLogger(getClass()).info("Company Sheet non-publishable DRAFT skipped source={} row={}",s.source(),work.row());
                     continue;
                 }
+                if(threads) SheetCompletionView.observe(s.workspace(),s.source(),work.row(),draft.post(),draft.fingerprint(),null);
                 var verified=checked.get();
                 String media=verified.media();
                 var account=threads?choose(s.workspace(),verified.targetExternalId()):chooseFanpage(s.workspace());
