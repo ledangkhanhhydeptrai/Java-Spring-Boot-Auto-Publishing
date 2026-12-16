@@ -164,7 +164,7 @@ public class ThreadsPublishingService {
         return publishInternal(jobId, true, dependency, runId);
     }
 
-    private record Claim(UUID jobId, int attempt, UUID accountId, String text) {
+    private record Claim(UUID jobId, int attempt, UUID accountId, String text, CompanyThreadsLongText.Part part) {
     }
 
     public record MediaItem(UUID id, String publicUrl, String sourceType) {
@@ -185,6 +185,11 @@ public class ThreadsPublishingService {
 
     @Value("${app.threads.token-key:}")
     private String tokenKey;
+
+    @Value("${app.threads.app-id:}")
+    private String longTextAppId;
+    @Value("${app.threads.app-secret:}")
+    private String longTextAppSecret;
 
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
@@ -341,6 +346,42 @@ public class ThreadsPublishingService {
             return false; // No token, response body, or credentials logged.
         }
     }
+    public boolean companyLongTextPermission(UUID workspace,UUID accountId) {
+        access.admin(workspace);
+        return Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM social_accounts WHERE id=? AND workspace_id=? AND platform='THREADS'
+                AND status='CONNECTED' AND token_expires_at>now())
+            """,Boolean.class,accountId,workspace)) && companyReplyPermission(accountId);
+    }
+
+    private boolean companyReplyPermission(UUID accountId) {
+        if(longTextAppId==null || longTextAppId.isBlank() || longTextAppSecret==null || longTextAppSecret.isBlank()) return false;
+        try {
+            SocialAccount account=accounts.findById(accountId).orElseThrow();
+            String token=decrypt(account.accessTokenEncrypted);
+            // Meta token debugger. No URL, response, token or exception details are logged.
+            var request=HttpRequest.newBuilder(URI.create("https://graph.threads.net/debug_token?input_token="+enc(token)))
+                .timeout(Duration.ofSeconds(15)).header("Authorization","Bearer TH|"+longTextAppId+"|"+longTextAppSecret).GET().build();
+            var response=http.send(request,HttpResponse.BodyHandlers.ofString());
+            if(response.statusCode()!=200) {
+                log.warn("[THREADS] Reply permission verification unavailable accountId={} http={}",accountId,response.statusCode());
+                return false;
+            }
+            var data=json.readTree(response.body()).path("data");
+            if(!data.path("is_valid").isBoolean() || !data.path("is_valid").booleanValue()
+                || !longTextAppId.equals(data.path("app_id").asText())
+                || !account.externalAccountId.equals(data.path("user_id").asText())
+                || !data.path("scopes").isArray())return false;
+            var scopes=new java.util.HashSet<String>();
+            data.path("scopes").forEach(scope->{if(scope.isTextual())scopes.add(scope.asText());});
+            return scopes.containsAll(List.of("threads_basic","threads_content_publish","threads_manage_replies"));
+        } catch(Exception e){
+            if(e instanceof InterruptedException)Thread.currentThread().interrupt();
+            log.warn("[THREADS] Reply permission verification failed accountId={} type={}",accountId,e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
     private static String quotaDiagnosticNumber(JsonNode value) {
         return value != null && value.isIntegralNumber() && value.canConvertToLong()
             ? Long.toString(value.longValue()) : "MISSING_OR_INVALID";
@@ -381,6 +422,10 @@ public class ThreadsPublishingService {
             UUID workspace=(UUID)info.getFirst().get("workspaceId");
             UUID accountId=db.queryForObject("SELECT social_account_id FROM publishing_jobs WHERE id=?",UUID.class,jobId);
             if(!companyQuotaAvailable(workspace,accountId)) throw new ApiException(HttpStatus.CONFLICT,"META_QUOTA_UNAVAILABLE");
+            String original=db.queryForObject("SELECT p.content FROM posts p JOIN publishing_jobs j ON j.post_id=p.id WHERE j.id=?",String.class,jobId);
+            // Verify the account's reply grant BEFORE submitting even the root post.
+            if(CompanyThreadsLongText.requiresParts(original) && !companyReplyPermission(accountId))
+                throw new ApiException(HttpStatus.CONFLICT,"THREADS_REPLY_PERMISSION_REQUIRED");
         }
         Claim claim = tx.execute(status -> {
             if(company!=null) company.lockForClaim(jobId);
@@ -458,7 +503,7 @@ public class ThreadsPublishingService {
             }
             if(company!=null) {
                 // Only this scoped claim accepts the durable machine proof. Legacy/manual entry points do not.
-                sql=sql.replace("/* COMPANY_SAFE_RETRY */ FALSE", CompanyThreadsRetryPolicy.CLAIM);
+                sql=sql.replace("/* COMPANY_SAFE_RETRY */ FALSE", "("+CompanyThreadsRetryPolicy.CLAIM+") OR ("+CompanyThreadsLongText.CLAIM+")");
             }
             if(company==null) {
                 // Company posts must never escape their own dispatcher via a legacy/manual entry point.
@@ -466,7 +511,7 @@ public class ThreadsPublishingService {
             } else {
                 sql=sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs cd WHERE cd.job_id=j.id)");
             }
-            var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4)), args);
+            var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4), null), args);
             if (rows.isEmpty()) return null;
             Claim c = rows.getFirst();
             var admission = PublishingClaimGuard.check(db, c.jobId());
@@ -476,7 +521,8 @@ public class ThreadsPublishingService {
             }
             if(company!=null) company.checkLocalClaim(c.jobId());
             db.update("INSERT INTO publishing_attempts (publishing_job_id,attempt_number,status) VALUES (?,?,'PROCESSING')", c.jobId(), c.attempt());
-            return c;
+            var part=company==null?null:CompanyThreadsLongText.claim(db,c.jobId(),c.attempt(),c.text());
+            return new Claim(c.jobId(),c.attempt(),c.accountId(),c.text(),part);
         });
         if (claim == null)
             throw new ApiException(HttpStatus.CONFLICT, dependency == null ? "Job must be PENDING, eligible, due now, approved, and contain images or one video" : "Job or approved sheet snapshot is no longer eligible");
@@ -484,7 +530,7 @@ public class ThreadsPublishingService {
         boolean requestStarted = false;
         boolean publishStarted = false;
         try {
-            if (claim.text() == null || claim.text().isBlank() || claim.text().codePointCount(0, claim.text().length()) > 500)
+            if (claim.text() == null || claim.text().isBlank() || (claim.part()==null && claim.text().codePointCount(0, claim.text().length()) > 500))
                 throw new IllegalArgumentException("Threads text must contain 1-500 characters");
             SocialAccount account = accounts.findById(claim.accountId()).orElseThrow();
             if (account.tokenExpiresAt == null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now()))
@@ -504,10 +550,18 @@ public class ThreadsPublishingService {
             if(company!=null) company.verifyClaimedJob(claim.jobId(),claim.text(),mediaSnapshot(media),userId);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
-            String creationId = createThreadsContainer(base, token, claim.text(), claim.jobId(), claim.attempt(), media, sheetRunId != null);
+            var part=claim.part();
+            String creationId;
+            if(part!=null && part.no()>1) {
+                // Same account, reply to the last confirmed post; no image resend.
+                creationId=requireContainerId(post(base+"/threads","media_type=TEXT&text="+enc(part.body())+"&reply_to_id="+enc(part.previousId()),
+                    token,claim.jobId(),claim.attempt()));
+            } else {
+                creationId=createThreadsContainer(base,token,part==null?claim.text():part.body(),claim.jobId(),claim.attempt(),media,sheetRunId!=null);
+            }
             log.info("[THREADS] Container created | jobId={}, creationId={}", claim.jobId(), creationId);
             // Video encoding can take longer than image processing.
-            boolean videoPost = media.stream().anyMatch(m -> "VIDEO".equals(m.mediaType()));
+            boolean videoPost = (part==null || part.no()==1) && media.stream().anyMatch(m -> "VIDEO".equals(m.mediaType()));
             awaitContainerReady(creationId, token, claim.jobId(), videoPost ? 60 : 6);
             // Parent FINISHED can precede visibility at Meta's publish endpoint.
             // One publish attempt only: NEVER blindly retry /threads_publish.
@@ -526,12 +580,33 @@ public class ThreadsPublishingService {
 
             // IMPORTANT: persist successful publication BEFORE making any optional metadata request.
             // A failed permalink GET must NEVER turn an already published post into NEEDS_REVIEW.
+            // Record each physical post, then wait for the brand cooldown before the next.
+            // Only the final confirmed part produces a logical PUBLISHED receipt.
+            if(part!=null && !part.last()){
+                tx.executeWithoutResult(s->{
+                    CompanyThreadsLongText.confirm(db,claim.jobId(),claim.attempt(),part,postId);
+                    if(db.update("""
+                        UPDATE publishing_jobs SET status='PENDING',last_error=NULL,locked_until=NULL,
+                          processing_started_at=NULL,next_retry_at=now()+interval '10 minutes'
+                        WHERE id=? AND status='PROCESSING' AND attempt_count=?
+                        """,claim.jobId(),claim.attempt())!=1)throw new IllegalStateException("Multipart continuation conflict");
+                    if(db.update("""
+                        UPDATE publishing_attempts SET status='SUCCESS',finished_at=now(),error_message=NULL
+                        WHERE publishing_job_id=? AND attempt_number=? AND status='PROCESSING'
+                        """,claim.jobId(),claim.attempt())!=1)throw new IllegalStateException("Multipart attempt conflict");
+                });
+                log.info("[THREADS] Company long text confirmed part {}/{} jobId={}",part.no(),part.total(),claim.jobId());
+                return new ThreadsPublishingController.Result(jobId,"PENDING",null,null,"Long text part "+part.no()+"/"+part.total()+" confirmed; awaiting next part");
+            }
+            final String rootPostId=part==null || part.no()==1?postId:part.rootId();
             tx.executeWithoutResult(s -> {
+                if(part!=null)CompanyThreadsLongText.confirm(db,claim.jobId(),claim.attempt(),part,postId);
                 int n = db.update("""
                         UPDATE publishing_jobs SET status='PUBLISHED', external_post_id=?, published_url=NULL,
-                            published_at=NOW(), last_error=NULL, locked_until=NULL, next_retry_at=NULL
+                            published_at=COALESCE((SELECT lp.published_at FROM company_sheet_threads_parts lp WHERE lp.job_id=? AND lp.part_no=1 AND lp.state='PUBLISHED'),NOW()),
+                            last_error=NULL, locked_until=NULL, next_retry_at=NULL
                         WHERE id=? AND status='PROCESSING' AND attempt_count=?
-                        """, postId, claim.jobId(), claim.attempt());
+                        """, rootPostId, claim.jobId(), claim.jobId(), claim.attempt());
                 if (n != 1) throw new IllegalStateException("Job update conflict after publishing");
                 db.update("""
                         UPDATE publishing_attempts SET status='SUCCESS',finished_at=NOW(),error_message=NULL
@@ -552,15 +627,15 @@ public class ThreadsPublishingService {
             // GET only. Never reissue threads_publish to recover a permalink.
             String finalUrl = null;
             try {
-                String confirmedUrl = fetchPermalinkWithRetry(postId, token, claim.jobId());
-                saveConfirmedPermalink(claim.jobId(), postId, confirmedUrl);
+                String confirmedUrl = fetchPermalinkWithRetry(rootPostId, token, claim.jobId());
+                saveConfirmedPermalink(claim.jobId(), rootPostId, confirmedUrl);
                 finalUrl = confirmedUrl; // Report a URL only after the DB transaction commits.
-                log.info("[THREADS] Permalink saved | jobId={}, postId={}, url={}", claim.jobId(), postId, finalUrl);
+                log.info("[THREADS] Permalink saved | jobId={}, postId={}, url={}", claim.jobId(), rootPostId, finalUrl);
             } catch (Exception linkEx) {
                 if (linkEx instanceof InterruptedException) Thread.currentThread().interrupt();
-                log.warn("[THREADS] Published but permalink could not be saved. " + "Do NOT republish; recover with GET /v1.0/{}?fields=id,permalink. " + "jobId={}, reason={}", postId, claim.jobId(), linkEx.toString());
+                log.warn("[THREADS] Published but permalink could not be saved. " + "Do NOT republish; recover with GET /v1.0/{}?fields=id,permalink. " + "jobId={}, reason={}", rootPostId, claim.jobId(), linkEx.toString());
             }
-            return new ThreadsPublishingController.Result(jobId, "PUBLISHED", postId, finalUrl, finalUrl == null ? "Published to Threads; permalink pending reconciliation" : "Published to Threads");
+            return new ThreadsPublishingController.Result(jobId, "PUBLISHED", rootPostId, finalUrl, finalUrl == null ? "Published to Threads; permalink pending reconciliation" : "Published to Threads");
         } catch (Exception ex) {
             if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
             if (ex instanceof ThreadsApiException api) {
@@ -571,6 +646,27 @@ public class ThreadsPublishingService {
                     (ex instanceof ApiException api && api.status == HttpStatus.CONFLICT
                             && "SOURCE_PAUSED_OR_NOT_READY".equals(api.getMessage()))
                     || (requestStarted && isTransientContainerFailure(ex)));
+            if(claim.part()!=null){
+                var part=claim.part();
+                boolean retry=companySafe && part.tries()<3;
+                String message=retry?CompanyThreadsLongText.SAFE_PROOF:"Long Threads text part "+part.no()+"/"+part.total()+" requires review; do not republish root.";
+                String jobStatus=retry?"PENDING":"NEEDS_REVIEW";
+                String attemptStatus=publishStarted?"UNKNOWN":"FAILED";
+                log.warn("[THREADS] Long text part {}/{} jobId={} publishSubmitted={} retrySafe={}",part.no(),part.total(),jobId,publishStarted,retry);
+                tx.executeWithoutResult(s->{
+                    CompanyThreadsLongText.failure(db,jobId,claim.attempt(),part,retry);
+                    if(db.update("""
+                        UPDATE publishing_jobs SET status=?,last_error=?,locked_until=NULL,
+                          next_retry_at=CASE WHEN ? THEN now()+interval '5 minutes' ELSE NULL END
+                        WHERE id=? AND status='PROCESSING' AND attempt_count=?
+                        """,jobStatus,message,retry,jobId,claim.attempt())!=1)throw new IllegalStateException("Multipart job state conflict");
+                    if(db.update("""
+                        UPDATE publishing_attempts SET status=?,error_message=?,finished_at=now()
+                        WHERE publishing_job_id=? AND attempt_number=? AND status='PROCESSING'
+                        """,attemptStatus,message,jobId,claim.attempt())!=1)throw new IllegalStateException("Multipart attempt state conflict");
+                });
+                return new ThreadsPublishingController.Result(jobId,jobStatus,null,null,message);
+            }
             boolean companyRetry = CompanyThreadsRetryPolicy.canRetry(company != null, publishStarted, companySafe, claim.attempt());
             log.error("[THREADS] Publishing failed. jobId={}, attempt={}, requestStarted={}, publishStarted={}",
                     claim.jobId(), claim.attempt(), requestStarted, publishStarted, ex);

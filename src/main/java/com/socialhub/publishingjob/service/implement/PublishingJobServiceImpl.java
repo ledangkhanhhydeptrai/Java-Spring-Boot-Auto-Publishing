@@ -419,6 +419,9 @@ public class PublishingJobServiceImpl implements PublishingJobService {
                 ));
 
         access.admin(j.getPost().getWorkspace().getId());
+        if(((Number)entityManager.createNativeQuery("SELECT count(*) FROM company_sheet_threads_parts WHERE job_id=:job")
+                .setParameter("job",jobId).getSingleResult()).longValue()>0)
+            throw new ApiException(HttpStatus.CONFLICT,"Long Threads text requires part-specific review; do not retry root");
 
         if (!"NEEDS_REVIEW".equals(j.getStatus())) {
             throw new ApiException(

@@ -328,6 +328,22 @@ public class CompanySheetDispatchService implements DisposableBean {
                 Work work=rows.getFirst();
                 if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
                 if(work.job()!=null && !work.mapped()){state(s,"UNMANAGED_JOB_REVIEW",120);return;}
+                if(threads && "PROCESSING".equals(work.state()) && work.mapped() && com.socialhub.threads.CompanyThreadsLongText.exists(db,work.job())){
+                    // An expired multipart claim is ambiguous. Do not publish again.
+                    tx.executeWithoutResult(st->{
+                        if(db.update("""
+                            UPDATE publishing_jobs j SET status='NEEDS_REVIEW',last_error='Long Threads part lease expired; verify outcome',
+                              locked_until=NULL,next_retry_at=NULL
+                            WHERE j.id=? AND j.status='PROCESSING' AND j.locked_until<now()-interval '5 minutes'
+                              AND EXISTS(SELECT 1 FROM company_sheet_threads_parts lp WHERE lp.job_id=j.id
+                                AND lp.state='PROCESSING' AND lp.attempt_number=j.attempt_count)
+                            """,work.job())==1){
+                            db.update("UPDATE company_sheet_threads_parts SET state='REVIEW' WHERE job_id=? AND state='PROCESSING'",work.job());
+                            db.update("UPDATE publishing_attempts SET status='UNKNOWN',error_message='Long Threads part lease expired; verify outcome',finished_at=now() WHERE publishing_job_id=? AND status='PROCESSING'",work.job());
+                        }
+                    });
+                    state(s,"WAIT_PROCESSING_OR_REVIEW",60);return;
+                }
                 if("FACEBOOK_PAGE".equals(s.platform()) && "PROCESSING".equals(work.state()) && work.mapped()){
                     // A crash after claim is ambiguous; never retry. Lease + grace protects an in-flight request.
                     tx.executeWithoutResult(st->{
@@ -403,6 +419,10 @@ public class CompanySheetDispatchService implements DisposableBean {
                     state(s,"WAIT_ACCOUNT_OR_QUOTA",60);return;
                 }
                 UUID a=account.get();
+                if(threads && com.socialhub.threads.CompanyThreadsLongText.requiresParts(draft.content())
+                    && !publisher.companyLongTextPermission(s.workspace(),a)){
+                    state(s,"THREADS_REPLY_PERMISSION_REQUIRED",120);return;
+                }
                 UUID job=Objects.requireNonNull(tx.execute(st->{
                     var locked=guard.draft(s.source(),work.row(),true);
                     if(!locked.equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
@@ -429,6 +449,7 @@ public class CompanySheetDispatchService implements DisposableBean {
     }
     private void dispatch(Source s,UUID job){
         String result="THREADS".equals(s.platform())?publisher.publishCompanySheet(job,guard).status():fanpage.publishCompanySheet(job,guard);
+        if("THREADS".equals(s.platform()) && "PENDING".equals(result) && waitForBrandCooldown(s)) return;
         state(s,"PUBLISHED".equals(result)?"WAIT_WRITEBACK":"PENDING".equals(result)?"WAIT_ACCOUNT_OR_QUOTA":"REVIEW_"+result,15);
     }
     private Optional<UUID> chooseFanpage(UUID w){

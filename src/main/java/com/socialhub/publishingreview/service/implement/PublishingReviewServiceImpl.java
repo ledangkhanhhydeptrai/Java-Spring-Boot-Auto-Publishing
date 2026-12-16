@@ -50,6 +50,8 @@ public class PublishingReviewServiceImpl implements PublishingReviewService {
         UUID workspaceId = job.getPost().getWorkspace().getId();
 
         access.admin(workspaceId);
+        if(com.socialhub.threads.CompanyThreadsLongText.exists(jdbc,jobId))
+            throw new ApiException(HttpStatus.CONFLICT,"Long Threads text requires part-specific review; do not retry or confirm the entire job");
 
         if (!"NEEDS_REVIEW".equals(job.getStatus())) {
             throw new ApiException(
@@ -177,6 +179,8 @@ public class PublishingReviewServiceImpl implements PublishingReviewService {
         UUID workspaceId = job.getPost().getWorkspace().getId();
 
         access.admin(workspaceId);
+        if(com.socialhub.threads.CompanyThreadsLongText.exists(jdbc,jobId))
+            throw new ApiException(HttpStatus.CONFLICT,"Long Threads text requires part-specific review; do not retry or confirm the entire job");
 
         if (!"NEEDS_REVIEW".equals(job.getStatus())) {
             throw new ApiException(

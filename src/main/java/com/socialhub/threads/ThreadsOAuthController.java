@@ -49,6 +49,9 @@ public class ThreadsOAuthController {
     private final SecureRandom random = new SecureRandom();
     private final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
 
+    @Value("${app.threads.long-text.reply-scope-enabled:false}")
+    private boolean replyScopeEnabled;
+
     @Value("${app.threads.app-id:}")
     private String appId;
     @Value("${app.threads.app-secret:}")
@@ -81,7 +84,7 @@ public class ThreadsOAuthController {
         addStateCookie(response, state, 600);
         String url = UriComponentsBuilder.fromUriString("https://threads.net/oauth/authorize")
                 .queryParam("client_id", appId).queryParam("redirect_uri", redirectUri)
-                .queryParam("scope", "threads_basic,threads_content_publish")
+                .queryParam("scope", replyScopeEnabled ? "threads_basic,threads_content_publish,threads_manage_replies" : "threads_basic,threads_content_publish")
                 .queryParam("response_type", "code").queryParam("state", state)
                 .build().encode().toUriString();
         return ResponseEntity.status(HttpStatus.FOUND).location(URI.create(url)).build();

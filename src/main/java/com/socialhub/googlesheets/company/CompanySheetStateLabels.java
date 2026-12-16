@@ -30,6 +30,7 @@ final class CompanySheetStateLabels {
             case "WAIT_WRITEBACK" -> "Chờ ghi kết quả về bảng tính";
             case "IDLE" -> "Chờ bài đủ điều kiện";
             case "WORKER_DISABLED" -> "Bộ xử lý tự động chưa bật";
+            case "THREADS_REPLY_PERMISSION_REQUIRED" -> "Bài dài cần quyền phản hồi Threads — chưa gửi bài chính";
             case "AUTH_REQUIRED" -> "Cần cấp quyền lại";
             case "CHECK_REQUIRED" -> "Cần kiểm tra";
             case "REVIEW_DUPLICATE_CONTENT" -> "Nội dung trùng — cần đối soát";
