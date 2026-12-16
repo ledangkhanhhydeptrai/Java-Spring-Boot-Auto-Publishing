@@ -140,7 +140,11 @@ public class CompanySheetDispatchGuard {
                    FROM post_media pm WHERE pm.post_id=p.id),'') )
         """;
     /** In the publisher claim transaction; Pause serializes with claim. */
-    public void lockForClaim(UUID job){row(" AND s.target_platform='THREADS'"+JOB_FILTER+" FOR UPDATE OF s,dis,live,d,p",job);}
+    public void lockForClaim(UUID job){
+        Row locked=row(" AND s.target_platform='THREADS'"+JOB_FILTER+" FOR UPDATE OF s,dis,live,d,p",job);
+        if(CompanySheetPublishCooldown.nextDue(db,locked.source())!=null)
+            throw conflict("WAIT_BRAND_COOLDOWN");
+    }
     public void lockForFanpageClaim(UUID job){row(" AND s.target_platform='FACEBOOK_PAGE'"+JOB_FILTER+" FOR UPDATE OF s,dis,live,d,p",job);}
     public void verifyFanpageJob(UUID job){verifySource(row(" AND s.target_platform='FACEBOOK_PAGE'"+JOB_FILTER,job));}
     public void verifyClaimedFanpageJob(UUID job,String content,String media,UUID binding,String page){

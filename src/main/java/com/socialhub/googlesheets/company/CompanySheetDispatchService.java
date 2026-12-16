@@ -350,6 +350,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     state(s,"REVIEW_FAILED",60);return;
                 }
                 if("PENDING".equals(work.state())){
+                    if(threads && waitForBrandCooldown(s)) return;
                     if(threads && Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM publishing_jobs WHERE id=? AND next_retry_at>now())",Boolean.class,work.job()))){
                         state(s,"WAIT_ACCOUNT_OR_QUOTA",30);return;
                     }
@@ -360,6 +361,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     state(s,publisher.recoverCompanyPermalink(s.workspace(),work.job(),guard)?"WAIT_WRITEBACK":"REVIEW_MISSING_LINK",60);return;
                 }
                 if(!"DRAFT".equals(work.state())){state(s,work.state().equals("WAIT_WRITEBACK")?"WAIT_WRITEBACK":"REVIEW_"+work.state(),60);return;}
+                if(threads && waitForBrandCooldown(s)) return;
                 var draft=guard.draft(s.source(),work.row(),false);
                 Optional<CompanySheetDispatchGuard.VerifiedSource> checked;
                 var result=new java.util.concurrent.atomic.AtomicReference<CompanySheetCompletedDraftRules.Decision>();
@@ -420,6 +422,7 @@ public class CompanySheetDispatchService implements DisposableBean {
             String message=e.getMessage();
             String code=message!=null && message.matches("[A-Z_]{1,45}")?message:"CHECK_REQUIRED";
             if(e.status==HttpStatus.FORBIDDEN||e.status==HttpStatus.UNAUTHORIZED)code="AUTH_REQUIRED";
+            if("WAIT_BRAND_COOLDOWN".equals(code) && waitForBrandCooldown(s)) return;
             state(s,code,60);
         }catch(RuntimeException e){state(s,"CHECK_REQUIRED",60);LoggerFactory.getLogger(getClass()).warn("Company dispatch source {}: {}",s.source(),e.getClass().getSimpleName());}
         finally{SecurityContextHolder.setContext(previous);}
@@ -480,6 +483,13 @@ public class CompanySheetDispatchService implements DisposableBean {
             """,(rs,n)->rs.getObject(1,UUID.class),w,targetExternalId,targetExternalId,cap);
         for(UUID id:ids){if(Thread.currentThread().isInterrupted())break;if(publisher.companyQuotaAvailable(w,id))return Optional.of(id);}
         return Optional.empty();
+    }
+    private boolean waitForBrandCooldown(Source s){
+        OffsetDateTime next=CompanySheetPublishCooldown.nextDue(db,s.source());
+        if(next==null) return false;
+        db.update("UPDATE company_sheet_dispatch_status SET state='WAIT_BRAND_COOLDOWN',next_check_at=?,updated_at=now() WHERE source_id=? AND actor_user_id=? AND live_enabled=true",
+            next,s.source(),s.actor());
+        return true;
     }
     private void state(Source s,String value,int seconds){
         db.update("UPDATE company_sheet_dispatch_status SET state=?,next_check_at=now()+make_interval(secs=>?),updated_at=now() WHERE source_id=? AND actor_user_id=? AND live_enabled=true",value,seconds,s.source(),s.actor());
