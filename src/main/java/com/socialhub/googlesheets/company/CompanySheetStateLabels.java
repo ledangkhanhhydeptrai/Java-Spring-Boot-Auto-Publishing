@@ -25,7 +25,7 @@ final class CompanySheetStateLabels {
             case "SHEET_CAUGHT_UP" -> "Đã hoàn thành – Chờ nội dung mới";
             case "SHEET_COMPLETED_DRAFTS" -> "Chờ bài đủ điều kiện — đã bỏ qua bản nháp không đủ điều kiện trên Sheet";
             case "WAIT_ACCOUNT_OR_QUOTA" -> "Chờ tài khoản, hạn mức hoặc lịch đăng";
-            case "WAIT_BRAND_COOLDOWN" -> "Chờ 10 phút kể từ bài đăng thành công gần nhất";
+            case "WAIT_BRAND_COOLDOWN" -> "Chờ khoảng nghỉ từ bài đăng thành công gần nhất";
             case "WAIT_PROCESSING_OR_REVIEW" -> "Chờ xác minh kết quả";
             case "WAIT_WRITEBACK" -> "Chờ ghi kết quả về bảng tính";
             case "IDLE" -> "Chờ bài đủ điều kiện";

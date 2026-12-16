@@ -83,6 +83,61 @@ public class CompanySheetDraftService {
             return plan(w,source,sources.auditSource(w,source,request.startRow())).preview();
         } finally { slots.release(); }
     }
+    /** Read-only whole-tab estimate. No media upload, approval, import, job creation or Sheet writes. */
+    record GoalCount(int eligible,int inspected,int excluded,int completed,int pages){}
+    GoalCount goalCount(UUID w,UUID source){
+        access.admin(w);
+        if(!"THREADS".equals(sources.get(w,source).targetPlatform())) throw bad("Chỉ áp dụng cho Threads");
+        if(!slots.tryAcquire()) throw busy();
+        try(var lease=MaintenanceGate.tryEnter()){
+            if(lease==null) throw busy();
+            Set<Integer> existing=new HashSet<>(db.query("""
+                SELECT d.source_row_number FROM company_sheet_draft_rows d
+                JOIN company_sheet_sources s ON s.id=d.source_id
+                JOIN posts p ON p.id=d.post_id AND p.workspace_id=s.workspace_id
+                WHERE s.id=? AND s.workspace_id=? AND d.hold_reason IS NULL
+                  AND NOT EXISTS(SELECT 1 FROM company_sheet_receipt_writeback x
+                      WHERE x.source_id=d.source_id AND x.source_row_number=d.source_row_number)
+                  AND NOT EXISTS(SELECT 1 FROM group_publishing_tasks t WHERE t.post_id=p.id)
+                  AND ((p.status='DRAFT' AND p.approval_status='NOT_SUBMITTED'
+                       AND NOT EXISTS(SELECT 1 FROM publishing_jobs j WHERE j.post_id=p.id))
+                    OR (p.status IN ('READY','SCHEDULED') AND p.approval_status='APPROVED'
+                        AND (SELECT count(*) FROM publishing_jobs j WHERE j.post_id=p.id)=1
+                        AND EXISTS(SELECT 1 FROM publishing_jobs j JOIN company_sheet_dispatch_jobs m ON m.job_id=j.id
+                           WHERE j.post_id=p.id AND m.source_id=d.source_id AND m.source_row_number=d.source_row_number
+                             AND j.status='PENDING' AND j.attempt_count=0 AND j.external_post_id IS NULL
+                             AND j.published_at IS NULL AND j.published_url IS NULL)))
+                """,(r,n)->r.getInt(1),source,w));
+            Set<String> seen=new HashSet<>();
+            int eligible=0,inspected=0,completed=0,pages=0;
+            Integer next=2;
+            while(next!=null){
+                // A finite request budget guards huge tabs; partial counts are never saved.
+                if(++pages>100 || Thread.currentThread().isInterrupted())
+                    throw conflict("Chưa quét hết Sheet trong ngân sách kiểm tra; chưa thay đổi lịch");
+                var page=sources.auditSource(w,source,next);
+                if(page.scanLimitReached() || page.startRow()!=next ||
+                        (page.nextRow()!=null && page.nextRow()<=next))
+                    throw conflict("Không xác nhận được phạm vi quét Sheet; chưa thay đổi lịch");
+                var p=plan(w,source,page,seen).preview();
+                Map<Integer,CompanySheetDraftRules.Decision> decisions=new HashMap<>();
+                for(var f:p.findings()) decisions.put(f.rowNumber(),f.decision());
+                for(var row:page.rows()){
+                    inspected++;
+                    if(row.reason()==CompanySheetRows.Reason.COMPLETED || row.reason()==CompanySheetRows.Reason.EXISTING_LINK){
+                        completed++;continue;
+                    }
+                    if(row.reason()!=CompanySheetRows.Reason.ELIGIBLE || row.content().codePointCount(0,row.content().length())>500)
+                        continue;
+                    var decision=decisions.get(row.rowNumber());
+                    if(decision==CompanySheetDraftRules.Decision.READY ||
+                      (decision==CompanySheetDraftRules.Decision.ALREADY_IMPORTED && existing.contains(row.rowNumber()))) eligible++;
+                }
+                next=page.nextRow();
+            }
+            return new GoalCount(eligible,inspected,inspected-eligible-completed,completed,pages);
+        }finally{slots.release();}
+    }
     private record ExistingMedia(UUID post,boolean managed,boolean present,String url,
                                  UUID source,String brand,Integer row,String platform) {}
     /** Same-source and unknown-history conflicts always take precedence over other-source matches. */
@@ -118,6 +173,9 @@ public class CompanySheetDraftService {
         return exact;
     }
     private Plan plan(UUID w, UUID source, CompanySheetAuditService.Page page) {
+        return plan(w,source,page,new HashSet<>());
+    }
+    private Plan plan(UUID w, UUID source, CompanySheetAuditService.Page page,Set<String> seen) {
         var registered=sources.get(w,source);
         String platform=registered.targetPlatform();
         boolean group="FACEBOOK_GROUP".equals(platform);
@@ -142,7 +200,6 @@ public class CompanySheetDraftService {
                 """,rs->{ var b=new CompanySheetDraftRules.Binding(rs.getInt(1),rs.getString(2),rs.getBoolean(3));
                     prior.put(b.row(),b); priorFingerprints.add(b.fingerprint());
                     if(rs.getString(4)!=null) previouslyHeld.add(b.row()); },w,source);
-        Set<String> seen=new HashSet<>();
         List<CompanySheetRows.Row> selected=new ArrayList<>();
         Set<Integer> heldRows=new HashSet<>();
         List<Finding> findings=new ArrayList<>();

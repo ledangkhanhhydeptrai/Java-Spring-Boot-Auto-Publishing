@@ -485,11 +485,17 @@ public class CompanySheetDispatchService implements DisposableBean {
         return Optional.empty();
     }
     private boolean waitForBrandCooldown(Source s){
-        OffsetDateTime next=CompanySheetPublishCooldown.nextDue(db,s.source());
-        if(next==null) return false;
-        db.update("UPDATE company_sheet_dispatch_status SET state='WAIT_BRAND_COOLDOWN',next_check_at=?,updated_at=now() WHERE source_id=? AND actor_user_id=? AND live_enabled=true",
-            next,s.source(),s.actor());
-        return true;
+        return Boolean.TRUE.equals(tx.execute(st->{
+            // Serialize the cooldown due-time update with the goal configuration transaction.
+            var locked=db.query("SELECT id FROM company_sheet_sources WHERE id=? AND workspace_id=? FOR UPDATE",
+                (rs,n)->rs.getObject(1,UUID.class),s.source(),s.workspace());
+            if(locked.isEmpty()) return false;
+            OffsetDateTime next=CompanySheetPublishCooldown.nextDue(db,s.source());
+            if(next==null) return false;
+            db.update("UPDATE company_sheet_dispatch_status SET state='WAIT_BRAND_COOLDOWN',next_check_at=?,updated_at=now() WHERE source_id=? AND actor_user_id=? AND live_enabled=true",
+                next,s.source(),s.actor());
+            return true;
+        }));
     }
     private void state(Source s,String value,int seconds){
         db.update("UPDATE company_sheet_dispatch_status SET state=?,next_check_at=now()+make_interval(secs=>?),updated_at=now() WHERE source_id=? AND actor_user_id=? AND live_enabled=true",value,seconds,s.source(),s.actor());
