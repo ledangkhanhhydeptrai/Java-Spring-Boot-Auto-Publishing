@@ -23,6 +23,10 @@ public interface ExcelImportService {
             LocalTime publishTime, int confirmedRows
     );
 
+    /** Internal registered Threads Company Sheet import; no publishing jobs. */
+    ExcelImportDto.View importCompanyThreadsSheet(UUID workspaceId, MultipartFile file,
+            UUID socialAccountId, LocalTime publishTime, int confirmedRows);
+
     /** Internal company A:Y adapter, only for a registered Fanpage source. No jobs. */
     ExcelImportDto.View importCompanyFanpageSheet(UUID workspaceId, MultipartFile file,
             UUID socialAccountId, LocalTime publishTime, int confirmedRows);

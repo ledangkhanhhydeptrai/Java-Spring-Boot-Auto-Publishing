@@ -26,6 +26,9 @@ public class CompanySheetAuditService {
                        Map<CompanySheetRows.Reason, Integer> counts, List<CompanySheetRows.Row> rows) {}
 
     public Page audit(UUID workspace, Request request) {
+        return audit(workspace,request,false);
+    }
+    Page audit(UUID workspace, Request request, boolean allowMixedThreads) {
         if (request == null || request.spreadsheetUrl() == null) throw bad("Thiếu URL Sheet");
         String url = request.spreadsheetUrl().strip();
         var match = URL.matcher(url);
@@ -72,7 +75,7 @@ public class CompanySheetAuditService {
         long i = start;
         for (var value : values.rows()) {
             if (value.rowNumber() != i++) throw bad("Số dòng phản hồi không liên tục");
-            var row = CompanySheetRows.parse(value.rowNumber(), value.cells());
+            var row = CompanySheetRows.parse(value.rowNumber(), value.cells(),allowMixedThreads);
             counts.merge(row.reason(), 1, Integer::sum);
             if (row.reason() != CompanySheetRows.Reason.EMPTY) rows.add(row);
         }

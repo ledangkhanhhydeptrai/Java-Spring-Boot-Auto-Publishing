@@ -305,7 +305,7 @@ public class CompanySheetDraftService {
                         ? importer.importCompanyGroupSheet(w,workbook(source,selected),LocalTime.of(9,0),selected.size())
                         : "FACEBOOK_PAGE".equals(p.targetPlatform())
                         ? importer.importCompanyFanpageSheet(w,workbook(source,selected),p.importAnchor(),LocalTime.of(9,0),selected.size())
-                        : importer.importDirectSheet(w,workbook(source,selected),p.importAnchor(),LocalTime.of(9,0),selected.size());
+                        : importer.importCompanyThreadsSheet(w,workbook(source,selected),p.importAnchor(),LocalTime.of(9,0),selected.size());
                 if(!Objects.equals(imported.importedRows(),selected.size()) || !Objects.equals(imported.skippedRows(),0))
                     throw conflict("Số bài DRAFT không khớp; rollback toàn bộ trang");
                 for(var row:selected) {

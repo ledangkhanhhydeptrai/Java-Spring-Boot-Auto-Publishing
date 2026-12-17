@@ -239,7 +239,10 @@ public class DriveMediaCenterService {
             return fresh;
         }
         public List<DriveThreadsImportRules.Asset> resolve(String first,String second,String type){
-            return resolveThreadsImport(this,first,second,type);
+            return resolve(first,second,type,false);
+        }
+        public List<DriveThreadsImportRules.Asset> resolve(String first,String second,String type,boolean companyThreads){
+            return resolveThreadsImport(this,first,second,type,companyThreads);
         }
     }
     private static final long IMPORT_REUSE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
@@ -248,7 +251,7 @@ public class DriveMediaCenterService {
 
     /** Resolve each original D/E source in order. All files must have a verified receipt.
         No downloads/uploads, no batch mutation. Folder expansion is bounded by the existing Threads limit. */
-    private List<DriveThreadsImportRules.Asset> resolveThreadsImport(ThreadsImportSession session,String first,String second,String explicitType){
+    private List<DriveThreadsImportRules.Asset> resolveThreadsImport(ThreadsImportSession session,String first,String second,String explicitType,boolean companyThreads){
         UUID workspace=session.workspace;
         if(!mappedThreadsImport(workspace))throw new ApiException(HttpStatus.FORBIDDEN,"Mapped Threads import disabled");
         var slot=admit(workspace,false);
@@ -298,7 +301,7 @@ public class DriveMediaCenterService {
                     }
                 }
             }
-            return DriveThreadsImportRules.validate(out,explicitType);
+            return DriveThreadsImportRules.validate(out,explicitType,companyThreads);
         }catch(ApiException e){throw e;}catch(IllegalArgumentException e){throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid Threads media: "+e.getMessage());}
         catch(RuntimeException e){log.warn("[DRIVE IMPORT] Resolution failed: {}",e.getClass().getSimpleName());throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Could not verify current Drive mapping; preview again before import");}
     }

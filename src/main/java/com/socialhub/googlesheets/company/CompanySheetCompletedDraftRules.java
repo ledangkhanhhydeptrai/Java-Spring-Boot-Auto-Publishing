@@ -43,7 +43,7 @@ final class CompanySheetCompletedDraftRules {
         // Reconstruct only the original content identity in memory. Never write G/L/M.
         var copy = new ArrayList<>(cells);
         copy.set(6, "Đăng"); copy.set(11, ""); copy.set(12, "");
-        var parsed = CompanySheetRows.parse(row, copy);
+        var parsed = CompanySheetRows.parse(row, copy,true);
         return parsed.reason() == CompanySheetRows.Reason.ELIGIBLE
                 && fingerprint.equals(parsed.fingerprint()) && content.equals(parsed.content())
                 ? (badTime ? Decision.INVALID_TIME : Decision.SKIP) : Decision.IDENTITY_CHANGED;

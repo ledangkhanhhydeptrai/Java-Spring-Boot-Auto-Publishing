@@ -80,7 +80,7 @@ public class CompanySheetSourceService {
             throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy Group trong workspace");
         // Validate access and the actual company A:Y header via Phase 1 before any insertion.
         // Never hold a DB lock during external Google requests.
-        var page = audit.audit(workspace, new CompanySheetAuditService.Request(identity.url(), 2));
+        var page = audit.audit(workspace, new CompanySheetAuditService.Request(identity.url(), 2), "THREADS".equals(platform));
         if (!identity.spreadsheetId().equals(page.spreadsheetId()) || !Integer.toString(identity.gid()).equals(page.gid()))
             throw bad("Google Sheets trả về nguồn khác với nguồn yêu cầu");
         final String name;
@@ -126,7 +126,7 @@ public class CompanySheetSourceService {
     }
     public CompanySheetAuditService.Page auditSource(UUID workspace, UUID id, Integer startRow) {
         Source source = get(workspace, id);
-        return audit.audit(workspace, new CompanySheetAuditService.Request(source.spreadsheetUrl(), startRow));
+        return audit.audit(workspace, new CompanySheetAuditService.Request(source.spreadsheetUrl(), startRow), "THREADS".equals(source.targetPlatform()));
     }
     Integer nextApprovedRow(UUID workspace,UUID id,int start) {
         var source=get(workspace,id);

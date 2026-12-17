@@ -52,6 +52,9 @@ public final class CompanySheetRows {
         }
     }
     public static Row parse(int number, List<String> cells) {
+        return parse(number,cells,false);
+    }
+    public static Row parse(int number, List<String> cells, boolean allowMixedThreads) {
         if (number < 2) throw new IllegalArgumentException("Data row must start at 2");
         Objects.requireNonNull(cells, "cells");
         String main = cell(cells, 2), cta = cell(cells, 3), topic = cell(cells, 5), subject = cell(cells, 1);
@@ -111,19 +114,21 @@ public final class CompanySheetRows {
                     "URL không hợp lệ, sai cột hoặc trùng media ở O:Y");
         }
         long videos = media.stream().filter(m -> m.expectedType().equals("VIDEO")).count();
-        String actual = videos == 1 ? "VIDEO" : media.size() == 1 ? "IMAGE" : "CAROUSEL";
-        boolean match = videos == 0 || media.size() == 1;
+        boolean mixed = allowMixedThreads && videos == 1 && media.size() == 2;
+        String actual = mixed ? "MIXED_CAROUSEL" : videos == 1 ? "VIDEO" : media.size() == 1 ? "IMAGE" : "CAROUSEL";
+        boolean match = mixed || videos == 0 || media.size() == 1;
         match &= switch (type) {
             case "" -> true;
-            case "video" -> actual.equals("VIDEO");
-            case "reel", "reels" -> actual.equals("VIDEO");
+            case "video" -> mixed || actual.equals("VIDEO");
+            case "reel", "reels" -> mixed || actual.equals("VIDEO");
             case "single photo", "image", "photo", "ảnh" -> actual.equals("IMAGE");
-            case "multi photo", "multiple photos", "multiple photo", "carousel", "nhiều ảnh" -> actual.equals("CAROUSEL");
+            case "multi photo", "multiple photos", "multiple photo", "carousel", "nhiều ảnh" -> mixed || actual.equals("CAROUSEL");
+            case "mixed", "video + image", "video + ảnh", "video + photo" -> mixed;
             default -> false;
         };
         if (!match) return rejected(number, Reason.TYPE_MISMATCH, content, topic, subject, status, cta, aggregate,
-                "Loại bài viết K không khớp media; không trộn video với ảnh");
-        if (type.equals("reel") || type.equals("reels")) actual = "REEL";
+                allowMixedThreads ? "Loại K không khớp; Threads hỗ trợ thêm đúng 1 video và 1 ảnh" : "Loại bài viết K không khớp media; không trộn video với ảnh");
+        if (!mixed && (type.equals("reel") || type.equals("reels"))) actual = "REEL";
         return eligible(number, main, cta, topic, subject, content, status, aggregate, actual, media);
     }
     private static Row eligible(int number, String main, String cta, String topic, String subject, String content,

@@ -48,21 +48,21 @@ public final class CompanySheetReceiptRules {
     }
     public static Result plan(String platform,int row,String fingerprint,List<String> live,String externalId,String url,OffsetDateTime at) {
         if (!validReceipt(platform,externalId,url,at)) return result(State.REVIEW_RECEIPT);
-        return planCells(row,fingerprint,live,url,at,false,false);
+        return planCells(row,fingerprint,live,url,at,false,false,"THREADS".equals(platform));
     }
     public static Result planGroup(int row,String fingerprint,List<String> live,String groupId,String url,OffsetDateTime at){
         if(at==null || !com.socialhub.grouppublishingtask.dispatch.GroupPublicationLink.matches(groupId,url)) return result(State.REVIEW_RECEIPT);
-        return planCells(row,fingerprint,live,url,at,false,false);
+        return planCells(row,fingerprint,live,url,at,false,false,false);
     }
     // Only called after the exact company M1 formula and row ownership are verified.
     static Result planFormulaTime(String platform,int row,String fingerprint,List<String> live,String externalId,String url,
                                   OffsetDateTime at,String groupId,boolean timeReady){
         if(groupId!=null ? at==null || !com.socialhub.grouppublishingtask.dispatch.GroupPublicationLink.matches(groupId,url)
                 : !validReceipt(platform,externalId,url,at)) return result(State.REVIEW_RECEIPT);
-        return planCells(row,fingerprint,live,url,at,true,timeReady);
+        return planCells(row,fingerprint,live,url,at,true,timeReady,groupId==null && "THREADS".equals(platform));
     }
     private static Result planCells(int row,String fingerprint,List<String> live,String url,OffsetDateTime at,
-                                    boolean formulaTime,boolean timeReady){
+                                    boolean formulaTime,boolean timeReady,boolean allowMixedThreads){
         if (row<2 || live==null || fingerprint==null) return result(State.REVIEW_SOURCE);
         String status=norm(cell(live,6)), link=cell(live,11), time=cell(live,12), expectedTime=VN.format(at);
         if (!Set.of("đăng","hoàn thành").contains(status)
@@ -73,7 +73,7 @@ public final class CompanySheetReceiptRules {
         List<String> copy=new ArrayList<>(live);
         while(copy.size()<25) copy.add("");
         copy.set(6,"Đăng"); copy.set(11,""); copy.set(12,"");
-        var parsed=CompanySheetRows.parse(row,copy);
+        var parsed=CompanySheetRows.parse(row,copy,allowMixedThreads);
         if(parsed.reason()!=CompanySheetRows.Reason.ELIGIBLE || !fingerprint.equals(parsed.fingerprint()))
             return result(State.REVIEW_SOURCE);
         if(status.equals("hoàn thành") && link.equals(url)) {

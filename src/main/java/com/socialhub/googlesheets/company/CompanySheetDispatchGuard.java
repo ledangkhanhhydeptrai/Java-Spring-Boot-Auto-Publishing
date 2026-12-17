@@ -222,7 +222,7 @@ public class CompanySheetDispatchGuard {
         try {
             var grid=google.read(r.spreadsheet(),r.gid(),r.number(),google.token(r.workspace()));
             CompanySheetRows.validateHeader(grid.header());
-            var source=CompanySheetRows.parse(r.number(),grid.row());
+            var source=CompanySheetRows.parse(r.number(),grid.row(),"THREADS".equals(r.platform()));
             if(allowCompletedDraft && "THREADS".equals(r.platform())
                     && CompanySheetCompletedDraftRules.skipWithoutPublishing(source.reason())){
                 if(source.reason()==CompanySheetRows.Reason.COMPLETED){
@@ -266,7 +266,7 @@ public class CompanySheetDispatchGuard {
             if (!CompanySheetDraftRules.matchesStoredMedia(source, stored.stream().map(Media::source).toList(),
                     stored.stream().map(Media::type).toList())) throw conflict("MEDIA_CHANGED");
             var media=stored.stream().map(m->new ThreadsPublishingService.MediaItem(m.id(),m.url(),m.type())).toList();
-            ThreadsPublishingService.validateMedia(media,false);
+            ThreadsPublishingService.validateMedia(media,"THREADS".equals(r.platform()) && "MIXED_CAROUSEL".equals(source.mediaType()));
             if ("FACEBOOK_PAGE".equals(r.platform()) && media.size()>10) throw conflict("MEDIA_CHANGED");
             // Text has no media or Drive receipts; exact empty snapshot was checked above.
             if(!media.isEmpty() && !Boolean.TRUE.equals(db.queryForObject("SELECT public.drive_media_sheet_matches(?,string_to_array(?,chr(10)))",Boolean.class,r.post(),CompanySheetDraftRules.mediaCell(source))))

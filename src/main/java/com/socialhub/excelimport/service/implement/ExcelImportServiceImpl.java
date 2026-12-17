@@ -101,7 +101,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             UUID socialAccountId,
             LocalTime publishTime
     ) {
-        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,null,false,false);
+        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,null,false,false,false);
     }
 
     @Override
@@ -112,7 +112,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
     ) {
         if (confirmedRows < 1 || confirmedRows > DriveMediaCenterService.MAX_DIRECT_SHEET_ROWS)
             throw badRequest("Invalid confirmed Direct Sheet row count");
-        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,confirmedRows,false,false);
+        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,confirmedRows,false,false,false);
     }
 
     @Override
@@ -121,7 +121,7 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             LocalTime publishTime, int confirmedRows) {
         if (confirmedRows < 1 || confirmedRows > DriveMediaCenterService.MAX_DIRECT_SHEET_ROWS)
             throw badRequest("Invalid confirmed Company Sheet row count");
-        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,confirmedRows,true,false);
+        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,confirmedRows,true,false,false);
     }
 
     @Override
@@ -130,12 +130,21 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             LocalTime publishTime, int confirmedRows) {
         if (confirmedRows < 1 || confirmedRows > DriveMediaCenterService.MAX_DIRECT_SHEET_ROWS)
             throw badRequest("Invalid confirmed Company Group row count");
-        return importExcelInternal(workspaceId,file,null,publishTime,confirmedRows,false,true);
+        return importExcelInternal(workspaceId,file,null,publishTime,confirmedRows,false,true,false);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public ExcelImportDto.View importCompanyThreadsSheet(UUID workspaceId, MultipartFile file, UUID socialAccountId,
+            LocalTime publishTime, int confirmedRows) {
+        if (confirmedRows < 1 || confirmedRows > DriveMediaCenterService.MAX_DIRECT_SHEET_ROWS)
+            throw badRequest("Invalid confirmed Company Threads row count");
+        return importExcelInternal(workspaceId,file,socialAccountId,publishTime,confirmedRows,false,false,true);
     }
 
     private ExcelImportDto.View importExcelInternal(
             UUID workspaceId, MultipartFile file, UUID socialAccountId,
-            LocalTime publishTime, Integer confirmedSheetRows, boolean companyFanpage, boolean companyGroup
+            LocalTime publishTime, Integer confirmedSheetRows, boolean companyFanpage, boolean companyGroup, boolean companyThreads
     ) {
         Workspace workspace = access.workspace(workspaceId);
         access.admin(workspaceId);
@@ -361,8 +370,15 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             // Resolve only rows that survive duplicate and published-evidence checks.
             // Missing or changed receipts abort the import transaction, never silently create a partial mapped import.
             List<DriveThreadsImportRules.Asset> mappedAssets = null;
+            if ("MIXED_CAROUSEL".equalsIgnoreCase(Objects.toString(row.explicitType(),"").strip())) {
+                if (!companyThreads || (!row.mappedMedia() && (row.media().size()!=2
+                        || !"VIDEO".equals(row.media().get(0).mediaType())
+                        || !"IMAGE".equals(row.media().get(1).mediaType())
+                        || row.media().stream().anyMatch(m->m.publicUrl()==null))))
+                    throw badRequest("Mixed carousel requires one verified video and one verified image");
+            }
             if(row.mappedMedia()){
-                mappedAssets = mappedSession.resolve(row.firstMedia(),row.secondMedia(),row.explicitType());
+                mappedAssets = mappedSession.resolve(row.firstMedia(),row.secondMedia(),row.explicitType(),companyThreads);
             }
             // 6. Tạo Post.
             Post post = new Post();
