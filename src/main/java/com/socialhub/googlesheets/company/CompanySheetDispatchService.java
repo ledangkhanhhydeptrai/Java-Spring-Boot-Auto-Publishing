@@ -351,9 +351,8 @@ public class CompanySheetDispatchService implements DisposableBean {
                         """ + CompanySheetUnavailableAccount.HELD_JOB + """
                         ))
                         """,Boolean.class,s.source())));
-                    state(s,held?"REVIEW_DUPLICATE_CONTENT":deferred?"REVIEW_MISSING_LINK":
-                        accountHeld?"WAIT_ACCOUNT_OR_QUOTA":
-                        afterSkippedRow==0?"IDLE":onlyCompleted?"SHEET_CAUGHT_UP":"SHEET_COMPLETED_DRAFTS",(deferred||accountHeld)?120:30);return;
+                    state(s,idleState(held,deferred,accountHeld,afterSkippedRow,onlyCompleted),
+                        (deferred||accountHeld)?120:30);return;
                 }
                 Work work=rows.getFirst();
                 if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
@@ -567,6 +566,15 @@ public class CompanySheetDispatchService implements DisposableBean {
                 next,s.source(),s.actor());
             return true;
         }));
+    }
+    // Only called after runnable work has been exhausted. A proved published receipt
+    // deferred for an unavailable account remains visible in the review counts, but
+    // does not make the active source itself a missing-link review.
+    static String idleState(boolean held,boolean deferred,boolean accountHeld,int afterSkippedRow,boolean onlyCompleted){
+        if(held) return "REVIEW_DUPLICATE_CONTENT";
+        if(accountHeld) return "WAIT_ACCOUNT_OR_QUOTA";
+        if(deferred) return "WAIT_NEW_CONTENT";
+        return afterSkippedRow==0?"IDLE":onlyCompleted?"SHEET_CAUGHT_UP":"SHEET_COMPLETED_DRAFTS";
     }
     private void state(Source s,String value,int seconds){
         db.update("UPDATE company_sheet_dispatch_status SET state=?,next_check_at=now()+make_interval(secs=>?),updated_at=now() WHERE source_id=? AND actor_user_id=? AND live_enabled=true",value,seconds,s.source(),s.actor());
