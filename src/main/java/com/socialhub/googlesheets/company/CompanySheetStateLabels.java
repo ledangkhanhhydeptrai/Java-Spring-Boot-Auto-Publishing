@@ -67,6 +67,7 @@ final class CompanySheetStateLabels {
             case "READY" -> "Sẵn sàng";
             case "SCANNING" -> "Đang quét bảng tính";
             case "CONFIRM_DRAFT" -> "Đang xác nhận bản nháp";
+            case "WAIT_MEDIA_INVALID" -> "Có dòng media không hợp lệ — các dòng hợp lệ vẫn được xử lý";
             case "WAIT_NEXT_PAGE" -> "Chờ quét trang tiếp theo";
             case "WAIT_NEXT_CYCLE" -> "Chờ chu kỳ quét tiếp theo";
             case "RETRY_SCAN" -> "Chờ quét lại";

@@ -85,6 +85,28 @@ public class CloudinaryStorageService {
         }
     }
 
+    /** Convert new still-image formats at upload; require an actual JPEG receipt. */
+    public String uploadNormalizedImage(byte[] imageBytes, String publicId) {
+        if (imageBytes == null || imageBytes.length == 0) throw new IllegalArgumentException("Image cannot be empty");
+        try {
+            Map<?, ?> result = cloudinary.uploader().upload(imageBytes, ObjectUtils.asMap(
+                    "resource_type", "image", "folder", "socialhub/posts",
+                    "public_id", publicId, "overwrite", false, "unique_filename", false,
+                    "format", "jpg"));
+            Object format = result.get("format");
+            Object secureUrl = result.get("secure_url");
+            if (!("jpg".equals(format) || "jpeg".equals(format))
+                    || !(secureUrl instanceof String url) || !CloudinaryImageUrl.isJpegDeliveryUrl(url)) {
+                throw new IllegalStateException("Cloudinary did not confirm JPEG conversion");
+            }
+            return url;
+        } catch (IOException | RuntimeException e) {
+            // Never expose provider URLs, authentication parameters or raw error messages.
+            log.warn("[CLOUDINARY] JPEG conversion failed | type={}", e.getClass().getSimpleName());
+            throw new IllegalStateException("Cloudinary JPEG conversion failed");
+        }
+    }
+
     public String uploadVideo(
             byte[] videoBytes,
             String publicId

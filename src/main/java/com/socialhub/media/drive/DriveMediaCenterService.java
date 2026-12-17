@@ -14,6 +14,12 @@ import java.util.*;
 /** Authorized media conversion and read-only mapping resolution. Never changes Posts or publishing jobs. */
 @Service
 public class DriveMediaCenterService {
+    /** Exact row-local validation signal; never use this for provider or authorization errors. */
+    public static final class UnsupportedMediaMime extends ApiException {
+        public UnsupportedMediaMime() {
+            super(HttpStatus.BAD_REQUEST,"Drive media plan rejected: Unsupported or unknown Drive media MIME");
+        }
+    }
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
     private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry;
     private final WorkspaceGoogleIdentityService identities;
@@ -320,6 +326,9 @@ public class DriveMediaCenterService {
                 }else items.add(toItem(workspace,a,convert));
             }
             return new Result(!convert,plan.fingerprint(),plan.bytes(),List.copyOf(items),plan.ignored());
+         } catch(DriveMediaPlan.UnsupportedMimeException e) {
+            log.warn("[DRIVE CENTER] Plan rejected: Unsupported or unknown Drive media MIME");
+            throw new UnsupportedMediaMime();
         } catch(ApiException e){throw e;} catch(IllegalArgumentException e){ log.warn("[DRIVE CENTER] Plan rejected: {}", safeReason(e)); throw new ApiException(HttpStatus.BAD_REQUEST,"Drive media plan rejected: "+e.getMessage());}
           catch(RuntimeException e){
               // Provider errors may include credentials or URLs: do not expose raw exception chains.
@@ -417,7 +426,7 @@ public class DriveMediaCenterService {
         };
     }
     private String lookupMapping(UUID workspace,DriveMediaPlan.Asset a){
-        return DrivePersistentMapping.lookup(mappingStore(),workspace,DriveMediaPlan.assetKey(workspace,a),()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a);},u->validUrl(a.type(),u));
+        return DrivePersistentMapping.lookup(mappingStore(),workspace,DriveMediaPlan.assetKey(workspace,a),()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a);},u->validAssetUrl(a,u));
     }
     private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert) {
         verifyAssetGrant(workspace,a);
@@ -427,22 +436,37 @@ public class DriveMediaCenterService {
             // All authorized service-account media use the same workspace-scoped receipt keys.
             if(persistentMappingEnabled) {
                 var resolved=DrivePersistentMapping.resolve(mappingStore(),workspace,key,()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a);},()->{
-                    byte[] bytes=client(workspace).download(a);
-                    return "IMAGE".equals(a.type())?cloudinary.uploadImage(bytes,key):cloudinary.uploadVideo(bytes,key);
-                },u->validUrl(a.type(),u));
+                    return uploadAsset(workspace,a,key);
+                },u->validAssetUrl(a,u));
                 return new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),resolved.url(),resolved.reused()?"REUSED_CACHE":"READY");
             }
             client(workspace).verifyRevision(a);
             url=cache.get(key);
-            if(url!=null) status="REUSED_CACHE";
+            if(url!=null) {
+                if(!validAssetUrl(a,url)) throw new IllegalStateException("Invalid cached media delivery URL");
+                status="REUSED_CACHE";
+            }
             else {
-                byte[] bytes=client(workspace).download(a);
-                url="IMAGE".equals(a.type())?cloudinary.uploadImage(bytes,key):cloudinary.uploadVideo(bytes,key);
-                if(!validUrl(a.type(),url)) throw new IllegalStateException("Cloudinary returned invalid delivery URL");
+                url=uploadAsset(workspace,a,key);
+                if(!validAssetUrl(a,url)) throw new IllegalStateException("Cloudinary returned invalid delivery URL");
                 cache.put(key,url); status="READY";
             }
         }
         return new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),url,status);
+    }
+    private String uploadAsset(UUID workspace, DriveMediaPlan.Asset asset, String key) {
+        byte[] bytes;
+        try {
+            bytes = client(workspace).download(asset);
+        } catch (DriveMediaPlan.UnsupportedMimeException rejected) {
+            throw new UnsupportedMediaMime();
+        }
+        if (DriveImageFormats.normalize(asset.mime())) return cloudinary.uploadNormalizedImage(bytes,key);
+        return "IMAGE".equals(asset.type()) ? cloudinary.uploadImage(bytes,key) : cloudinary.uploadVideo(bytes,key);
+    }
+    private static boolean validAssetUrl(DriveMediaPlan.Asset asset, String url) {
+        if (DriveImageFormats.normalize(asset.mime())) return CloudinaryImageUrl.isJpegDeliveryUrl(url);
+        return validUrl(asset.type(),url);
     }
     private static String safeReason(IllegalArgumentException e) {
         // Only log a known static category, not untrusted URLs, file names or credentials.

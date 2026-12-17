@@ -52,7 +52,8 @@ public class CompanySheetDraftService {
                           List<Account> sharedAccounts, UUID importAnchor, int eligible, List<Finding> findings,
                           String fingerprint, boolean confirmEnabled, boolean dispatchIntegrated, String targetPlatform, List<GroupAccount> sharedGroupAccounts) {}
     public record Request(Integer startRow, String fingerprint, boolean confirmImport) {}
-    public record Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated) {}
+    public record Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated,
+                         int deferredMediaRows) {}
     private record Plan(Preview preview, List<CompanySheetRows.Row> selected, Set<Integer> heldRows) {}
     private record StoredMedia(String type, String source, String publicUrl) {}
     boolean importEnabled(String platform) {
@@ -289,7 +290,7 @@ public class CompanySheetDraftService {
                 // Filter only AFTER revalidating the complete preview fingerprint and lease.
                 // No binding is created for a rejected row: the next cycle can retry it.
                 var selected=withoutBlockedMediaRows(plan.selected(),blockedMediaRows);
-                if(selected.isEmpty()) return new Result(source,null,0,p.nextRow(),false);
+                if(selected.isEmpty()) return new Result(source,null,0,p.nextRow(),false,blockedMediaRows.size());
                 for(var row:selected) {
                     String media=CompanySheetDraftRules.mediaCell(row);
                     if(DriveMediaCenterService.containsDrive(media,"")) {
@@ -321,7 +322,7 @@ public class CompanySheetDraftService {
                             source,row.rowNumber(),row.fingerprint(),post,plan.heldRows().contains(row.rowNumber())?"CROSS_SOURCE_DUPLICATE":null)!=1)
                         throw conflict("Không lưu được liên kết nguồn; rollback");
                 }
-                return new Result(source,imported.id(),selected.size(),p.nextRow(),false);
+                return new Result(source,imported.id(),selected.size(),p.nextRow(),false,blockedMediaRows.size());
             }));
         } finally {slots.release();}
     }
@@ -373,11 +374,13 @@ public class CompanySheetDraftService {
                     // Cache only verified media. A bad shared URL must not let another row pass.
                     checked.add(key);
                 } catch(ApiException ex) {
-                    if(ex instanceof RowMediaMismatch mismatch) {
+                    String reason=ex instanceof RowMediaMismatch mismatch ? mismatch.reason
+                            : ex instanceof DriveMediaCenterService.UnsupportedMediaMime ? "MEDIA_UNSUPPORTED_MIME" : null;
+                    if(reason!=null) {
                         blocked.add(row.rowNumber());
                         org.slf4j.LoggerFactory.getLogger(getClass()).warn(
                                 "Company Sheet media row deferred source={} row={} column={} stage={} http={} reason={}",
-                                source,row.rowNumber(),media.column(),stage,ex.status.value(),mismatch.reason);
+                                source,row.rowNumber(),media.column(),stage,ex.status.value(),reason);
                         break;
                     }
                     // Authorization, provider, mapping, stale source and other errors remain fail-closed.

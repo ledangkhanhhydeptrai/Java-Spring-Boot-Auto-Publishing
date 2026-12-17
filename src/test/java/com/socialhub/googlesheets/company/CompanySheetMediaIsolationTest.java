@@ -68,6 +68,39 @@ class CompanySheetMediaIsolationTest {
         verify(drive,never()).direct(any(),any(),anyBoolean());
         verifyNoInteractions(importer);
     }
+    @Test void unsupportedMimeAtP34DefersWholeRowAndImportsOtherRows() {
+        when(drive.restore(w,request(GOOD))).thenReturn(mapped("IMAGE"));
+        when(drive.restore(w,request(BAD))).thenThrow(new DriveMediaCenterService.UnsupportedMediaMime());
+        when(drive.restore(w,request(LATER))).thenReturn(mapped("IMAGE"));
+        var rows=List.of(row(33,media("P",GOOD)),row(34,media("P",BAD),media("Q",LATER)),
+                row(35,media("P",LATER)),row(36,media("P",BAD)));
+        var blocked=service.prepareAutomaticMedia(w,source,claim,rows);
+        assertEquals(Set.of(34,36),blocked);
+        assertEquals(List.of(33,35),CompanySheetDraftService.withoutBlockedMediaRows(rows,blocked)
+                .stream().map(CompanySheetRows.Row::rowNumber).toList());
+        verify(drive,times(2)).restore(w,request(BAD));
+        verify(drive).restore(w,request(LATER));
+        verifyNoInteractions(importer);
+        // Fixing the file permits the same row in the next discovery cycle.
+        doReturn(mapped("IMAGE")).when(drive).restore(w,request(BAD));
+        assertTrue(service.prepareAutomaticMedia(w,source,claim,rows).isEmpty());
+    }
+    @Test void unrelatedBadRequestStillAbortsInsteadOfSkipping() {
+        var error=new ApiException(HttpStatus.BAD_REQUEST,"Unrelated validation failure");
+        when(drive.restore(w,request(BAD))).thenThrow(error);
+        assertSame(error,assertThrows(ApiException.class,()->service.prepareAutomaticMedia(w,source,claim,
+                List.of(row(34,media("P",BAD)),row(35,media("P",LATER))))));
+        verify(drive,never()).restore(w,request(LATER));
+    }
+    @Test void unsupportedMimeAfterRestoreAlsoDefersWholeRow() {
+        when(drive.restore(w,request(BAD))).thenReturn(result("IMAGE",null));
+        when(drive.direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true)))
+                .thenThrow(new DriveMediaCenterService.UnsupportedMediaMime());
+        when(drive.restore(w,request(LATER))).thenReturn(mapped("IMAGE"));
+        var rows=List.of(row(34,media("P",BAD)),row(35,media("P",LATER)));
+        assertEquals(Set.of(34),service.prepareAutomaticMedia(w,source,claim,rows));
+        verify(drive).restore(w,request(LATER));
+    }
     @Test void allRowsDeferredCanReturnZeroWithoutCreatingAnImport() {
         when(drive.restore(w,request(BAD))).thenReturn(new DriveMediaCenterService.Result(true,"a".repeat(64),0,List.of(),List.of()));
         var rows=List.of(row(127,media("P",BAD)));

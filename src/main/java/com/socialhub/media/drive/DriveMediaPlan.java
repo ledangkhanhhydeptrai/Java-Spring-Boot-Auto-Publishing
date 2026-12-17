@@ -11,6 +11,10 @@ import java.util.regex.Pattern;
 /** Pure planning layer: no HTTP, database or publishing side effects. */
 public final class DriveMediaPlan {
     private DriveMediaPlan() {}
+    /** A definite media-format rejection, distinct from permission, transport and budget failures. */
+    static final class UnsupportedMimeException extends IllegalArgumentException {
+        UnsupportedMimeException() { super("Unsupported or unknown Drive media MIME"); }
+    }
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9_-]{10,200}");
     private static final Pattern KEY = Pattern.compile("[A-Za-z0-9_-]{1,200}");
     public static final String FOLDER = "application/vnd.google-apps.folder";
@@ -115,7 +119,7 @@ public final class DriveMediaPlan {
     }
     public static String assetKey(UUID workspace,Asset asset) {
         if(asset.driveId()==null || asset.version()==null) throw new IllegalArgumentException("Drive revision is required");
-        return "drive_v2_"+sha256(workspace+"|"+asset.driveId()+"|"+asset.version()+"|"+asset.md5()+"|"+asset.type());
+        return "drive_v2_"+sha256(workspace+"|"+asset.driveId()+"|"+asset.version()+"|"+asset.md5()+"|"+asset.type()+(DriveImageFormats.normalize(asset.mime())?"|jpg-v1":""));
     }
     private static final class State {
         final Drive drive; final Limits limits; final List<Asset> assets=new ArrayList<>(); final List<String> ignored=new ArrayList<>();
@@ -141,10 +145,11 @@ public final class DriveMediaPlan {
                 return;
             }
             if("application/vnd.google-apps.shortcut".equals(f.mime())) throw new IllegalArgumentException("Drive shortcuts are not supported; share the target file/folder instead");
+            if(f.mime()==null || f.mime().isBlank()) throw new UnsupportedMimeException();
             String type=switch(f.mime()) {
                 case "image/jpeg","image/png","image/webp" -> "IMAGE";
                 case "video/mp4","video/quicktime" -> "VIDEO";
-                default -> null;
+                default -> DriveImageFormats.normalize(f.mime()) ? "IMAGE" : null;
             };
             if(type==null) {
                 // A known audio peak sidecar is not a publishable media file. Report it, never upload it.
@@ -152,7 +157,7 @@ public final class DriveMediaPlan {
                     ignored.add(f.id()+" | "+f.name()+" | audio peak sidecar"); return;
                 }
                 if(root||f.mime().startsWith("image/")||f.mime().startsWith("video/")||f.mime().equals("application/octet-stream"))
-                    throw new IllegalArgumentException("Unsupported or unknown Drive media MIME: "+f.mime());
+                    throw new UnsupportedMimeException();
                 ignored.add(f.id()+" | "+f.name()+" | "+f.mime()); return;
             }
             if(!f.downloadable()||f.size()<1||f.version()==null||!f.version().matches("[0-9]+")||f.md5()==null||!f.md5().matches("(?i)[a-f0-9]{32}"))
@@ -172,8 +177,9 @@ public final class DriveMediaPlan {
             case "image/png" -> b.length>=8 && Arrays.equals(Arrays.copyOf(b,8),new byte[]{(byte)137,80,78,71,13,10,26,10});
             case "image/webp" -> b.length>=12 && ascii(b,0,"RIFF") && ascii(b,8,"WEBP");
             case "video/mp4","video/quicktime" -> b.length>=12 && ascii(b,4,"ftyp");
-            default -> false;
+            default -> DriveImageFormats.valid(a.mime(),b);
         };
+        if(!valid && DriveImageFormats.normalize(a.mime())) throw new UnsupportedMimeException();
         if(!valid) throw new IllegalStateException("Drive bytes do not match supported media format");
     }
     private static boolean ascii(byte[] bytes,int offset,String s) {

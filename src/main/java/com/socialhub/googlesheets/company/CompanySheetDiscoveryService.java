@@ -188,11 +188,13 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             stage="PREVIEW";
             var p=drafts.preview(c.workspace(),c.source(),new CompanySheetDraftService.Request(c.row(),null,false));
             int imported=0;
+            int deferredMediaRows=0;
             if(p.eligible()>0) {
                 stage="CONFIRM_DRAFT";
                 var r=drafts.confirmAutomatic(c.workspace(),c.source(),
                         new CompanySheetDraftService.Request(c.row(),p.fingerprint(),true),c.token());
                 imported=r.imported();
+                deferredMediaRows=r.deferredMediaRows();
             }
             stage="ADVANCE_CURSOR";
             Integer nextRow=p.nextRow();
@@ -208,6 +210,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             var next=CompanySheetDiscoveryRules.afterPage(nextRow);
             String state=p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
                     p.scanLimitReached()&&next.cycleComplete()?"SCAN_LIMIT":
+                    deferredMediaRows>0?"WAIT_MEDIA_INVALID":
                     next.cycleComplete()?"WAIT_NEXT_CYCLE":"WAIT_NEXT_PAGE";
             db.update("""
                     UPDATE company_sheet_discovery SET next_row=?,

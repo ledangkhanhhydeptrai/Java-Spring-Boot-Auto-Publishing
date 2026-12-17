@@ -10,6 +10,12 @@ import java.util.Locale;
 public final class CloudinaryImageUrl {
     private CloudinaryImageUrl() {}
 
+    public static boolean isJpegDeliveryUrl(String value) {
+        if (!isDirectImageUrl(value)) return false;
+        String filename = URI.create(value.trim()).getRawPath().toLowerCase(Locale.ROOT);
+        return filename.endsWith(".jpg") || filename.endsWith(".jpeg");
+    }
+
     public static boolean isDirectImageUrl(String value) {
         if (value == null || value.isBlank()) return false;
         try {
