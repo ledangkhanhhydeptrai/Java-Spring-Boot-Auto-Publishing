@@ -15,6 +15,15 @@ public final class DriveMediaPlan {
     static final class UnsupportedMimeException extends IllegalArgumentException {
         UnsupportedMimeException() { super("Unsupported or unknown Drive media MIME"); }
     }
+    /** Only an otherwise verified file exceeding the selected byte ceiling. */
+    static final class MediaSizeException extends IllegalArgumentException {
+        final String type;
+        final long bytes, limit;
+        MediaSizeException(String type,long bytes,long limit) {
+            super("Drive file exceeds configured "+type+" size limit");
+            this.type=type; this.bytes=bytes; this.limit=limit;
+        }
+    }
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9_-]{10,200}");
     private static final Pattern KEY = Pattern.compile("[A-Za-z0-9_-]{1,200}");
     public static final String FOLDER = "application/vnd.google-apps.folder";
@@ -162,7 +171,8 @@ public final class DriveMediaPlan {
             }
             if(!f.downloadable()||f.size()<1||f.version()==null||!f.version().matches("[0-9]+")||f.md5()==null||!f.md5().matches("(?i)[a-f0-9]{32}"))
                 throw new IllegalArgumentException("Drive file lacks download permission, size or revision checksum");
-            if(f.size()>(type.equals("IMAGE")?limits.maxImage():limits.maxVideo())) throw new IllegalArgumentException("Drive file exceeds configured "+type+" size limit");
+            long limit=type.equals("IMAGE")?limits.maxImage():limits.maxVideo();
+            if(f.size()>limit) throw new MediaSizeException(type,f.size(),limit);
             if(seenAssets.add("drive:"+f.id())) add(new Asset(source,f.id(),key,f.name(),f.mime(),f.size(),f.version(),f.md5(),type,null));
         }
     }

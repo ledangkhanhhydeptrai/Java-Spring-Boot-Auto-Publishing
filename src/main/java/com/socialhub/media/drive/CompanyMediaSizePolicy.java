@@ -1,0 +1,31 @@
+package com.socialhub.media.drive;
+
+/** Provider file-size limits are separate from the existing in-memory transport budget.
+ * Applies to original Drive bytes conservatively; never promises provider acceptance.
+ * Threads: https://developers.facebook.com/documentation/threads/posts#media-specifications
+ * Facebook: version-specific Page Photos reference. Unknown versions retain a conservative ceiling.
+ */
+public final class CompanyMediaSizePolicy {
+    static final long MIB = 1024L * 1024L;
+    static final long TRANSPORT_VIDEO_MAX = 95 * MIB; // GoogleDriveMediaClient.verifyRevision
+    static final long TRANSPORT_IMAGE_MAX = 10 * MIB; // DriveMediaPlan.Limits
+    static final long THREADS_VIDEO_MAX = 1_000_000_000L;
+    static final long THREADS_IMAGE_MAX = 8_000_000L;
+    private CompanyMediaSizePolicy() {}
+
+    static DriveMediaPlan.Limits resolve(String platform, String graphVersion, int transferVideoMb,
+                                         DriveMediaPlan.Limits legacy) {
+        if (!"THREADS".equals(platform) && !"FACEBOOK_PAGE".equals(platform)) return legacy;
+        if (transferVideoMb < 1 || transferVideoMb > 95)
+            throw new IllegalArgumentException("Invalid company video transport limit");
+        long providerImage = "THREADS".equals(platform) ? THREADS_IMAGE_MAX
+                : "v23.0".equals(graphVersion) ? 10_000_000L : 4_000_000L;
+        long videoTransfer = Math.min(TRANSPORT_VIDEO_MAX, transferVideoMb * MIB);
+        long video = "THREADS".equals(platform) ? Math.min(videoTransfer, THREADS_VIDEO_MAX) : videoTransfer;
+        long image = Math.min(Math.min(legacy.maxImage(), TRANSPORT_IMAGE_MAX), providerImage);
+        // One bounded source plan, not a Sheet-wide limit. Actual upload is sequential.
+        int fileLimit = Math.min(legacy.maxFiles(), 20);
+        return new DriveMediaPlan.Limits(fileLimit, legacy.maxEntries(), legacy.maxDepth(),
+                image, video, Math.multiplyExact((long) fileLimit, Math.max(image,video)));
+    }
+}

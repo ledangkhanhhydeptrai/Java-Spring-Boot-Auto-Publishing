@@ -20,6 +20,12 @@ public class DriveMediaCenterService {
             super(HttpStatus.BAD_REQUEST,"Drive media plan rejected: Unsupported or unknown Drive media MIME");
         }
     }
+    /** Exact size rejection; safe for Company Sheet to defer only this row. */
+    public static final class MediaSizeRejected extends ApiException {
+        public MediaSizeRejected(String type,long bytes,long limit) {
+            super(HttpStatus.BAD_REQUEST,"Drive "+type+" size "+bytes+" exceeds effective limit "+limit+" bytes");
+        }
+    }
     /** Only upload/format conversion failed after an authorized Drive download.
      * Not emitted for admission, authorization, stale source or mapping failures. */
     public static final class MediaUploadPending extends ApiException {
@@ -48,6 +54,12 @@ public class DriveMediaCenterService {
     @Value("${app.media.drive-center.max-image-mb:10}") private int maxImage;
     @Value("${app.media.drive-center.max-video-mb:50}") private int maxVideo;
     @Value("${app.media.drive-center.max-total-mb:250}") private int maxTotal;
+    // Separate from provider maximum: existing byte-array transport is limited to 95 MiB.
+    @Value("${app.media.drive-center.company-transfer-video-mb:95}") private int companyTransferVideoMb;
+    @Value("${app.facebook.graph-version:v23.0}") private String facebookGraphVersion;
+    private DriveMediaPlan.Limits companyLimits(String platform) {
+        return CompanyMediaSizePolicy.resolve(platform,facebookGraphVersion,companyTransferVideoMb,limits());
+    }
     public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db,DriveRootRegistry registry,WorkspaceGoogleIdentityService identities){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;this.registry=registry;this.identities=identities;}
     private GoogleDriveMediaClient client(UUID workspace){
         return identities.workspaceIdentityEnabled(workspace)?drive.withWorkspaceToken(()->identities.workspaceDriveToken(workspace)):drive;
@@ -173,6 +185,17 @@ public class DriveMediaCenterService {
         if(!persistentMappingEnabled)throw new ApiException(HttpStatus.FORBIDDEN,"Persistent Drive mapping not enabled");
         return execute(workspace,new Cells(req.first(),req.second()),null,false,false,false,true);
     }
+    public Result restoreCompanyMedia(UUID workspace,Request req,String platform) {
+        authorize(workspace);
+        if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
+        if(!persistentMappingEnabled)throw new ApiException(HttpStatus.FORBIDDEN,"Persistent Drive mapping not enabled");
+        return execute(workspace,new Cells(req.first(),req.second()),null,false,false,false,true,companyLimits(platform));
+    }
+    public Result convertCompanyMedia(UUID workspace,Request req,String platform) {
+        authorize(workspace);
+        if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
+        return execute(workspace,new Cells(req.first(),req.second()),req.fingerprint(),req.confirmUpload(),true,false,false,companyLimits(platform));
+    }
     public record RestoreStatus(String state,Result plan,String note) {}
     /** One source, read-only; missing source permission is a normal result. Role denial stays 403. */
     public RestoreStatus restoreStatus(UUID workspace,Request req) {
@@ -233,23 +256,28 @@ public class DriveMediaCenterService {
         private ThreadsImportSession(UUID workspace,int maxSources,int maxAssets){
             this.workspace=workspace;this.maxSources=maxSources;this.maxAssets=maxAssets;
         }
-        private VerifiedImportSource sourcePlan(String source) {
+        private VerifiedImportSource sourcePlan(String source,String companyPlatform) {
             long now = System.nanoTime();
-            var cached = sourcePlans.get(source);
+            String cacheKey=Objects.toString(companyPlatform,"")+"\n"+source;
+            var cached = sourcePlans.get(cacheKey);
             if (cached != null && now - cached.checkedAtNanos() < IMPORT_REUSE_NANOS)
                 return cached;
+            var bounds=companyLimits(companyPlatform);
             var plan = scopedPlan(workspace, new Cells(source, ""),
-                    new DriveMediaPlan.Limits(Math.min(maxFiles,20),maxEntries,maxDepth,
-                            maxImage*1048576L,maxVideo*1048576L,maxTotal*1048576L));
+                    new DriveMediaPlan.Limits(Math.min(bounds.maxFiles(),20),bounds.maxEntries(),bounds.maxDepth(),
+                            bounds.maxImage(),bounds.maxVideo(),bounds.maxTotal()));
             var fresh = new VerifiedImportSource(plan, now, new HashMap<>());
-            sourcePlans.put(source, fresh);
+            sourcePlans.put(cacheKey, fresh);
             return fresh;
         }
         public List<DriveThreadsImportRules.Asset> resolve(String first,String second,String type){
             return resolve(first,second,type,false);
         }
         public List<DriveThreadsImportRules.Asset> resolve(String first,String second,String type,boolean companyThreads){
-            return resolveThreadsImport(this,first,second,type,companyThreads);
+            return resolveThreadsImport(this,first,second,type,companyThreads,companyThreads?"THREADS":null);
+        }
+        public List<DriveThreadsImportRules.Asset> resolveCompany(String first,String second,String type,String platform) {
+            return resolveThreadsImport(this,first,second,type,"THREADS".equals(platform),platform);
         }
     }
     private static final long IMPORT_REUSE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
@@ -258,7 +286,7 @@ public class DriveMediaCenterService {
 
     /** Resolve each original D/E source in order. All files must have a verified receipt.
         No downloads/uploads, no batch mutation. Folder expansion is bounded by the existing Threads limit. */
-    private List<DriveThreadsImportRules.Asset> resolveThreadsImport(ThreadsImportSession session,String first,String second,String explicitType,boolean companyThreads){
+    private List<DriveThreadsImportRules.Asset> resolveThreadsImport(ThreadsImportSession session,String first,String second,String explicitType,boolean companyThreads,String companyPlatform){
         UUID workspace=session.workspace;
         if(!mappedThreadsImport(workspace))throw new ApiException(HttpStatus.FORBIDDEN,"Mapped Threads import disabled");
         var slot=admit(workspace,false);
@@ -276,11 +304,11 @@ public class DriveMediaCenterService {
                         log.warn("[DRIVE IMPORT] Source budget exceeded: workspace={} sources={} limit={}",workspace,session.sources,session.maxSources);
                         throw new ApiException(HttpStatus.BAD_REQUEST,"Mapped Threads import source budget exceeded; transaction not imported");
                     }
-                    var resolvedSource = session.sourcePlan(source);
+                    var resolvedSource = session.sourcePlan(source,companyPlatform);
                     var plan = resolvedSource.plan();
                     if(!plan.ignored().isEmpty())throw new IllegalArgumentException("Folder contains unsupported entries; review before import");
                     totalBytes=Math.addExact(totalBytes,plan.bytes());
-                    if(totalBytes>maxTotal*1048576L)throw new IllegalArgumentException("Total media bytes exceed configured limit");
+                    if(totalBytes>companyLimits(companyPlatform).maxTotal())throw new IllegalArgumentException("Total media bytes exceed configured limit");
                     for(var a:plan.assets()){
                         if(out.size()>=MAX_THREADS_MEDIA_PER_POST)throw new IllegalArgumentException("Threads supports at most 20 media");
                         if(++session.assets>session.maxAssets){
@@ -320,11 +348,14 @@ public class DriveMediaCenterService {
         return execute(workspace,cells,expected,confirm,convert,savePlan,false);
     }
     private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert,boolean savePlan,boolean restore) {
+        return execute(workspace,cells,expected,confirm,convert,savePlan,restore,limits());
+    }
+    private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert,boolean savePlan,boolean restore,DriveMediaPlan.Limits bounds) {
         if(convert&&(!confirm||expected==null||!expected.matches("[a-f0-9]{64}"))) throw new ApiException(HttpStatus.BAD_REQUEST,"Preview first and confirm upload with fingerprint");
         var slot=admit(workspace,convert);
         try(slot;var lease=MaintenanceGate.tryEnter()) {
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
-            var plan=plan(workspace,cells);
+            var plan=scopedPlan(workspace,cells,bounds);
             if(convert&&!plan.fingerprint().equals(expected)) throw new ApiException(HttpStatus.CONFLICT,"Source media changed; preview again");
             if(!convert && savePlan) batchPlans.put(workspace,new SavedPlan(plan,cells));
             if(convert && plan.assets().size()>10) throw new ApiException(HttpStatus.BAD_REQUEST,"Use convert-batch for a large plan");
@@ -336,7 +367,10 @@ public class DriveMediaCenterService {
                 }else items.add(toItem(workspace,a,convert));
             }
             return new Result(!convert,plan.fingerprint(),plan.bytes(),List.copyOf(items),plan.ignored());
-         } catch(DriveMediaPlan.UnsupportedMimeException e) {
+         } catch(DriveMediaPlan.MediaSizeException e) {
+            log.warn("[DRIVE CENTER] File size rejected type={} bytes={} limit={}",e.type,e.bytes,e.limit);
+            throw new MediaSizeRejected(e.type,e.bytes,e.limit);
+        } catch(DriveMediaPlan.UnsupportedMimeException e) {
             log.warn("[DRIVE CENTER] Plan rejected: Unsupported or unknown Drive media MIME");
             throw new UnsupportedMediaMime();
         } catch(ApiException e){throw e;} catch(IllegalArgumentException e){ log.warn("[DRIVE CENTER] Plan rejected: {}", safeReason(e)); throw new ApiException(HttpStatus.BAD_REQUEST,"Drive media plan rejected: "+e.getMessage());}

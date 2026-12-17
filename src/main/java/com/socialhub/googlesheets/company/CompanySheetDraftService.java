@@ -266,7 +266,7 @@ public class CompanySheetDraftService {
                     throw conflict("Sheet, tài khoản hoặc dữ liệu import thay đổi; preview lại");
                 if(initial.selected().isEmpty()) throw conflict("Không có dòng mới đủ điều kiện");
                 preparation=prepareMediaBatch(w,source,claim,initial.selected(),
-                        "THREADS".equals(initial.preview().targetPlatform()));
+                        "THREADS".equals(initial.preview().targetPlatform()),initial.preview().targetPlatform());
             } else {
                 preparation=null; // manual confirmation retains its original validation path
             }
@@ -359,6 +359,9 @@ public class CompanySheetDraftService {
         return Set.copyOf(blocked);
     }
     CompanySheetMediaBatch prepareMediaBatch(UUID w,UUID source,UUID claim,List<CompanySheetRows.Row> rows,boolean incremental) {
+        return prepareMediaBatch(w,source,claim,rows,incremental,"THREADS");
+    }
+    CompanySheetMediaBatch prepareMediaBatch(UUID w,UUID source,UUID claim,List<CompanySheetRows.Row> rows,boolean incremental,String platform) {
         int uploaded=0;
         long started=System.nanoTime();
         Set<String> checked=new HashSet<>();
@@ -377,7 +380,7 @@ public class CompanySheetDraftService {
                 if(drive.beginThreadsImport(w)==null) throw conflict("Cần bật Persistent Drive Mapping");
                 String stage="RESTORE";
                 try {
-                    var restored=drive.restore(w,new DriveMediaCenterService.Request(url,"",null,false));
+                    var restored=drive.restoreCompanyMedia(w,new DriveMediaCenterService.Request(url,"",null,false),platform);
                     // O:Y is one file per cell. Never discard or substitute an attachment.
                     requireSingleMedia(restored,media.expectedType());
                     if(restored.items().getFirst().publicUrl()==null) {
@@ -389,7 +392,7 @@ public class CompanySheetDraftService {
                         stage="CONVERT";
                         // Count attempts, not only successes, against the existing upload budget.
                         uploaded++;
-                        var result=drive.direct(w,new DriveMediaCenterService.Request(url,"",restored.fingerprint(),true),true);
+                        var result=drive.convertCompanyMedia(w,new DriveMediaCenterService.Request(url,"",restored.fingerprint(),true),platform);
                         requireSingleMedia(result,media.expectedType());
                         if(result.items().getFirst().publicUrl()==null) throw conflict("Chưa có mapping Cloudinary sau chuyển đổi");
                         org.slf4j.LoggerFactory.getLogger(getClass()).info(
@@ -399,7 +402,8 @@ public class CompanySheetDraftService {
                     checked.add(key);
                 } catch(ApiException ex) {
                     String reason=ex instanceof RowMediaMismatch mismatch ? mismatch.reason
-                            : ex instanceof DriveMediaCenterService.UnsupportedMediaMime ? "MEDIA_UNSUPPORTED_MIME" : null;
+                            : ex instanceof DriveMediaCenterService.UnsupportedMediaMime ? "MEDIA_UNSUPPORTED_MIME"
+                            : ex instanceof DriveMediaCenterService.MediaSizeRejected ? "MEDIA_SIZE_EXCEEDED" : null;
                     if(reason!=null) {
                         batch.invalid(row.rowNumber());
                         valid=false;

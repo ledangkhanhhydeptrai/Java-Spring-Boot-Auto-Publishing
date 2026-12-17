@@ -378,7 +378,10 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                     throw badRequest("Mixed carousel requires one verified video and one verified image");
             }
             if(row.mappedMedia()){
-                mappedAssets = mappedSession.resolve(row.firstMedia(),row.secondMedia(),row.explicitType(),companyThreads);
+                mappedAssets = (companyThreads || companyFanpage || companyGroup)
+                        ? mappedSession.resolveCompany(row.firstMedia(),row.secondMedia(),row.explicitType(),
+                            companyThreads?"THREADS":companyFanpage?"FACEBOOK_PAGE":"FACEBOOK_GROUP")
+                        : mappedSession.resolve(row.firstMedia(),row.secondMedia(),row.explicitType());
             }
             // 6. Tạo Post.
             Post post = new Post();

@@ -53,56 +53,69 @@ class CompanySheetMediaIsolationTest {
         return result(type,"https://res.cloudinary.com/test/image/upload/test.png");
     }
     @Test void wrongTypeDefersWholeRowAndSharedBadUrlDoesNotPass() {
-        when(drive.restore(w,request(GOOD))).thenReturn(mapped("IMAGE"));
-        when(drive.restore(w,request(BAD))).thenReturn(mapped("VIDEO"));
-        when(drive.restore(w,request(LATER))).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(GOOD),"THREADS")).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(mapped("VIDEO"));
+        when(drive.restoreCompanyMedia(w,request(LATER),"THREADS")).thenReturn(mapped("IMAGE"));
         var rows=List.of(row(126,media("P",GOOD)),row(127,media("P",BAD),media("Q",GOOD)),
                 row(128,media("P",BAD)),row(129,media("P",LATER)),row(130,media("P",GOOD)));
         var blocked=service.prepareAutomaticMedia(w,source,claim,rows);
         assertEquals(Set.of(127,128),blocked);
         assertEquals(List.of(126,129,130),CompanySheetDraftService.withoutBlockedMediaRows(rows,blocked)
                 .stream().map(CompanySheetRows.Row::rowNumber).toList());
-        verify(drive,times(2)).restore(w,request(BAD));
-        verify(drive,times(1)).restore(w,request(GOOD));
-        verify(drive).restore(w,request(LATER));
-        verify(drive,never()).direct(any(),any(),anyBoolean());
+        verify(drive,times(2)).restoreCompanyMedia(w,request(BAD),"THREADS");
+        verify(drive,times(1)).restoreCompanyMedia(w,request(GOOD),"THREADS");
+        verify(drive).restoreCompanyMedia(w,request(LATER),"THREADS");
+        verify(drive,never()).convertCompanyMedia(any(),any(),anyString());
         verifyNoInteractions(importer);
     }
     @Test void unsupportedMimeAtP34DefersWholeRowAndImportsOtherRows() {
-        when(drive.restore(w,request(GOOD))).thenReturn(mapped("IMAGE"));
-        when(drive.restore(w,request(BAD))).thenThrow(new DriveMediaCenterService.UnsupportedMediaMime());
-        when(drive.restore(w,request(LATER))).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(GOOD),"THREADS")).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenThrow(new DriveMediaCenterService.UnsupportedMediaMime());
+        when(drive.restoreCompanyMedia(w,request(LATER),"THREADS")).thenReturn(mapped("IMAGE"));
         var rows=List.of(row(33,media("P",GOOD)),row(34,media("P",BAD),media("Q",LATER)),
                 row(35,media("P",LATER)),row(36,media("P",BAD)));
         var blocked=service.prepareAutomaticMedia(w,source,claim,rows);
         assertEquals(Set.of(34,36),blocked);
         assertEquals(List.of(33,35),CompanySheetDraftService.withoutBlockedMediaRows(rows,blocked)
                 .stream().map(CompanySheetRows.Row::rowNumber).toList());
-        verify(drive,times(2)).restore(w,request(BAD));
-        verify(drive).restore(w,request(LATER));
+        verify(drive,times(2)).restoreCompanyMedia(w,request(BAD),"THREADS");
+        verify(drive).restoreCompanyMedia(w,request(LATER),"THREADS");
         verifyNoInteractions(importer);
         // Fixing the file permits the same row in the next discovery cycle.
-        doReturn(mapped("IMAGE")).when(drive).restore(w,request(BAD));
+        doReturn(mapped("IMAGE")).when(drive).restoreCompanyMedia(w,request(BAD),"THREADS");
         assertTrue(service.prepareAutomaticMedia(w,source,claim,rows).isEmpty());
+    }
+    @Test void oversizeVideoDefersOnlyThatRowAndNextRowIsReady() {
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS"))
+                .thenThrow(new DriveMediaCenterService.MediaSizeRejected("VIDEO",100_000_000,99_614_720));
+        when(drive.restoreCompanyMedia(w,request(LATER),"THREADS")).thenReturn(mapped("IMAGE"));
+        var rows=List.of(row(2,new CompanySheetRows.Media("O",BAD,"VIDEO")),row(3,media("P",LATER)));
+        var batch=service.prepareMediaBatch(w,source,claim,rows,true,"THREADS");
+        assertEquals(Set.of(3),batch.readyRows());
+        assertEquals(1,batch.invalidRows());
+        assertNull(batch.resumeRow());
+        assertFalse(batch.uploadRetry());
+        verify(drive).restoreCompanyMedia(w,request(LATER),"THREADS");
+        verifyNoInteractions(importer);
     }
     @Test void unrelatedBadRequestStillAbortsInsteadOfSkipping() {
         var error=new ApiException(HttpStatus.BAD_REQUEST,"Unrelated validation failure");
-        when(drive.restore(w,request(BAD))).thenThrow(error);
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenThrow(error);
         assertSame(error,assertThrows(ApiException.class,()->service.prepareAutomaticMedia(w,source,claim,
                 List.of(row(34,media("P",BAD)),row(35,media("P",LATER))))));
-        verify(drive,never()).restore(w,request(LATER));
+        verify(drive,never()).restoreCompanyMedia(w,request(LATER),"THREADS");
     }
     @Test void unsupportedMimeAfterRestoreAlsoDefersWholeRow() {
-        when(drive.restore(w,request(BAD))).thenReturn(result("IMAGE",null));
-        when(drive.direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true)))
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(result("IMAGE",null));
+        when(drive.convertCompanyMedia(eq(w),any(DriveMediaCenterService.Request.class),eq("THREADS")))
                 .thenThrow(new DriveMediaCenterService.UnsupportedMediaMime());
-        when(drive.restore(w,request(LATER))).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(LATER),"THREADS")).thenReturn(mapped("IMAGE"));
         var rows=List.of(row(34,media("P",BAD)),row(35,media("P",LATER)));
         assertEquals(Set.of(34),service.prepareAutomaticMedia(w,source,claim,rows));
-        verify(drive).restore(w,request(LATER));
+        verify(drive).restoreCompanyMedia(w,request(LATER),"THREADS");
     }
     @Test void allRowsDeferredCanReturnZeroWithoutCreatingAnImport() {
-        when(drive.restore(w,request(BAD))).thenReturn(new DriveMediaCenterService.Result(true,"a".repeat(64),0,List.of(),List.of()));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(new DriveMediaCenterService.Result(true,"a".repeat(64),0,List.of(),List.of()));
         var rows=List.of(row(127,media("P",BAD)));
         var blocked=service.prepareAutomaticMedia(w,source,claim,rows);
         assertEquals(Set.of(127),blocked);
@@ -113,15 +126,15 @@ class CompanySheetMediaIsolationTest {
         var rows=List.of(row(127,media("P",BAD)),row(128,media("P",LATER)));
         for(var status:List.of(HttpStatus.CONFLICT,HttpStatus.FORBIDDEN,HttpStatus.UNAUTHORIZED,HttpStatus.TOO_MANY_REQUESTS,HttpStatus.SERVICE_UNAVAILABLE)) {
             var error=new ApiException(status,"provider error");
-            doAnswer(invocation->{throw error;}).when(drive).restore(w,request(BAD));
+            doAnswer(invocation->{throw error;}).when(drive).restoreCompanyMedia(w,request(BAD),"THREADS");
             assertSame(error,assertThrows(ApiException.class,()->service.prepareAutomaticMedia(w,source,claim,rows)));
         }
-        verify(drive,never()).restore(w,request(LATER));
+        verify(drive,never()).restoreCompanyMedia(w,request(LATER),"THREADS");
         verifyNoInteractions(importer);
     }
     @Test void missingMappingAfterConvertIsNotSilentlyDeferred() {
-        when(drive.restore(w,request(BAD))).thenReturn(result("IMAGE",null));
-        when(drive.direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true))).thenReturn(result("IMAGE",null));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(result("IMAGE",null));
+        when(drive.convertCompanyMedia(eq(w),any(DriveMediaCenterService.Request.class),eq("THREADS"))).thenReturn(result("IMAGE",null));
         assertEquals(HttpStatus.CONFLICT,assertThrows(ApiException.class,
                 ()->service.prepareAutomaticMedia(w,source,claim,List.of(row(127,media("P",BAD))))).status);
         verifyNoInteractions(importer);
@@ -131,33 +144,33 @@ class CompanySheetMediaIsolationTest {
         for(int n=2;n<=7;n++) {
             String url="https://drive.google.com/file/d/batchFile000"+n+"/view";
             rows.add(row(n,media("P",url)));
-            when(drive.restore(w,request(url))).thenReturn(result("IMAGE",null));
+            when(drive.restoreCompanyMedia(w,request(url),"THREADS")).thenReturn(result("IMAGE",null));
         }
-        when(drive.direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true))).thenReturn(mapped("IMAGE"));
+        when(drive.convertCompanyMedia(eq(w),any(DriveMediaCenterService.Request.class),eq("THREADS"))).thenReturn(mapped("IMAGE"));
         var batch=service.prepareMediaBatch(w,source,claim,rows,true);
         assertEquals(Set.of(2,3,4,5,6),batch.readyRows());
         assertEquals(7,batch.resumeRow());
         assertFalse(batch.uploadRetry());
-        verify(drive,times(5)).direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true));
+        verify(drive,times(5)).convertCompanyMedia(eq(w),any(DriveMediaCenterService.Request.class),eq("THREADS"));
     }
     @Test void failedSecondAttachmentDoesNotImportFirstAttachmentAlone() {
-        when(drive.restore(w,request(GOOD))).thenReturn(mapped("IMAGE"));
-        when(drive.restore(w,request(BAD))).thenReturn(result("IMAGE",null));
-        when(drive.direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true)))
+        when(drive.restoreCompanyMedia(w,request(GOOD),"THREADS")).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(result("IMAGE",null));
+        when(drive.convertCompanyMedia(eq(w),any(DriveMediaCenterService.Request.class),eq("THREADS")))
                 .thenThrow(new DriveMediaCenterService.MediaUploadPending());
         var rows=List.of(row(26,media("P",GOOD)),row(28,media("P",GOOD),media("Q",BAD)),row(29,media("P",LATER)));
         var batch=service.prepareMediaBatch(w,source,claim,rows,true);
         assertEquals(Set.of(26),batch.readyRows());
         assertEquals(29,batch.resumeRow());
         assertTrue(batch.uploadRetry());
-        verify(drive,never()).restore(w,request(LATER));
+        verify(drive,never()).restoreCompanyMedia(w,request(LATER),"THREADS");
     }
     @Test void generic503AndAuthorizationErrorsRemainFailClosed() {
-        when(drive.restore(w,request(GOOD))).thenReturn(mapped("IMAGE"));
-        when(drive.restore(w,request(BAD))).thenReturn(result("IMAGE",null));
+        when(drive.restoreCompanyMedia(w,request(GOOD),"THREADS")).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(result("IMAGE",null));
         for(var status:List.of(HttpStatus.SERVICE_UNAVAILABLE,HttpStatus.TOO_MANY_REQUESTS,HttpStatus.FORBIDDEN,HttpStatus.UNAUTHORIZED,HttpStatus.CONFLICT)) {
             var error=new ApiException(status,"provider error");
-            doThrow(error).when(drive).direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true));
+            doThrow(error).when(drive).convertCompanyMedia(eq(w),any(DriveMediaCenterService.Request.class),eq("THREADS"));
             assertSame(error,assertThrows(ApiException.class,()->service.prepareMediaBatch(w,source,claim,
                 List.of(row(26,media("P",GOOD)),row(28,media("P",BAD))),true)));
         }
@@ -165,7 +178,7 @@ class CompanySheetMediaIsolationTest {
     @Test void revokedClaimDoesNotCallMediaProvider() {
         when(db.queryForObject(anyString(),eq(Boolean.class),eq(w),eq(source),eq(actor),eq(claim))).thenReturn(false);
         assertThrows(ApiException.class,()->service.prepareAutomaticMedia(w,source,claim,List.of(row(127,media("P",BAD)))));
-        verify(drive,never()).restore(any(),any());
+        verify(drive,never()).restoreCompanyMedia(any(),any(),anyString());
         verifyNoInteractions(importer);
     }
 }
