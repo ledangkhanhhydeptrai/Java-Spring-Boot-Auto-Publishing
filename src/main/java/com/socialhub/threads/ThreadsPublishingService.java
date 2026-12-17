@@ -359,22 +359,13 @@ public class ThreadsPublishingService {
         try {
             SocialAccount account=accounts.findById(accountId).orElseThrow();
             String token=decrypt(account.accessTokenEncrypted);
-            // Meta token debugger. No URL, response, token or exception details are logged.
-            var request=HttpRequest.newBuilder(URI.create("https://graph.threads.net/debug_token?input_token="+enc(token)))
-                .timeout(Duration.ofSeconds(15)).header("Authorization","Bearer TH|"+longTextAppId+"|"+longTextAppSecret).GET().build();
-            var response=http.send(request,HttpResponse.BodyHandlers.ofString());
-            if(response.statusCode()!=200) {
-                log.warn("[THREADS] Reply permission verification unavailable accountId={} http={}",accountId,response.statusCode());
-                return false;
+            var grant = ThreadsReplyGrant.verify(http, json, longTextAppId, longTextAppSecret,
+                    account.externalAccountId, token, false);
+            if (!grant.verified()) {
+                log.warn("[THREADS] Reply permission verification accountId={} outcome={} http={} code={} subcode={}",
+                        accountId, grant.outcome(), grant.http(), grant.code(), grant.subcode());
             }
-            var data=json.readTree(response.body()).path("data");
-            if(!data.path("is_valid").isBoolean() || !data.path("is_valid").booleanValue()
-                || !longTextAppId.equals(data.path("app_id").asText())
-                || !account.externalAccountId.equals(data.path("user_id").asText())
-                || !data.path("scopes").isArray())return false;
-            var scopes=new java.util.HashSet<String>();
-            data.path("scopes").forEach(scope->{if(scope.isTextual())scopes.add(scope.asText());});
-            return scopes.containsAll(List.of("threads_basic","threads_content_publish","threads_manage_replies"));
+            return grant.verified();
         } catch(Exception e){
             if(e instanceof InterruptedException)Thread.currentThread().interrupt();
             log.warn("[THREADS] Reply permission verification failed accountId={} type={}",accountId,e.getClass().getSimpleName());

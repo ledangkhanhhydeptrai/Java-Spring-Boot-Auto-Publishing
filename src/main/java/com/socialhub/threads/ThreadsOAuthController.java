@@ -212,7 +212,14 @@ public class ThreadsOAuthController {
             String name = me.path("username").asText(externalId);
             if (reconnectAccountId != null) {
                 if (!externalId.equals(target.externalAccountId)) return back("account_mismatch", workspaceId);
-                if (expiresIn <= 0 || !verifyReplyGrant(externalId, accessToken)) return back("reply_permission_unverified", workspaceId);
+                if (expiresIn <= 0) return back("reply_token_invalid", workspaceId);
+                var grant = ThreadsReplyGrant.verify(http, json, appId, appSecret, externalId, accessToken, true);
+                if (!grant.verified()) {
+                    org.slf4j.LoggerFactory.getLogger(ThreadsOAuthController.class).warn(
+                            "THREADS_RECONNECT_VERIFY accountId={} outcome={} http={} code={} subcode={}",
+                            reconnectAccountId, grant.outcome(), grant.http(), grant.code(), grant.subcode());
+                    return back(grant.outcome().redirect, workspaceId);
+                }
                 if (!permission.canAdmin(workspaceId, flow.userId())) return back("access_denied");
                 if (!storage.reconnect(workspaceId, reconnectAccountId, externalId, name, accessToken, expiresIn))
                     return back("account_mismatch", workspaceId);
@@ -224,21 +231,6 @@ public class ThreadsOAuthController {
             // Never include tokens, codes, secrets, or upstream response bodies in redirects.
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             return back("connection_failed", workspaceId);
-        }
-    }
-
-    private boolean verifyReplyGrant(String externalId, String token) {
-        try {
-            // Same verification contract as the V85 long-text publisher. Fail closed;
-            // preserve the previous credential when the new token cannot be verified.
-            var request = HttpRequest.newBuilder(URI.create("https://graph.threads.net/debug_token?input_token=" + enc(token)))
-                    .timeout(java.time.Duration.ofSeconds(15))
-                    .header("Authorization", "Bearer TH|" + appId + "|" + appSecret).GET().build();
-            var result = http.send(request, HttpResponse.BodyHandlers.ofString());
-            return result.statusCode() == 200 && ThreadsReplyGrant.hasReplyGrant(json.readTree(result.body()), appId, externalId);
-        } catch (Exception e) {
-            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
-            return false;
         }
     }
 
