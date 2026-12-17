@@ -130,7 +130,17 @@ public class CompanySheetSourceService {
     }
     Integer nextApprovedRow(UUID workspace,UUID id,int start) {
         var source=get(workspace,id);
-        return audit.nextApprovedRow(workspace,source.spreadsheetUrl(),source.gid(),source.tabName(),start);
+        var rows=audit.approvalRows(workspace,source.spreadsheetUrl(),source.gid(),source.tabName());
+        Integer next=CompanySheetDiscoveryRules.nextApprovedRow(rows,start);
+        CompanySheetApprovalSnapshot.observe(workspace,id,rows);
+        return next;
+    }
+    /** Statistics only; never used as a dispatch or import authorization. */
+    void refreshApprovalCounts(UUID workspace,UUID id) {
+        if(!CompanySheetApprovalSnapshot.reserveRefresh(workspace,id)) return;
+        var source=get(workspace,id);
+        var rows=audit.approvalRows(workspace,source.spreadsheetUrl(),source.gid(),source.tabName());
+        CompanySheetApprovalSnapshot.observe(workspace,id,rows);
     }
     private static boolean requireEnabled(EnabledRequest request) {
         try { return CompanySheetSourceRules.enabled(request == null ? null : request.desiredEnabled()); }

@@ -187,6 +187,18 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             if(!sources.get(c.workspace(),c.source()).desiredEnabled()) { release(c); return; }
             stage="PREVIEW";
             var p=drafts.preview(c.workspace(),c.source(),new CompanySheetDraftService.Request(c.row(),null,false));
+            // A page with no selected Threads rows already reads G:G for the
+            // cursor below. Otherwise refresh source statistics at a bounded rate.
+            // Counts are informational: a failed extra read must not block import.
+            boolean cursorWillRead=p.nextRow()!=null && p.eligible()==0 && !p.scanLimitReached()
+                    && "THREADS".equals(p.targetPlatform());
+            if(!cursorWillRead) {
+                try { sources.refreshApprovalCounts(c.workspace(),c.source()); }
+                catch(RuntimeException unavailable) {
+                    if(Thread.currentThread().isInterrupted()) throw unavailable;
+                    LoggerFactory.getLogger(getClass()).debug("Company Sheet source counts unavailable source={}",c.source());
+                }
+            }
             int imported=0;
             int deferredMediaRows=0;
             if(p.eligible()>0) {

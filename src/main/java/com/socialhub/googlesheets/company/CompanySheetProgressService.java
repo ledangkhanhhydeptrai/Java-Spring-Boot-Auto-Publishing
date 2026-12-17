@@ -16,7 +16,8 @@ public class CompanySheetProgressService {
     public record Source(UUID sourceId,String brand,String gid,int priority,boolean desiredEnabled,
                          boolean discoveryEnabled,String discoveryState,int nextScanRow,OffsetDateTime lastScanAt,
                          long importedRows,long drafts,long sheetCompleted,List<Integer> timeReviewRows,long pending,long processing,long published,
-                         long failed,long review,String targetPlatform,boolean dispatchIntegrated,boolean writebackIntegrated) {}
+                         long failed,long review,String targetPlatform,boolean dispatchIntegrated,boolean writebackIntegrated,
+                         CompanySheetApprovalSnapshot.Summary sheetCounts) {}
     public record Account(UUID accountId,String displayName,String status,long jobs,long pending,
                           long processing,long published,long failed,long review,String platform) {}
     public record GroupAccount(String accountId,String displayName,String status,long tasks,long pending,long processing,long published,long failed,long review) {}
@@ -93,6 +94,7 @@ public class CompanySheetProgressService {
                 WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?)
             ), totals AS (
                 SELECT source_id,count(*) total,
+                    array_agg(source_row_number ORDER BY source_row_number) imported_row_numbers,
                     count(*) FILTER (WHERE state='DRAFT') drafts,
                     string_agg(candidate,',' ORDER BY source_row_number) FILTER (WHERE state='DRAFT') candidates,
                     count(*) FILTER (WHERE state='PENDING') pending,
@@ -112,16 +114,22 @@ public class CompanySheetProgressService {
                      ELSE dis.last_state END,
                 coalesce(dis.next_row,2),dis.last_scan_at,
                 coalesce(t.total,0),coalesce(t.drafts,0),coalesce(t.pending,0),
-                coalesce(t.processing,0),coalesce(t.published,0),coalesce(t.failed,0),coalesce(t.review,0),s.target_platform,t.candidates
+                coalesce(t.processing,0),coalesce(t.published,0),coalesce(t.failed,0),coalesce(t.review,0),s.target_platform,t.candidates,t.imported_row_numbers
             FROM company_sheet_sources s
             LEFT JOIN totals t ON t.source_id=s.id
             LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
             WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?) ORDER BY s.priority,s.created_at,s.id
             """,(rs,n)->{
                 var observed=SheetCompletionView.summarize(workspace,rs.getObject(1,UUID.class),rs.getString(18));
+                var rowNumbers=rs.getArray(19);
+                CompanySheetApprovalSnapshot.Summary sheetCounts;
+                try {
+                    sheetCounts=CompanySheetApprovalSnapshot.summarize(workspace,rs.getObject(1,UUID.class),
+                            rowNumbers==null ? new Object[0] : (Object[])rowNumbers.getArray());
+                } finally { if(rowNumbers!=null) rowNumbers.free(); }
                 return new Source(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getInt(4),
                 rs.getBoolean(5),rs.getBoolean(6),rs.getString(7),rs.getInt(8),rs.getObject(9,OffsetDateTime.class),
-                rs.getLong(10),rs.getLong(11)-observed.completed(),observed.completed(),observed.timeReviewRows(),rs.getLong(12),rs.getLong(13),rs.getLong(14),rs.getLong(15),rs.getLong(16),rs.getString(17),integrated(rs.getString(17)),integrated(rs.getString(17)));},
+                rs.getLong(10),rs.getLong(11)-observed.completed(),observed.completed(),observed.timeReviewRows(),rs.getLong(12),rs.getLong(13),rs.getLong(14),rs.getLong(15),rs.getLong(16),rs.getString(17),integrated(rs.getString(17)),integrated(rs.getString(17)),sheetCounts);},
                 workspace,filter,filter,workspace,filter,filter);
         var accounts=db.query("""
             WITH jobs AS (

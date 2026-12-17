@@ -85,9 +85,12 @@ public class CompanySheetAuditService {
                 false, Map.copyOf(counts), List.copyOf(rows));
     }
     Integer nextApprovedRow(UUID workspace,String url,String gid,String expectedTab,int start) {
+        return CompanySheetDiscoveryRules.nextApprovedRow(approvalRows(workspace,url,gid,expectedTab),start);
+    }
+    List<List<String>> approvalRows(UUID workspace,String url,String gid,String expectedTab) {
         String tab=sheets.tabNameForGid(workspace,url,gid);
         if(!expectedTab.equals(tab)) throw bad("Tên tab nguồn thay đổi");
-        return CompanySheetDiscoveryRules.nextApprovedRow(sheets.companyApprovalColumn(workspace,url,tab),start);
+        return sheets.companyApprovalColumn(workspace,url,tab);
     }
     String documentTitle(UUID workspace, CompanySheetSourceRules.Identity identity, String expectedTab) {
         return sheets.documentTitleForTab(workspace, identity.url(), identity.gid(), expectedTab);
