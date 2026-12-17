@@ -38,6 +38,23 @@ public class ThreadsTokenStorage {
         account.tokenExpiresAt = account.lastConnectedAt.plusSeconds(Math.max(0, expiresIn));
         accounts.save(account);
     }
+    /** Never create a row during reauthorization, even if the account was deleted mid-flow. */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean reconnect(UUID workspaceId, UUID accountId, String externalId,
+                             String name, String token, long expiresIn) throws Exception {
+        SocialAccount account = accounts.findThreadsForReconnect(workspaceId, accountId).orElse(null);
+        if (account == null || !"THREADS".equals(account.platform)
+                || !externalId.equals(account.externalAccountId)) return false;
+        String encrypted = encrypt(token);
+        account.displayName = name;
+        account.status = "CONNECTED";
+        account.accessTokenEncrypted = encrypted;
+        account.lastConnectedAt = OffsetDateTime.now(ZoneOffset.UTC);
+        account.tokenExpiresAt = account.lastConnectedAt.plusSeconds(Math.max(0, expiresIn));
+        accounts.save(account);
+        return true;
+    }
+
     private String encrypt(String plaintext) throws Exception {
         byte[] key = Base64.getDecoder().decode(tokenKey);
         if (key.length != 32) throw new IllegalArgumentException("THREADS_TOKEN_ENCRYPTION_KEY must be a Base64 encoded 32-byte key");

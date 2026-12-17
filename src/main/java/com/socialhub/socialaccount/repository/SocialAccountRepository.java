@@ -30,6 +30,17 @@ public interface SocialAccountRepository
             """, nativeQuery = true)
     boolean hasPublishingJobs(@Param("id") UUID id);
 
+    Optional<SocialAccount> findByIdAndWorkspaceIdAndPlatform(UUID id, UUID workspaceId, String platform);
+
+    // Reauthorization may update only this existing Threads row in the authorized workspace.
+    @Query(value = """
+            SELECT a.* FROM social_accounts a
+            WHERE a.id = :id AND a.workspace_id = :workspaceId AND a.platform = 'THREADS'
+            FOR UPDATE
+            """, nativeQuery = true)
+    Optional<SocialAccount> findThreadsForReconnect(
+            @Param("workspaceId") UUID workspaceId, @Param("id") UUID id);
+
     List<SocialAccount> findByWorkspaceId(UUID workspaceId);
 
     boolean existsByWorkspaceIdAndPlatformAndExternalAccountId(
