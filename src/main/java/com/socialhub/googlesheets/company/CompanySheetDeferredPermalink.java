@@ -26,9 +26,7 @@ final class CompanySheetDeferredPermalink {
         AND NOT EXISTS(SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id
             AND (pa.status IS DISTINCT FROM 'SUCCESS' OR pa.finished_at IS NULL OR pa.finished_at<pa.started_at))
         AND NOT EXISTS(SELECT 1 FROM company_sheet_threads_parts part WHERE part.job_id=j.id AND part.state IS DISTINCT FROM 'PUBLISHED')
-        AND EXISTS(SELECT 1 FROM social_accounts a JOIN threads_account_health_alerts h ON h.account_id=a.id
-            WHERE a.id=j.social_account_id AND a.platform='THREADS' AND a.workspace_id=s.workspace_id
-              AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
-              AND (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at))
-        """;
+        AND EXISTS(SELECT 1 FROM social_accounts a
+            WHERE a.id=j.social_account_id AND a.platform='THREADS' AND a.workspace_id=s.workspace_id AND
+        """ + CompanySheetUnavailableAccount.ACCOUNT + ")";
 }

@@ -308,6 +308,7 @@ public class CompanySheetDispatchService implements DisposableBean {
             int afterSkippedRow=0;
             boolean onlyCompleted=true;
             boolean timeLookupUsed=false;
+            boolean heldTarget=false;
             while(true){
                 var rows=db.query("""
                     SELECT d.source_row_number,d.post_id,j.id,
@@ -324,8 +325,8 @@ public class CompanySheetDispatchService implements DisposableBean {
                     LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number AND wb.job_id=j.id
                     WHERE d.source_id=? AND d.hold_reason IS NULL AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
                     AND NOT coalesce((
-                    """ + CompanySheetDeferredPermalink.PREDICATE + """
-                    ),false)
+                    """ + CompanySheetDeferredPermalink.PREDICATE + " OR (" + CompanySheetUnavailableAccount.HELD_JOB + """
+                    )),false)
                     AND (NOT ? OR j.id IS NOT NULL OR d.post_id IS NULL OR d.source_row_number>?)
                     ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
                              d.source_row_number,j.id LIMIT 2
@@ -341,8 +342,18 @@ public class CompanySheetDispatchService implements DisposableBean {
                         """ + CompanySheetDeferredPermalink.PREDICATE + """
                         ))
                         """,Boolean.class,s.source()));
+                    boolean accountHeld=heldTarget || (threads && Boolean.TRUE.equals(db.queryForObject("""
+                        SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows d
+                          JOIN company_sheet_sources s ON s.id=d.source_id
+                          JOIN publishing_jobs j ON j.post_id=d.post_id
+                          JOIN company_sheet_dispatch_jobs m ON m.source_id=d.source_id AND m.source_row_number=d.source_row_number
+                          WHERE d.source_id=? AND d.hold_reason IS NULL AND (
+                        """ + CompanySheetUnavailableAccount.HELD_JOB + """
+                        ))
+                        """,Boolean.class,s.source())));
                     state(s,held?"REVIEW_DUPLICATE_CONTENT":deferred?"REVIEW_MISSING_LINK":
-                        afterSkippedRow==0?"IDLE":onlyCompleted?"SHEET_CAUGHT_UP":"SHEET_COMPLETED_DRAFTS",deferred?120:30);return;
+                        accountHeld?"WAIT_ACCOUNT_OR_QUOTA":
+                        afterSkippedRow==0?"IDLE":onlyCompleted?"SHEET_CAUGHT_UP":"SHEET_COMPLETED_DRAFTS",(deferred||accountHeld)?120:30);return;
                 }
                 Work work=rows.getFirst();
                 if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
@@ -435,6 +446,15 @@ public class CompanySheetDispatchService implements DisposableBean {
                 String media=verified.media();
                 var account=threads?choose(s.workspace(),verified.targetExternalId()):chooseFanpage(s.workspace());
                 if(account.isEmpty()){
+                    // A verified explicit target can be held without changing its destination.
+                    // Do not bypass unknown mapping, ordinary quotas or an empty workspace pool.
+                    if(threads && verified.targetExternalId()!=null && unavailableTarget(s.workspace(),verified.targetExternalId())){
+                        if(!guard.draft(s.source(),work.row(),false).equals(draft) || work.row()<=afterSkippedRow)
+                            throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
+                        afterSkippedRow=work.row();
+                        heldTarget=true;
+                        continue;
+                    }
                     state(s,"WAIT_ACCOUNT_OR_QUOTA",60);return;
                 }
                 UUID a=account.get();
@@ -527,6 +547,13 @@ public class CompanySheetDispatchService implements DisposableBean {
             """,(rs,n)->rs.getObject(1,UUID.class),w,targetExternalId,targetExternalId,cap);
         for(UUID id:ids){if(Thread.currentThread().isInterrupted())break;if(publisher.companyQuotaAvailable(w,id))return Optional.of(id);}
         return Optional.empty();
+    }
+    private boolean unavailableTarget(UUID workspace,String externalId){
+        return Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM social_accounts a
+               WHERE a.workspace_id=? AND a.platform='THREADS' AND a.external_account_id=? AND
+            """ + CompanySheetUnavailableAccount.ACCOUNT + ")",
+            Boolean.class,workspace,externalId));
     }
     private boolean waitForBrandCooldown(Source s){
         return Boolean.TRUE.equals(tx.execute(st->{

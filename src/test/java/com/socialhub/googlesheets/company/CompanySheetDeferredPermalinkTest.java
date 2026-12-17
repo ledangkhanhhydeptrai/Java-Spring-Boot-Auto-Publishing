@@ -24,7 +24,7 @@ class CompanySheetDeferredPermalinkTest {
                     "CREATE TEMP TABLE company_sheet_receipt_writeback(job_id text,source_id text,source_row_number int) ON COMMIT DROP",
                     "CREATE TEMP TABLE publishing_attempts(publishing_job_id text, attempt_number int,status text,started_at timestamptz,finished_at timestamptz) ON COMMIT DROP",
                     "CREATE TEMP TABLE company_sheet_threads_parts(job_id text,state text) ON COMMIT DROP",
-                    "CREATE TEMP TABLE social_accounts(id text,platform text,workspace_id text,last_connected_at timestamptz) ON COMMIT DROP",
+                    "CREATE TEMP TABLE social_accounts(id text,platform text,workspace_id text,last_connected_at timestamptz,status text,token_expires_at timestamptz,access_token_encrypted text) ON COMMIT DROP",
                     "CREATE TEMP TABLE threads_account_health_alerts(account_id text,state text,changed_at timestamptz) ON COMMIT DROP",
                     "INSERT INTO company_sheet_sources VALUES ('s','w','THREADS')",
                     "INSERT INTO company_sheet_draft_rows VALUES ('s',250,'p'),('s',251,'draft')",
@@ -32,7 +32,7 @@ class CompanySheetDeferredPermalinkTest {
                     "INSERT INTO publishing_jobs VALUES ('j','p','a','PUBLISHED',now(),'123',NULL,NULL,NULL,1)",
                     "INSERT INTO posts VALUES ('p','w'),('draft','w')",
                     "INSERT INTO publishing_attempts VALUES ('j',1,'SUCCESS',now(),now())",
-                    "INSERT INTO social_accounts VALUES ('a','THREADS','w',now()-interval '1 day')",
+                    "INSERT INTO social_accounts VALUES ('a','THREADS','w',now()-interval '1 day','CONNECTED',now()+interval '1 day','test')",
                     "INSERT INTO threads_account_health_alerts VALUES ('a','AUTH_INVALID',now())");
                 assertTrue(deferred(connection,250));
                 assertFalse(deferred(connection,251),"Independent draft must not disappear");
@@ -64,6 +64,22 @@ class CompanySheetDeferredPermalinkTest {
                     connection.releaseSavepoint(save);
                 }
                 assertTrue(deferred(connection,250));
+                // No incident is needed when the persisted connection itself is unavailable.
+                execute(connection,"UPDATE threads_account_health_alerts SET state='RECOVERED'",
+                    "UPDATE social_accounts SET status='DISCONNECTED'");
+                assertTrue(deferred(connection,250));
+                execute(connection,"UPDATE publishing_jobs SET status='PENDING'");
+                assertTrue(held(connection,250));
+                assertFalse(held(connection,251));
+                execute(connection,"UPDATE publishing_jobs SET status='PROCESSING'");
+                assertFalse(held(connection,250),"In-flight jobs are never skipped");
+                execute(connection,"UPDATE publishing_jobs SET status='NEEDS_REVIEW'");
+                assertTrue(held(connection,250),"Uncertain result stays held, never retried");
+                execute(connection,"UPDATE publishing_jobs SET locked_until=now()");
+                assertFalse(held(connection,250),"Existing lease must keep the guard");
+                execute(connection,"UPDATE publishing_jobs SET locked_until=NULL",
+                    "UPDATE social_accounts SET status='CONNECTED'");
+                assertFalse(held(connection,250),"Recovered identity returns to normal review flow");
             } finally { connection.rollback(); }
         }
     }
@@ -71,9 +87,15 @@ class CompanySheetDeferredPermalinkTest {
         try(var st=c.createStatement()){for(String statement:sql) st.execute(statement);}
     }
     private static boolean deferred(Connection c,int row) throws Exception {
+        return selected(c,row,CompanySheetDeferredPermalink.PREDICATE);
+    }
+    private static boolean held(Connection c,int row) throws Exception {
+        return selected(c,row,CompanySheetUnavailableAccount.HELD_JOB);
+    }
+    private static boolean selected(Connection c,int row,String predicate) throws Exception {
         try(var st=c.prepareStatement("""
             SELECT coalesce((
-            """+CompanySheetDeferredPermalink.PREDICATE+"""
+            """+predicate+"""
             ),false) FROM company_sheet_draft_rows d
             JOIN company_sheet_sources s ON s.id=d.source_id
             LEFT JOIN publishing_jobs j ON j.post_id=d.post_id
