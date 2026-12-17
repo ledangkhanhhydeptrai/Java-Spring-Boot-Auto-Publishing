@@ -23,7 +23,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** One outstanding company row per source; strict mapping permits fair Threads source selection. No blind retries. */
+/** One active publication per source; confirmed receipts awaiting reauthorization remain review-only. No blind retries. */
 @Service
 public class CompanySheetDispatchService implements DisposableBean {
     private final JdbcTemplate db;
@@ -318,17 +318,31 @@ public class CompanySheetDispatchService implements DisposableBean {
                              WHEN j.status='PUBLISHED' THEN 'WAIT_WRITEBACK' ELSE j.status END,
                         m.job_id IS NOT NULL AND m.job_id=j.id
                     FROM company_sheet_draft_rows d
+                    JOIN company_sheet_sources s ON s.id=d.source_id
                     LEFT JOIN publishing_jobs j ON j.post_id=d.post_id
                     LEFT JOIN company_sheet_dispatch_jobs m ON m.source_id=d.source_id AND m.source_row_number=d.source_row_number
                     LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number AND wb.job_id=j.id
                     WHERE d.source_id=? AND d.hold_reason IS NULL AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
+                    AND NOT coalesce((
+                    """ + CompanySheetDeferredPermalink.PREDICATE + """
+                    ),false)
                     AND (NOT ? OR j.id IS NOT NULL OR d.post_id IS NULL OR d.source_row_number>?)
                     ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
                              d.source_row_number,j.id LIMIT 2
                     """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,afterSkippedRow,threads);
                 if(rows.isEmpty()){
                     boolean held=Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows WHERE source_id=? AND hold_reason IS NOT NULL)",Boolean.class,s.source()));
-                    state(s,held?"REVIEW_DUPLICATE_CONTENT":afterSkippedRow==0?"IDLE":onlyCompleted?"SHEET_CAUGHT_UP":"SHEET_COMPLETED_DRAFTS",30);return;
+                    boolean deferred=threads && Boolean.TRUE.equals(db.queryForObject("""
+                        SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows d
+                          JOIN company_sheet_sources s ON s.id=d.source_id
+                          JOIN publishing_jobs j ON j.post_id=d.post_id
+                          JOIN company_sheet_dispatch_jobs m ON m.source_id=d.source_id AND m.source_row_number=d.source_row_number
+                          WHERE d.source_id=? AND d.hold_reason IS NULL AND (
+                        """ + CompanySheetDeferredPermalink.PREDICATE + """
+                        ))
+                        """,Boolean.class,s.source()));
+                    state(s,held?"REVIEW_DUPLICATE_CONTENT":deferred?"REVIEW_MISSING_LINK":
+                        afterSkippedRow==0?"IDLE":onlyCompleted?"SHEET_CAUGHT_UP":"SHEET_COMPLETED_DRAFTS",deferred?120:30);return;
                 }
                 Work work=rows.getFirst();
                 if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
@@ -488,7 +502,11 @@ public class CompanySheetDispatchService implements DisposableBean {
               WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now()
                 AND (CAST(? AS text) IS NULL OR external_account_id=?)
                 AND nullif(btrim(access_token_encrypted),'') IS NOT NULL
-                AND external_account_id ~ '^[0-9]+$' ORDER BY external_account_id,id)
+                AND external_account_id ~ '^[0-9]+$'
+                AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=social_accounts.id
+                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
+                    AND (social_accounts.last_connected_at IS NULL OR h.changed_at>=social_accounts.last_connected_at))
+                ORDER BY external_account_id,id)
             SELECT i.id FROM identities i
             CROSS JOIN LATERAL (
               WITH js AS (SELECT j.id,j.status,j.published_at FROM social_accounts a JOIN publishing_jobs j ON j.social_account_id=a.id

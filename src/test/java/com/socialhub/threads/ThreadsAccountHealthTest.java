@@ -16,6 +16,13 @@ class ThreadsAccountHealthTest {
         assertNull(ThreadsAccountHealth.classify(429,"4"));
         assertNull(ThreadsAccountHealth.classify(503,"0"));
     }
+    @Test void permalinkAuthErrorsStopGetRetriesButTemporaryErrorsDoNot() {
+        assertTrue(ThreadsPublishingService.permalinkAuthRejected(new ThreadsPublishingService.ThreadsApiException("permalink GET",401,null,null)));
+        assertTrue(ThreadsPublishingService.permalinkAuthRejected(new ThreadsPublishingService.ThreadsApiException("permalink GET",403,null,null)));
+        assertTrue(ThreadsPublishingService.permalinkAuthRejected(new ThreadsPublishingService.ThreadsApiException("permalink GET",400,"190",null)));
+        assertFalse(ThreadsPublishingService.permalinkAuthRejected(new ThreadsPublishingService.ThreadsApiException("permalink GET",429,"4",null)));
+        assertFalse(ThreadsPublishingService.permalinkAuthRejected(new IllegalStateException("invalid permalink")));
+    }
     @Test void temporaryErrorsDoNotCreateAuthAlert() {
         JdbcTemplate db=mock(JdbcTemplate.class);
         ThreadsAccountHealth.rejected(db,UUID.randomUUID(),429,"4","0");

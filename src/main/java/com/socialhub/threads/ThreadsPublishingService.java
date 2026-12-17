@@ -305,7 +305,10 @@ public class ThreadsPublishingService {
         access.admin(workspace);
         if (!Boolean.TRUE.equals(db.queryForObject("""
             SELECT EXISTS(SELECT 1 FROM social_accounts WHERE id=? AND workspace_id=? AND platform='THREADS'
-              AND status='CONNECTED' AND token_expires_at>now() AND external_account_id ~ '^[0-9]+$')
+              AND status='CONNECTED' AND token_expires_at>now() AND external_account_id ~ '^[0-9]+$'
+              AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=social_accounts.id
+                AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
+                AND (social_accounts.last_connected_at IS NULL OR h.changed_at>=social_accounts.last_connected_at)))
             """,Boolean.class,accountId,workspace))) return false;
         try {
             SocialAccount a=accounts.findById(accountId).orElseThrow();
@@ -620,10 +623,14 @@ public class ThreadsPublishingService {
             try {
                 String confirmedUrl = fetchPermalinkWithRetry(rootPostId, token, claim.jobId());
                 saveConfirmedPermalink(claim.jobId(), rootPostId, confirmedUrl);
+                if (company != null) ThreadsAccountHealth.permalinkRecovered(db,claim.accountId(),account.lastConnectedAt);
                 finalUrl = confirmedUrl; // Report a URL only after the DB transaction commits.
                 log.info("[THREADS] Permalink saved | jobId={}, postId={}, url={}", claim.jobId(), rootPostId, finalUrl);
             } catch (Exception linkEx) {
                 if (linkEx instanceof InterruptedException) Thread.currentThread().interrupt();
+                if (company != null && linkEx instanceof ThreadsApiException api)
+                    ThreadsAccountHealth.permalinkRejected(db,claim.accountId(),account.lastConnectedAt,
+                        api.httpStatus,api.code,api.subcode);
                 log.warn("[THREADS] Published but permalink could not be saved. " + "Do NOT republish; recover with GET /v1.0/{}?fields=id,permalink. " + "jobId={}, reason={}", rootPostId, claim.jobId(), linkEx.toString());
             }
             return new ThreadsPublishingController.Result(jobId, "PUBLISHED", rootPostId, finalUrl, finalUrl == null ? "Published to Threads; permalink pending reconciliation" : "Published to Threads");
@@ -719,14 +726,23 @@ public class ThreadsPublishingService {
                 JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=s.workspace_id
                 WHERE s.workspace_id=? AND j.id=? AND l.live_enabled AND s.desired_enabled AND dis.auto_enabled AND l.actor_user_id=?
                   AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
+                  AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
+                    AND (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at))
                   AND j.status='PUBLISHED' AND j.published_at IS NOT NULL AND j.external_post_id ~ '^[0-9]+$'
                   AND nullif(btrim(j.published_url),'') IS NULL
                 """,(rs,n)->new Receipt(rs.getObject(1,UUID.class),rs.getString(2)),workspace,jobId,access.userId());
             if(receipts.size()!=1)return false;
             var r=receipts.getFirst();var account=accounts.findById(r.account()).orElseThrow();
             if(account.tokenExpiresAt==null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now())) return false;
-            saveConfirmedPermalink(jobId,r.externalId(),fetchPermalinkWithRetry(r.externalId(),decrypt(account.accessTokenEncrypted),jobId));
-            return true;
+            try {
+                saveConfirmedPermalink(jobId,r.externalId(),fetchPermalinkWithRetry(r.externalId(),decrypt(account.accessTokenEncrypted),jobId));
+                ThreadsAccountHealth.permalinkRecovered(db,r.account(),account.lastConnectedAt);
+                return true;
+            } catch (ThreadsApiException api) {
+                ThreadsAccountHealth.permalinkRejected(db,r.account(),account.lastConnectedAt,api.httpStatus,api.code,api.subcode);
+                throw api;
+            }
         } catch(Exception ex) {
             if(ex instanceof InterruptedException)Thread.currentThread().interrupt();
             log.warn("[THREADS] Company permalink GET failed | jobId={}, cause={}",jobId,ex.getClass().getSimpleName());return false;
@@ -766,6 +782,10 @@ public class ThreadsPublishingService {
     /**
      * Fetch the canonical permalink from Meta using the published media ID.
      */
+    static boolean permalinkAuthRejected(Exception error) {
+        return error instanceof ThreadsApiException api && ThreadsAccountHealth.classify(api.httpStatus,api.code)!=null;
+    }
+
     private String fetchPermalinkWithRetry(String postId, String token, UUID jobId) throws Exception {
         Exception last = null;
         for (int check = 1; check <= 3; check++) {
@@ -773,7 +793,12 @@ public class ThreadsPublishingService {
                 HttpRequest request = HttpRequest.newBuilder(URI.create(GRAPH_BASE + postId + "?fields=id,permalink")).timeout(Duration.ofSeconds(20)).header("Authorization", "Bearer " + token).GET().build();
                 HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
                 if (response.statusCode() / 100 != 2) {
-                    throw new IllegalStateException("Threads permalink GET returned HTTP " + response.statusCode());
+                    JsonNode error = null;
+                    try { error = json.readTree(response.body()).path("error"); }
+                    catch (Exception ignored) { /* Never log a raw provider body or credential. */ }
+                    throw new ThreadsApiException("permalink GET", response.statusCode(),
+                        quotaDiagnosticNumber(error == null ? null : error.path("code")),
+                        quotaDiagnosticNumber(error == null ? null : error.path("error_subcode")));
                 }
                 JsonNode body = json.readTree(response.body());
                 if (!postId.equals(body.path("id").asText(""))) {
@@ -792,6 +817,8 @@ public class ThreadsPublishingService {
             } catch (Exception e) {
                 last = e;
                 log.warn("[THREADS] Permalink not available yet | jobId={}, check={}/3, reason={}", jobId, check, e.toString());
+                // Auth/access errors are not propagation delays. No additional requests with this rejected token.
+                if (permalinkAuthRejected(e)) throw e;
                 if (check < 3) Thread.sleep(1500L);
             }
         }
