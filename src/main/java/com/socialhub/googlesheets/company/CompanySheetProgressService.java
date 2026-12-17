@@ -25,7 +25,12 @@ public class CompanySheetProgressService {
     private static boolean integrated(String platform) { return Set.of("THREADS","FACEBOOK_PAGE","FACEBOOK_GROUP").contains(platform); }
     @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ)
     public Report report(UUID workspace) {
+        return report(workspace, null);
+    }
+    @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ)
+    public Report report(UUID workspace, String brand) {
         access.admin(workspace);
+        String filter=CompanySheetBrandFilter.normalize(brand);
         OffsetDateTime now=db.queryForObject("SELECT transaction_timestamp()",OffsetDateTime.class);
         var sources=db.query("""
             WITH row_state AS (
@@ -85,7 +90,7 @@ public class CompanySheetProgressService {
                     LEFT JOIN group_dispatch_inbox i ON i.task_id=t.id
                     WHERE t.post_id=p.id
                 ) gt ON true
-                WHERE s.workspace_id=?
+                WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?)
             ), totals AS (
                 SELECT source_id,count(*) total,
                     count(*) FILTER (WHERE state='DRAFT') drafts,
@@ -111,13 +116,13 @@ public class CompanySheetProgressService {
             FROM company_sheet_sources s
             LEFT JOIN totals t ON t.source_id=s.id
             LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
-            WHERE s.workspace_id=? ORDER BY s.priority,s.created_at,s.id
+            WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?) ORDER BY s.priority,s.created_at,s.id
             """,(rs,n)->{
                 var observed=SheetCompletionView.summarize(workspace,rs.getObject(1,UUID.class),rs.getString(18));
                 return new Source(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getInt(4),
                 rs.getBoolean(5),rs.getBoolean(6),rs.getString(7),rs.getInt(8),rs.getObject(9,OffsetDateTime.class),
                 rs.getLong(10),rs.getLong(11)-observed.completed(),observed.completed(),observed.timeReviewRows(),rs.getLong(12),rs.getLong(13),rs.getLong(14),rs.getLong(15),rs.getLong(16),rs.getString(17),integrated(rs.getString(17)),integrated(rs.getString(17)));},
-                workspace,workspace);
+                workspace,filter,filter,workspace,filter,filter);
         var accounts=db.query("""
             WITH jobs AS (
                 SELECT j.social_account_id,
@@ -132,7 +137,7 @@ public class CompanySheetProgressService {
                 JOIN posts p ON p.id=d.post_id AND p.workspace_id=s.workspace_id
                 JOIN publishing_jobs j ON j.post_id=p.id
                 JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=s.workspace_id AND a.platform=s.target_platform
-                WHERE s.workspace_id=?
+                WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?)
             )
             SELECT a.id,a.display_name,a.status,count(j.social_account_id),
                  count(*) FILTER (WHERE j.state='PENDING'),count(*) FILTER (WHERE j.state='PROCESSING'),
@@ -140,9 +145,11 @@ public class CompanySheetProgressService {
                  count(*) FILTER (WHERE j.state='REVIEW'),a.platform
             FROM social_accounts a LEFT JOIN jobs j ON j.social_account_id=a.id
             WHERE a.workspace_id=? AND a.platform IN ('THREADS','FACEBOOK_PAGE')
-            GROUP BY a.id,a.display_name,a.status,a.platform ORDER BY a.display_name,a.id
+            GROUP BY a.id,a.display_name,a.status,a.platform
+            HAVING CAST(? AS text) IS NULL OR count(j.social_account_id)>0
+            ORDER BY a.display_name,a.id
             """,(rs,n)->new Account(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),
-                rs.getLong(4),rs.getLong(5),rs.getLong(6),rs.getLong(7),rs.getLong(8),rs.getLong(9),rs.getString(10)),workspace,workspace);
+                rs.getLong(4),rs.getLong(5),rs.getLong(6),rs.getLong(7),rs.getLong(8),rs.getLong(9),rs.getString(10)),workspace,filter,filter,workspace,filter);
         var groupAccounts=db.query("""
             WITH scoped AS (
                 SELECT b.account_id,CASE
@@ -153,13 +160,15 @@ public class CompanySheetProgressService {
                 JOIN company_sheet_draft_rows d ON d.source_id=s.id AND d.source_row_number=m.source_row_number
                 JOIN group_publishing_tasks t ON t.id=m.task_id AND t.post_id=d.post_id AND t.facebook_group_id=s.facebook_group_id
                 JOIN group_unipile_task_accounts b ON b.task_id=t.id AND b.workspace_id=s.workspace_id
-                LEFT JOIN group_dispatch_inbox i ON i.task_id=t.id WHERE s.workspace_id=?
+                LEFT JOIN group_dispatch_inbox i ON i.task_id=t.id WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?)
             ) SELECT a.account_id,a.display_name,CASE WHEN a.paused THEN 'PAUSED' ELSE a.provider_status END,
                 count(j.account_id),count(*) FILTER(WHERE j.state='PENDING'),count(*) FILTER(WHERE j.state='PROCESSING'),
                 count(*) FILTER(WHERE j.state='PUBLISHED'),count(*) FILTER(WHERE j.state='FAILED'),count(*) FILTER(WHERE j.state='REVIEW')
                 FROM group_unipile_accounts a LEFT JOIN scoped j ON j.account_id=a.account_id
-                WHERE a.workspace_id=? GROUP BY a.account_id,a.display_name,a.paused,a.provider_status ORDER BY a.display_name,a.account_id
-            """,(rs,n)->new GroupAccount(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4),rs.getLong(5),rs.getLong(6),rs.getLong(7),rs.getLong(8),rs.getLong(9)),workspace,workspace);
+                WHERE a.workspace_id=? GROUP BY a.account_id,a.display_name,a.paused,a.provider_status
+                HAVING CAST(? AS text) IS NULL OR count(j.account_id)>0
+                ORDER BY a.display_name,a.account_id
+            """,(rs,n)->new GroupAccount(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4),rs.getLong(5),rs.getLong(6),rs.getLong(7),rs.getLong(8),rs.getLong(9)),workspace,filter,filter,workspace,filter);
         return new Report(now,List.copyOf(sources),List.copyOf(accounts),
                 sources.stream().allMatch(Source::dispatchIntegrated),sources.stream().allMatch(Source::writebackIntegrated),List.copyOf(groupAccounts));
     }

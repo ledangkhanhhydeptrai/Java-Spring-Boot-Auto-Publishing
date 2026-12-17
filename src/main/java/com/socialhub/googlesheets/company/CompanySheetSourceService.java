@@ -39,8 +39,16 @@ public class CompanySheetSourceService {
     public record BatchResult(int changed, boolean desiredEnabled, boolean dispatchIntegrated) {}
 
     public List<Source> list(UUID workspace) {
+        return list(workspace, null);
+    }
+    public List<Source> list(UUID workspace, String brand) {
+        String filter = CompanySheetBrandFilter.normalize(brand);
+        if (filter == null) {
+            return List.copyOf(db.query("SELECT " + COLUMNS + " FROM " + TABLE
+                    + " WHERE workspace_id=? ORDER BY priority, created_at, id", MAP, workspace));
+        }
         return List.copyOf(db.query("SELECT " + COLUMNS + " FROM " + TABLE
-                + " WHERE workspace_id=? ORDER BY priority, created_at, id", MAP, workspace));
+                + " WHERE workspace_id=? AND brand_name=? ORDER BY priority, created_at, id", MAP, workspace, filter));
     }
     public Source get(UUID workspace, UUID id) {
         return one(db.query("SELECT " + COLUMNS + " FROM " + TABLE + " WHERE workspace_id=? AND id=?", MAP, workspace, id));

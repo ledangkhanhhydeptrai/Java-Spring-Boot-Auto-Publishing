@@ -73,7 +73,12 @@ public class CompanySheetDispatchService implements DisposableBean {
     private record Work(int row,UUID post,UUID job,String state,boolean mapped){}
 
     public Report report(UUID w){
+        return report(w,null);
+    }
+    public Report report(UUID w,String brand){
         access.admin(w);
+        String filter=CompanySheetBrandFilter.normalize(brand);
+        // Filter only source snapshots; workspace-level guard and account-pool state remain global.
         var mode=guard.accountSource(w);
         boolean strict=mode==CompanySheetAccountMapping.AccountSource.SHEET_MAPPING;
         boolean poolEnabled=mode==CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL;
@@ -95,9 +100,9 @@ public class CompanySheetDispatchService implements DisposableBean {
                             WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND t.status='PUBLISHED' AND wb.state='WRITTEN'))
                         THEN 'WAIT_NEW_CONTENT' ELSE l.state END,l.next_check_at,l.updated_at,s.target_platform
             FROM company_sheet_sources s LEFT JOIN company_sheet_dispatch_status l ON l.source_id=s.id
-            WHERE s.workspace_id=? ORDER BY s.priority,s.created_at,s.id
+            WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?) ORDER BY s.priority,s.created_at,s.id
             """,(rs,n)->new SourceStatus(rs.getObject(1,UUID.class),rs.getString(2),rs.getBoolean(3),rs.getBoolean(4),rs.getString(5),
-            rs.getObject(6,OffsetDateTime.class),rs.getObject(7,OffsetDateTime.class),rs.getString(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),group.configured(w),w)),
+            rs.getObject(6,OffsetDateTime.class),rs.getObject(7,OffsetDateTime.class),rs.getString(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),group.configured(w),w,filter,filter)),
             new ScaleStatus(parallel,parallel?scalePilot.selectionLimit():1,strict),
             new MultiBrandStatus(strict,!poolEnabled && !guard.strictThreadsMapping() && guard.enabled()
                 && pool.stream().anyMatch(CompanySheetAccountMapping.PoolAccount::connectionReady) && !hasLiveOrUnsettledThreads(w),

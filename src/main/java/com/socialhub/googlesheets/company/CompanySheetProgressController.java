@@ -12,8 +12,9 @@ public class CompanySheetProgressController {
         this.progress=progress;this.receipts=receipts;
     }
     @GetMapping("/progress")
-    public CompanySheetProgressService.Report progress(@PathVariable UUID workspaceId){
-        return progress.report(workspaceId);
+    public CompanySheetProgressService.Report progress(@PathVariable UUID workspaceId,
+            @RequestParam(name="brand",required=false) String brand){
+        return progress.report(workspaceId,brand);
     }
     @GetMapping("/sources/{sourceId}/rows/{row}/receipt-preview")
     public CompanySheetReceiptService.Preview receipt(@PathVariable UUID workspaceId,@PathVariable UUID sourceId,@PathVariable int row){

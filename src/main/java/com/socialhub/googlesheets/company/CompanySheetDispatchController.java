@@ -12,7 +12,8 @@ public class CompanySheetDispatchController {
         return service.enableMultiBrand(workspaceId,request==null?null:request.confirm(),request==null?null:request.confirmWorkspacePool());
     }
     @GetMapping("/dispatch")
-    public CompanySheetDispatchService.Report report(@PathVariable UUID workspaceId){return service.report(workspaceId);}
+    public CompanySheetDispatchService.Report report(@PathVariable UUID workspaceId,
+        @RequestParam(name="brand",required=false) String brand){return service.report(workspaceId,brand);}
     @PutMapping("/dispatch")
     public CompanySheetDispatchService.Report all(@PathVariable UUID workspaceId,@RequestBody CompanySheetDispatchService.Request request){return service.configure(workspaceId,null,request);}
     @PutMapping("/sources/{sourceId}/dispatch")

@@ -14,8 +14,9 @@ public class CompanySheetSourceController {
     public CompanySheetSourceController(AccessService access, CompanySheetSourceService service) { this.access = access; this.service = service; }
 
     @GetMapping
-    public List<CompanySheetSourceService.Source> list(@PathVariable UUID workspaceId) {
-        access.admin(workspaceId); return service.list(workspaceId);
+    public List<CompanySheetSourceService.Source> list(@PathVariable UUID workspaceId,
+            @RequestParam(name = "brand", required = false) String brand) {
+        access.admin(workspaceId); return service.list(workspaceId, brand);
     }
     @GetMapping("/{sourceId}")
     public CompanySheetSourceService.Source get(@PathVariable UUID workspaceId, @PathVariable UUID sourceId) {
