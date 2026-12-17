@@ -20,7 +20,15 @@ public final class CompanySheetRows {
     public record Media(String column, String sourceUrl, String expectedType) {}
     public record Row(int rowNumber, Reason reason, String content, String topic, String mediaType,
                       List<Media> media, String sourceStatus, boolean ctaPresent,
-                      boolean aggregateMediaPresent, String fingerprint, String message) {}
+                      boolean aggregateMediaPresent, String fingerprint, String message, String subject) {
+        // Keep source compatibility for existing tests and callers.
+        public Row(int rowNumber, Reason reason, String content, String topic, String mediaType,
+                   List<Media> media, String sourceStatus, boolean ctaPresent,
+                   boolean aggregateMediaPresent, String fingerprint, String message) {
+            this(rowNumber, reason, content, topic, mediaType, media, sourceStatus,
+                    ctaPresent, aggregateMediaPresent, fingerprint, message, "");
+        }
+    }
 
     private static String cell(List<String> cells, int i) {
         return i < cells.size() ? Objects.toString(cells.get(i), "").strip() : "";
@@ -46,7 +54,7 @@ public final class CompanySheetRows {
     public static Row parse(int number, List<String> cells) {
         if (number < 2) throw new IllegalArgumentException("Data row must start at 2");
         Objects.requireNonNull(cells, "cells");
-        String main = cell(cells, 2), cta = cell(cells, 3), topic = cell(cells, 5);
+        String main = cell(cells, 2), cta = cell(cells, 3), topic = cell(cells, 5), subject = cell(cells, 1);
         String content = cta.isBlank() ? main : main + "\n\n" + cta;
         String status = cell(cells, 6), type = normalized(cell(cells, 10));
         boolean aggregate = !cell(cells, 4).isBlank();
@@ -54,33 +62,33 @@ public final class CompanySheetRows {
         for (int i = 14; i < COLUMN_COUNT; i++) structured |= !cell(cells, i).isBlank();
         if (main.isBlank() && cta.isBlank() && !aggregate && !structured && status.isBlank()
                 && cell(cells, 11).isBlank() && cell(cells, 12).isBlank())
-            return rejected(number, Reason.EMPTY, content, topic, status, cta, aggregate, "Dòng trống");
+            return rejected(number, Reason.EMPTY, content, topic, subject, status, cta, aggregate, "Dòng trống");
         var approval = CompanySheetApprovalRules.status(status);
         if (approval == CompanySheetApprovalRules.Status.COMPLETED)
-            return rejected(number, Reason.COMPLETED, content, topic, status, cta, aggregate, "Đã hoàn thành");
+            return rejected(number, Reason.COMPLETED, content, topic, subject, status, cta, aggregate, "Đã hoàn thành");
         if (!cell(cells, 11).isBlank())
-            return rejected(number, Reason.EXISTING_LINK, content, topic, status, cta, aggregate, "Đã có kết quả ở L");
+            return rejected(number, Reason.EXISTING_LINK, content, topic, subject, status, cta, aggregate, "Đã có kết quả ở L");
         if (approval != CompanySheetApprovalRules.Status.APPROVED)
-            return rejected(number, Reason.NOT_APPROVED, content, topic, status, cta, aggregate,
+            return rejected(number, Reason.NOT_APPROVED, content, topic, subject, status, cta, aggregate,
                     switch (approval) {
                         case WAITING -> "G đang Chờ duyệt";
                         case FAILED -> "G báo Lỗi đăng tải; cần đối soát trước khi duyệt lại";
                         default -> "G chưa được duyệt Đăng";
                     });
         if (!cell(cells, 12).isBlank())
-            return rejected(number, Reason.EXISTING_PUBLISH_TIME, content, topic, status, cta, aggregate, "M có thời gian nhưng thiếu link; cần đối soát");
+            return rejected(number, Reason.EXISTING_PUBLISH_TIME, content, topic, subject, status, cta, aggregate, "M có thời gian nhưng thiếu link; cần đối soát");
         if (main.isBlank())
-            return rejected(number, Reason.MISSING_CONTENT, content, topic, status, cta, aggregate, "Thiếu nội dung chính ở C");
+            return rejected(number, Reason.MISSING_CONTENT, content, topic, subject, status, cta, aggregate, "Thiếu nội dung chính ở C");
         // Only an explicit Text row may have no media. Reject stale media instead
         // of silently publishing text and dropping the company's attachments.
         if (type.equals("text")) {
             if (structured || aggregate)
-                return rejected(number, Reason.TYPE_MISMATCH, content, topic, status, cta, aggregate,
+                return rejected(number, Reason.TYPE_MISMATCH, content, topic, subject, status, cta, aggregate,
                         "Loại Text không được có media ở E hoặc O:Y");
-            return eligible(number, main, cta, topic, content, status, aggregate, "TEXT", List.of());
+            return eligible(number, main, cta, topic, subject, content, status, aggregate, "TEXT", List.of());
         }
         if (!structured)
-            return rejected(number, Reason.MISSING_MEDIA, content, topic, status, cta, aggregate,
+            return rejected(number, Reason.MISSING_MEDIA, content, topic, subject, status, cta, aggregate,
                     aggregate ? "Chỉ có E; chưa xác định được media từ O:Y" : "Thiếu ảnh/video ở O:Y");
         List<Media> media = new ArrayList<>();
         Set<String> unique = new HashSet<>();
@@ -99,7 +107,7 @@ public final class CompanySheetRows {
                 media.add(new Media(String.valueOf((char) ('A' + i)), url, expected));
             }
         } catch (IllegalArgumentException ex) {
-            return rejected(number, Reason.INVALID_MEDIA, content, topic, status, cta, aggregate,
+            return rejected(number, Reason.INVALID_MEDIA, content, topic, subject, status, cta, aggregate,
                     "URL không hợp lệ, sai cột hoặc trùng media ở O:Y");
         }
         long videos = media.stream().filter(m -> m.expectedType().equals("VIDEO")).count();
@@ -113,12 +121,12 @@ public final class CompanySheetRows {
             case "multi photo", "multiple photos", "multiple photo", "carousel", "nhiều ảnh" -> actual.equals("CAROUSEL");
             default -> false;
         };
-        if (!match) return rejected(number, Reason.TYPE_MISMATCH, content, topic, status, cta, aggregate,
+        if (!match) return rejected(number, Reason.TYPE_MISMATCH, content, topic, subject, status, cta, aggregate,
                 "Loại bài viết K không khớp media; không trộn video với ảnh");
         if (type.equals("reel") || type.equals("reels")) actual = "REEL";
-        return eligible(number, main, cta, topic, content, status, aggregate, actual, media);
+        return eligible(number, main, cta, topic, subject, content, status, aggregate, actual, media);
     }
-    private static Row eligible(int number, String main, String cta, String topic, String content,
+    private static Row eligible(int number, String main, String cta, String topic, String subject, String content,
                                 String status, boolean aggregate, String actual, List<Media> media) {
         // Fingerprint content and ordered media only. Status and result cells are not content identity.
         StringBuilder raw = new StringBuilder();
@@ -126,11 +134,11 @@ public final class CompanySheetRows {
         for (Media m : media) { append(raw, m.column()); append(raw, m.sourceUrl()); append(raw, m.expectedType()); }
         return new Row(number, Reason.ELIGIBLE, content, topic, actual, List.copyOf(media), status,
                 !cta.isBlank(), aggregate, DriveMediaPlan.sha256(raw.toString()),
-                "Đạt kiểm tra cấu trúc; chưa xác minh quyền Drive, MIME, giới hạn provider hoặc tạo job");
+                "Đạt kiểm tra cấu trúc; chưa xác minh quyền Drive, MIME, giới hạn provider hoặc tạo job", subject);
     }
     private static void append(StringBuilder b, String v) { b.append(v.length()).append(':').append(v); }
-    private static Row rejected(int number, Reason reason, String content, String topic, String status,
+    private static Row rejected(int number, Reason reason, String content, String topic, String subject, String status,
                                 String cta, boolean aggregate, String message) {
-        return new Row(number, reason, content, topic, null, List.of(), status, !cta.isBlank(), aggregate, null, message);
+        return new Row(number, reason, content, topic, null, List.of(), status, !cta.isBlank(), aggregate, null, message, subject);
     }
 }

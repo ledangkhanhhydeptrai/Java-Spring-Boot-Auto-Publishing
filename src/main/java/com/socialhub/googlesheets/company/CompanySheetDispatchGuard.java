@@ -57,11 +57,11 @@ public class CompanySheetDispatchGuard {
     public boolean enabled(String platform){return "THREADS".equals(platform)?enabled:"FACEBOOK_PAGE".equals(platform)?fanpageEnabled:"FACEBOOK_GROUP".equals(platform)&&groupEnabled;}
     public boolean anyEnabled(){return enabled||fanpageEnabled||groupEnabled;}
     record Row(UUID workspace, UUID source, int number, UUID post, String spreadsheet, int gid,
-               String fingerprint, UUID actor, String content,String platform,String topic) {}
+               String fingerprint, UUID actor, String content,String platform,String topic,String subject) {}
     private record Media(UUID id, String source, String url, String type) {}
     private static final String BASE="""
         SELECT s.workspace_id,s.id,d.source_row_number,d.post_id,s.spreadsheet_id,s.tab_gid,d.fingerprint,
-               dis.actor_user_id,p.content,s.target_platform,p.topic
+               dis.actor_user_id,p.content,s.target_platform,p.topic,d.subject
         FROM company_sheet_sources s JOIN company_sheet_draft_rows d ON d.source_id=s.id
         JOIN company_sheet_discovery dis ON dis.source_id=s.id
         JOIN company_sheet_dispatch_status live ON live.source_id=s.id AND live.live_enabled AND live.actor_user_id=dis.actor_user_id
@@ -74,7 +74,7 @@ public class CompanySheetDispatchGuard {
     private Row row(String suffix,Object... args){
         if(!anyEnabled()) throw conflict("DISPATCH_DISABLED");
         var rows=db.query(BASE+suffix,(rs,n)->new Row(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getInt(3),
-          rs.getObject(4,UUID.class),rs.getString(5),rs.getInt(6),rs.getString(7),rs.getObject(8,UUID.class),rs.getString(9),rs.getString(10),rs.getString(11)),args);
+          rs.getObject(4,UUID.class),rs.getString(5),rs.getInt(6),rs.getString(7),rs.getObject(8,UUID.class),rs.getString(9),rs.getString(10),rs.getString(11),rs.getString(12)),args);
         if(rows.size()!=1) throw conflict("SOURCE_PAUSED_OR_NOT_READY");
         Row r=rows.getFirst(); if(!enabled(r.platform())) throw conflict("DISPATCH_DISABLED"); access.admin(r.workspace());
         if(!access.userId().equals(r.actor())) throw conflict("SOURCE_AUTH_CHANGED");
@@ -167,7 +167,7 @@ public class CompanySheetDispatchGuard {
         var verified=verifySourceTarget(r);
         requireJobTarget(job,r,verified.targetExternalId());
     }
-    public void verifyClaimedJob(UUID job,String expectedContent,String expectedTopic,String expectedMedia,String claimedExternalId){
+    public String verifyClaimedJob(UUID job,String expectedContent,String expectedTopic,String expectedMedia,String claimedExternalId){
         Row r=row(" AND s.target_platform='THREADS'"+JOB_FILTER,job);
         var verified=verifySourceTarget(r);
         if(!r.content().equals(expectedContent) || !Objects.equals(r.topic(),expectedTopic) || !verified.media().equals(expectedMedia)) throw conflict("CLAIM_SNAPSHOT_CHANGED");
@@ -182,6 +182,21 @@ public class CompanySheetDispatchGuard {
         requireJobTarget(job,r,target);
         // Recheck persisted permission and exact job/media after the external read.
         if(!row(" AND s.target_platform='THREADS'"+JOB_FILTER,job).equals(r)) throw conflict("CLAIM_SCOPE_CHANGED");
+        // A pre-migration draft has NULL (not yet captured). Only an approved,
+        // claimed job matching the live fingerprint/content/media may fill it.
+        if(r.subject()==null){
+            int updated=db.update("""
+                UPDATE company_sheet_draft_rows d SET subject=?
+                WHERE d.source_id=? AND d.source_row_number=? AND d.post_id=? AND d.fingerprint=?
+                  AND d.subject IS NULL AND EXISTS(
+                    SELECT 1 FROM company_sheet_dispatch_jobs m JOIN publishing_jobs j ON j.id=m.job_id
+                    WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number
+                      AND j.id=? AND j.post_id=d.post_id AND j.status='PROCESSING')
+                """,verified.subject(),r.source(),r.number(),r.post(),r.fingerprint(),job);
+            if(updated!=1) throw conflict("CLAIM_SUBJECT_CHANGED");
+            return verified.subject();
+        }
+        return r.subject();
     }
     private void requireJobTarget(UUID job,Row r,String target) {
         if(target==null) return; // legacy single-brand mode remains unchanged
@@ -191,7 +206,7 @@ public class CompanySheetDispatchGuard {
                 AND a.status='CONNECTED' AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL)
             """,Boolean.class,job,r.post(),r.workspace(),target))) throw conflict("CLAIM_ACCOUNT_CHANGED");
     }
-    record VerifiedSource(String media,String targetExternalId) {}
+    record VerifiedSource(String media,String targetExternalId,String subject) {}
     String verifySource(Row r){return verifySourceTarget(r).media();}
     VerifiedSource verifySourceTarget(Row r){
         return verifySourceTarget(r,false, ignored -> {}).orElseThrow(() -> conflict("SOURCE_CHANGED_OR_INVALID"));
@@ -233,6 +248,9 @@ public class CompanySheetDispatchGuard {
             boolean contentMatches=r.content().equals(source.content());
             if("THREADS".equals(r.platform()) && !Objects.toString(r.topic(),"").strip().equals(source.topic()))
                 throw conflict("SOURCE_TOPIC_CHANGED");
+            if("THREADS".equals(r.platform()) && source.topic().isBlank()
+                    && r.subject()!=null && !r.subject().equals(source.subject()))
+                throw conflict("SOURCE_SUBJECT_CHANGED");
             boolean unsafeFormula=grid.unsafePublishResultFormula();
             boolean tooLong="THREADS".equals(r.platform()) && !CompanyThreadsLongText.supported(r.content());
             if(!eligible || !fingerprintMatches || !contentMatches || unsafeFormula || tooLong){
@@ -255,7 +273,7 @@ public class CompanySheetDispatchGuard {
                 throw conflict("MEDIA_MAPPING_CHANGED");
             String target="THREADS".equals(r.platform()) && mapping.sheetMappingRequired(r.workspace())
                     ?mapping.requireTarget(r.workspace(),r.spreadsheet(),r.gid(),grid.row()):null;
-            return Optional.of(new VerifiedSource(ThreadsPublishingService.mediaSnapshot(media),target));
+            return Optional.of(new VerifiedSource(ThreadsPublishingService.mediaSnapshot(media),target,source.subject()));
         } catch(InterruptedException ex){Thread.currentThread().interrupt();throw conflict("GOOGLE_INTERRUPTED");}
         catch(IOException ex){throw conflict("GOOGLE_UNAVAILABLE");}
         catch(IllegalArgumentException ex){throw conflict("SOURCE_OR_MEDIA_INVALID");}

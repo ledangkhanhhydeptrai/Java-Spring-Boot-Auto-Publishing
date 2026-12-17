@@ -541,7 +541,7 @@ public class ThreadsPublishingService {
             if (dependency != null && !mediaSnapshot(media).equals(dependency.mediaHash()))
                 throw new IllegalStateException("Approved media snapshot changed; no Threads request");
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
-            if(company!=null) company.verifyClaimedJob(claim.jobId(),claim.text(),claim.topic(),mediaSnapshot(media),userId);
+            String subject=company==null ? null : company.verifyClaimedJob(claim.jobId(),claim.text(),claim.topic(),mediaSnapshot(media),userId);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
             var part=claim.part();
@@ -551,10 +551,11 @@ public class ThreadsPublishingService {
                 creationId=requireContainerId(post(base+"/threads","media_type=TEXT&text="+enc(part.body())+"&reply_to_id="+enc(part.previousId()),
                     token,claim.jobId(),claim.attempt()));
             } else {
-                String topicSuffix=company==null ? "" : ThreadsTopicTag.formSuffix(claim.topic());
-                if(company!=null && claim.topic()!=null && !claim.topic().isBlank() && topicSuffix.isEmpty())
+                String topicSuffix=company==null ? "" : ThreadsTopicTag.formSuffix(claim.topic(),subject);
+                if(company!=null && ThreadsTopicTag.hasCandidate(claim.topic(),subject) && topicSuffix.isEmpty())
                     log.warn("[THREADS] Invalid Company Sheet topic omitted | jobId={}",claim.jobId());
-                if(!topicSuffix.isEmpty()) log.info("[THREADS] Company Sheet topic included | jobId={}",claim.jobId());
+                if(!topicSuffix.isEmpty()) log.info("[THREADS] Company Sheet topic included | jobId={}, sourceColumn={}",
+                        claim.jobId(),claim.topic()!=null && !claim.topic().isBlank() ? "F" : "B");
                 creationId=createThreadsContainer(base,token,part==null?claim.text():part.body(),claim.jobId(),claim.attempt(),media,sheetRunId!=null,topicSuffix);
             }
             log.info("[THREADS] Container created | jobId={}, creationId={}", claim.jobId(), creationId);
@@ -568,7 +569,9 @@ public class ThreadsPublishingService {
             if(company!=null) {
                 if(!companyQuotaAvailable((UUID)info.getFirst().get("workspaceId"),claim.accountId()))
                     throw new IllegalStateException("Company Meta quota unavailable before publish");
-                company.verifyClaimedJob(claim.jobId(),claim.text(),claim.topic(),mediaSnapshot(media),userId);
+                String verifiedSubject=company.verifyClaimedJob(claim.jobId(),claim.text(),claim.topic(),mediaSnapshot(media),userId);
+                if(!java.util.Objects.equals(subject,verifiedSubject))
+                    throw new IllegalStateException("Approved Company Sheet subject changed; no publish");
             }
             log.info("[THREADS] Publishing container | jobId={}, creationId={}", claim.jobId(), creationId);
             publishStarted = true; // Any error after this point remains uncertain.

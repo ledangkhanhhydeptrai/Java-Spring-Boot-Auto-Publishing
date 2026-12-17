@@ -228,6 +228,7 @@ public class CompanySheetDraftService {
             findings.add(new Finding(row.rowNumber(),decision,row.reason(),row.mediaType(),detail));
             fields.add(Integer.toString(row.rowNumber())); fields.add(decision.name()); fields.add(row.reason().name());
             fields.add(Objects.toString(row.fingerprint(),""));
+            fields.add(row.subject()); // preview binds B without changing existing dedup fingerprints
             if(CompanySheetDraftRules.selected(decision)) selected.add(row);
         }
         return new Plan(new Preview(source,page.startRow(),page.endRow(),page.nextRow(),page.scanLimitReached(),pool,anchor,
@@ -318,8 +319,8 @@ public class CompanySheetDraftService {
                     verifyMedia(w,post,row);
                     if(Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM publishing_jobs WHERE post_id=?) OR EXISTS(SELECT 1 FROM group_publishing_tasks WHERE post_id=?)",Boolean.class,post,post)))
                         throw conflict("Import bất ngờ tạo job; rollback");
-                    if(db.update("INSERT INTO company_sheet_draft_rows(source_id,source_row_number,fingerprint,post_id,hold_reason) VALUES(?,?,?,?,?)",
-                            source,row.rowNumber(),row.fingerprint(),post,plan.heldRows().contains(row.rowNumber())?"CROSS_SOURCE_DUPLICATE":null)!=1)
+                    if(db.update("INSERT INTO company_sheet_draft_rows(source_id,source_row_number,fingerprint,post_id,hold_reason,subject) VALUES(?,?,?,?,?,?)",
+                            source,row.rowNumber(),row.fingerprint(),post,plan.heldRows().contains(row.rowNumber())?"CROSS_SOURCE_DUPLICATE":null,row.subject())!=1)
                         throw conflict("Không lưu được liên kết nguồn; rollback");
                 }
                 return new Result(source,imported.id(),selected.size(),p.nextRow(),false,blockedMediaRows.size());
