@@ -19,7 +19,7 @@ public final class CompanySheetMixedCarouselSmoke {
         return r;
     }
     public static void main(String[] args) {
-        for(String label: List.of("Video","Multiple Photos","Carousel","Reel","","Video + ảnh")) {
+        for(String label: List.of("Video","Multiple Photos","Carousel","Reel","","Video + ảnh","Single Photo + Video")) {
             var c=cells(label);
             var row=CompanySheetRows.parse(2,c,true);
             check(row.reason()==CompanySheetRows.Reason.ELIGIBLE);
@@ -32,7 +32,11 @@ public final class CompanySheetMixedCarouselSmoke {
             check(receipt.state()==CompanySheetReceiptRules.State.READY);
             check(CompanySheetApprovalRules.failurePlan(2,row.fingerprint(),c,false)==CompanySheetApprovalRules.FailurePlan.WRITE);
         }
-        var extra=cells("Video");extra.set(16,"https://drive.google.com/file/d/other123456789/view");
+        var onlyPhoto=cells("Single Photo + Video");onlyPhoto.set(14,"");
+        check(CompanySheetRows.parse(2,onlyPhoto,true).reason()==CompanySheetRows.Reason.TYPE_MISMATCH);
+        var onlyVideo=cells("Single Photo + Video");onlyVideo.set(15,"");
+        check(CompanySheetRows.parse(2,onlyVideo,true).reason()==CompanySheetRows.Reason.TYPE_MISMATCH);
+        var extra=cells("Single Photo + Video");extra.set(16,"https://drive.google.com/file/d/other123456789/view");
         check(CompanySheetRows.parse(2,extra,true).reason()==CompanySheetRows.Reason.TYPE_MISMATCH);
         var duplicate=cells("Video");duplicate.set(15,V);
         check(CompanySheetRows.parse(2,duplicate,true).reason()==CompanySheetRows.Reason.INVALID_MEDIA);

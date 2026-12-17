@@ -123,7 +123,7 @@ public final class CompanySheetRows {
             case "reel", "reels" -> mixed || actual.equals("VIDEO");
             case "single photo", "image", "photo", "ảnh" -> actual.equals("IMAGE");
             case "multi photo", "multiple photos", "multiple photo", "carousel", "nhiều ảnh" -> mixed || actual.equals("CAROUSEL");
-            case "mixed", "video + image", "video + ảnh", "video + photo" -> mixed;
+            case "mixed", "video + image", "video + ảnh", "video + photo", "single photo + video" -> mixed;
             default -> false;
         };
         if (!match) return rejected(number, Reason.TYPE_MISMATCH, content, topic, subject, status, cta, aggregate,
