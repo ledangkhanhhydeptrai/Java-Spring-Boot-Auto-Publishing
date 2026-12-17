@@ -57,11 +57,11 @@ public class CompanySheetDispatchGuard {
     public boolean enabled(String platform){return "THREADS".equals(platform)?enabled:"FACEBOOK_PAGE".equals(platform)?fanpageEnabled:"FACEBOOK_GROUP".equals(platform)&&groupEnabled;}
     public boolean anyEnabled(){return enabled||fanpageEnabled||groupEnabled;}
     record Row(UUID workspace, UUID source, int number, UUID post, String spreadsheet, int gid,
-               String fingerprint, UUID actor, String content,String platform) {}
+               String fingerprint, UUID actor, String content,String platform,String topic) {}
     private record Media(UUID id, String source, String url, String type) {}
     private static final String BASE="""
         SELECT s.workspace_id,s.id,d.source_row_number,d.post_id,s.spreadsheet_id,s.tab_gid,d.fingerprint,
-               dis.actor_user_id,p.content,s.target_platform
+               dis.actor_user_id,p.content,s.target_platform,p.topic
         FROM company_sheet_sources s JOIN company_sheet_draft_rows d ON d.source_id=s.id
         JOIN company_sheet_discovery dis ON dis.source_id=s.id
         JOIN company_sheet_dispatch_status live ON live.source_id=s.id AND live.live_enabled AND live.actor_user_id=dis.actor_user_id
@@ -74,7 +74,7 @@ public class CompanySheetDispatchGuard {
     private Row row(String suffix,Object... args){
         if(!anyEnabled()) throw conflict("DISPATCH_DISABLED");
         var rows=db.query(BASE+suffix,(rs,n)->new Row(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getInt(3),
-          rs.getObject(4,UUID.class),rs.getString(5),rs.getInt(6),rs.getString(7),rs.getObject(8,UUID.class),rs.getString(9),rs.getString(10)),args);
+          rs.getObject(4,UUID.class),rs.getString(5),rs.getInt(6),rs.getString(7),rs.getObject(8,UUID.class),rs.getString(9),rs.getString(10),rs.getString(11)),args);
         if(rows.size()!=1) throw conflict("SOURCE_PAUSED_OR_NOT_READY");
         Row r=rows.getFirst(); if(!enabled(r.platform())) throw conflict("DISPATCH_DISABLED"); access.admin(r.workspace());
         if(!access.userId().equals(r.actor())) throw conflict("SOURCE_AUTH_CHANGED");
@@ -167,10 +167,10 @@ public class CompanySheetDispatchGuard {
         var verified=verifySourceTarget(r);
         requireJobTarget(job,r,verified.targetExternalId());
     }
-    public void verifyClaimedJob(UUID job,String expectedContent,String expectedMedia,String claimedExternalId){
+    public void verifyClaimedJob(UUID job,String expectedContent,String expectedTopic,String expectedMedia,String claimedExternalId){
         Row r=row(" AND s.target_platform='THREADS'"+JOB_FILTER,job);
         var verified=verifySourceTarget(r);
-        if(!r.content().equals(expectedContent) || !verified.media().equals(expectedMedia)) throw conflict("CLAIM_SNAPSHOT_CHANGED");
+        if(!r.content().equals(expectedContent) || !Objects.equals(r.topic(),expectedTopic) || !verified.media().equals(expectedMedia)) throw conflict("CLAIM_SNAPSHOT_CHANGED");
         if(verified.targetExternalId()!=null && !verified.targetExternalId().equals(claimedExternalId)) throw conflict("CLAIM_ACCOUNT_CHANGED");
         // For the explicitly approved Workspace pool, the actual claimed identity must
         // still match the persisted job; never substitute a different account on retry.
@@ -231,6 +231,8 @@ public class CompanySheetDispatchGuard {
             boolean eligible=source.reason()==CompanySheetRows.Reason.ELIGIBLE;
             boolean fingerprintMatches=r.fingerprint().equals(source.fingerprint());
             boolean contentMatches=r.content().equals(source.content());
+            if("THREADS".equals(r.platform()) && !Objects.toString(r.topic(),"").strip().equals(source.topic()))
+                throw conflict("SOURCE_TOPIC_CHANGED");
             boolean unsafeFormula=grid.unsafePublishResultFormula();
             boolean tooLong="THREADS".equals(r.platform()) && !CompanyThreadsLongText.supported(r.content());
             if(!eligible || !fingerprintMatches || !contentMatches || unsafeFormula || tooLong){

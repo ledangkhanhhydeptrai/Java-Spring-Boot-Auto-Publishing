@@ -164,7 +164,7 @@ public class ThreadsPublishingService {
         return publishInternal(jobId, true, dependency, runId);
     }
 
-    private record Claim(UUID jobId, int attempt, UUID accountId, String text, CompanyThreadsLongText.Part part) {
+    private record Claim(UUID jobId, int attempt, UUID accountId, String text, String topic, CompanyThreadsLongText.Part part) {
     }
 
     public record MediaItem(UUID id, String publicUrl, String sourceType) {
@@ -472,7 +472,7 @@ public class ThreadsPublishingService {
                       AND (NOT EXISTS (SELECT 1 FROM campaign_jobs cj WHERE cj.publishing_job_id=j.id)
                            OR EXISTS (SELECT 1 FROM campaign_jobs cj JOIN campaigns c ON c.id=cj.campaign_id
                                       WHERE cj.publishing_job_id=j.id AND c.status='RUNNING'))
-                    RETURNING j.id, j.attempt_count, j.social_account_id, p.content
+                    RETURNING j.id, j.attempt_count, j.social_account_id, p.content, p.topic
                     """;
             Object[] args = new Object[]{jobId};
             if (dependency != null) {
@@ -505,7 +505,7 @@ public class ThreadsPublishingService {
             } else {
                 sql=sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs cd WHERE cd.job_id=j.id)");
             }
-            var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4), null), args);
+            var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4), rs.getString(5), null), args);
             if (rows.isEmpty()) return null;
             Claim c = rows.getFirst();
             var admission = PublishingClaimGuard.check(db, c.jobId());
@@ -516,7 +516,7 @@ public class ThreadsPublishingService {
             if(company!=null) company.checkLocalClaim(c.jobId());
             db.update("INSERT INTO publishing_attempts (publishing_job_id,attempt_number,status) VALUES (?,?,'PROCESSING')", c.jobId(), c.attempt());
             var part=company==null?null:CompanyThreadsLongText.claim(db,c.jobId(),c.attempt(),c.text());
-            return new Claim(c.jobId(),c.attempt(),c.accountId(),c.text(),part);
+            return new Claim(c.jobId(),c.attempt(),c.accountId(),c.text(),c.topic(),part);
         });
         if (claim == null)
             throw new ApiException(HttpStatus.CONFLICT, dependency == null ? "Job must be PENDING, eligible, due now, approved, and contain images or one video" : "Job or approved sheet snapshot is no longer eligible");
@@ -541,7 +541,7 @@ public class ThreadsPublishingService {
             if (dependency != null && !mediaSnapshot(media).equals(dependency.mediaHash()))
                 throw new IllegalStateException("Approved media snapshot changed; no Threads request");
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
-            if(company!=null) company.verifyClaimedJob(claim.jobId(),claim.text(),mediaSnapshot(media),userId);
+            if(company!=null) company.verifyClaimedJob(claim.jobId(),claim.text(),claim.topic(),mediaSnapshot(media),userId);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
             var part=claim.part();
@@ -551,7 +551,11 @@ public class ThreadsPublishingService {
                 creationId=requireContainerId(post(base+"/threads","media_type=TEXT&text="+enc(part.body())+"&reply_to_id="+enc(part.previousId()),
                     token,claim.jobId(),claim.attempt()));
             } else {
-                creationId=createThreadsContainer(base,token,part==null?claim.text():part.body(),claim.jobId(),claim.attempt(),media,sheetRunId!=null);
+                String topicSuffix=company==null ? "" : ThreadsTopicTag.formSuffix(claim.topic());
+                if(company!=null && claim.topic()!=null && !claim.topic().isBlank() && topicSuffix.isEmpty())
+                    log.warn("[THREADS] Invalid Company Sheet topic omitted | jobId={}",claim.jobId());
+                if(!topicSuffix.isEmpty()) log.info("[THREADS] Company Sheet topic included | jobId={}",claim.jobId());
+                creationId=createThreadsContainer(base,token,part==null?claim.text():part.body(),claim.jobId(),claim.attempt(),media,sheetRunId!=null,topicSuffix);
             }
             log.info("[THREADS] Container created | jobId={}, creationId={}", claim.jobId(), creationId);
             // Video encoding can take longer than image processing.
@@ -564,7 +568,7 @@ public class ThreadsPublishingService {
             if(company!=null) {
                 if(!companyQuotaAvailable((UUID)info.getFirst().get("workspaceId"),claim.accountId()))
                     throw new IllegalStateException("Company Meta quota unavailable before publish");
-                company.verifyClaimedJob(claim.jobId(),claim.text(),mediaSnapshot(media),userId);
+                company.verifyClaimedJob(claim.jobId(),claim.text(),claim.topic(),mediaSnapshot(media),userId);
             }
             log.info("[THREADS] Publishing container | jobId={}, creationId={}", claim.jobId(), creationId);
             publishStarted = true; // Any error after this point remains uncertain.
@@ -879,14 +883,14 @@ public class ThreadsPublishingService {
         return form + (child ? "&is_carousel_item=true" : "");
     }
 
-    private String createThreadsContainer(String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun) throws Exception {
+    private String createThreadsContainer(String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun, String topicSuffix) throws Exception {
         if (media.isEmpty()) {
-            return requireContainerId(post(base + "/threads", "media_type=TEXT&text=" + enc(text), token, jobId, attempt));
+            return requireContainerId(post(base + "/threads", "media_type=TEXT&text=" + enc(text) + topicSuffix, token, jobId, attempt));
         }
         if (media.size() == 1) {
             MediaItem item = media.getFirst();
             String body = mediaForm(item, false);
-            return requireContainerId(post(base + "/threads", body + "&text=" + enc(text), token, jobId, attempt));
+            return requireContainerId(post(base + "/threads", body + "&text=" + enc(text) + topicSuffix, token, jobId, attempt));
         }
         List<String> children = new ArrayList<>();
         for (MediaItem item : media) {
@@ -898,7 +902,7 @@ public class ThreadsPublishingService {
         // The last FINISHED response can precede availability of the child ID on
         // Meta's carousel-parent endpoint. No public post is created here.
         Thread.sleep(CAROUSEL_CHILD_SETTLE_MS);
-        String parentForm = "media_type=CAROUSEL&children=" + enc(String.join(",", children)) + "&text=" + enc(text);
+        String parentForm = "media_type=CAROUSEL&children=" + enc(String.join(",", children)) + "&text=" + enc(text) + topicSuffix;
         boolean transientRetried = false;
         for (int parentTry = 1; parentTry <= CAROUSEL_PARENT_MAX_ATTEMPTS; parentTry++) {
             try {
