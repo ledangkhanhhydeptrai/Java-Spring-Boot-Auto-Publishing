@@ -117,13 +117,18 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                     throw new ApiException(HttpStatus.CONFLICT,"Nguồn đang tạm dừng; bật lại tự động nếu được phép trước khi quét");
                 // Serialize with claim() on the discovery row. Never clear a live lease.
                 int changed=db.update("""
-                    UPDATE company_sheet_discovery SET next_row=?,next_due_at=now(),updated_at=now()
+                    UPDATE company_sheet_discovery SET next_row=?,next_due_at=now(),updated_at=now(),
+                        last_state=CASE WHEN consecutive_errors=0 AND NOT last_scan_limit_reached
+                            AND last_state NOT IN ('AUTH_REQUIRED','WAIT_MEDIA_INVALID') THEN 'WAIT_SCAN' ELSE last_state END
                     WHERE source_id=? AND auto_enabled=true AND actor_user_id=?
                       AND lease_token IS NULL AND lease_until IS NULL
                     """,CompanySheetDiscoveryRules.FIRST_ROW,source,access.userId());
                 if(changed!=1) throw new ApiException(HttpStatus.CONFLICT,
                     "Đang quét hoặc nguồn chưa được cấp quyền bởi tài khoản hiện tại; kiểm tra trạng thái trước khi thử lại");
             });
+            // Only wake the existing single-flight worker after the rescan transaction commits.
+            // If it is busy, the ordinary scheduled tick will pick up the due source.
+            tick();
             return status(w,source);
         }
     }

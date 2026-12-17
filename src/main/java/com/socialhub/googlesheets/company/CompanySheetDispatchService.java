@@ -89,8 +89,9 @@ public class CompanySheetDispatchService implements DisposableBean {
             SELECT s.id,s.brand_name,s.desired_enabled,coalesce(l.live_enabled,false),
                 CASE WHEN NOT s.desired_enabled OR NOT coalesce(l.live_enabled,false) THEN 'PAUSED'
                      WHEN NOT (CASE WHEN s.target_platform='THREADS' THEN CAST(? AS boolean) WHEN s.target_platform='FACEBOOK_PAGE' THEN CAST(? AS boolean) ELSE CAST(? AS boolean) END) THEN 'WORKER_DISABLED'
-                     WHEN EXISTS(SELECT 1 FROM company_sheet_discovery dis WHERE dis.source_id=s.id AND dis.auto_enabled AND dis.last_scan_at IS NOT NULL
-                        AND dis.consecutive_errors=0 AND NOT dis.last_scan_limit_reached)
+                     WHEN dis.auto_enabled AND dis.actor_user_id=l.actor_user_id
+                        AND (dis.last_scan_at IS NOT NULL OR dis.last_state='WAIT_SCAN' OR dis.lease_until>now())
+                        AND dis.consecutive_errors=0 AND NOT dis.last_scan_limit_reached
                         AND NOT EXISTS(SELECT 1 FROM company_sheet_draft_rows d WHERE d.source_id=s.id AND NOT EXISTS(
                             SELECT 1 FROM company_sheet_dispatch_jobs m JOIN publishing_jobs j ON j.id=m.job_id AND j.post_id=d.post_id
                             JOIN company_sheet_receipt_writeback wb ON wb.job_id=j.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
@@ -98,11 +99,18 @@ public class CompanySheetDispatchService implements DisposableBean {
                             AND NOT EXISTS(SELECT 1 FROM company_sheet_group_tasks m JOIN group_publishing_tasks t ON t.id=m.task_id AND t.post_id=d.post_id
                             JOIN company_sheet_receipt_writeback wb ON wb.job_id=t.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
                             WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND t.status='PUBLISHED' AND wb.state='WRITTEN'))
-                        THEN 'WAIT_NEW_CONTENT' ELSE l.state END,l.next_check_at,l.updated_at,s.target_platform
+                        THEN 'DISCOVERY_IDLE' ELSE l.state END,l.next_check_at,l.updated_at,s.target_platform,
+                dis.last_state,coalesce(dis.lease_until>now(),false),dis.next_due_at,dis.updated_at
             FROM company_sheet_sources s LEFT JOIN company_sheet_dispatch_status l ON l.source_id=s.id
+            LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
             WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?) ORDER BY s.priority,s.created_at,s.id
-            """,(rs,n)->new SourceStatus(rs.getObject(1,UUID.class),rs.getString(2),rs.getBoolean(3),rs.getBoolean(4),rs.getString(5),
-            rs.getObject(6,OffsetDateTime.class),rs.getObject(7,OffsetDateTime.class),rs.getString(8)),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),group.configured(w),w,filter,filter)),
+            """,(rs,n)->{
+                var view=CompanySheetDispatchDisplay.resolve(rs.getString(5),rs.getObject(6,OffsetDateTime.class),
+                    rs.getObject(7,OffsetDateTime.class),rs.getString(9),rs.getBoolean(10),
+                    rs.getObject(11,OffsetDateTime.class),rs.getObject(12,OffsetDateTime.class));
+                return new SourceStatus(rs.getObject(1,UUID.class),rs.getString(2),rs.getBoolean(3),rs.getBoolean(4),
+                    view.state(),view.nextCheckAt(),view.updatedAt(),rs.getString(8));
+            },guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),group.configured(w),w,filter,filter)),
             new ScaleStatus(parallel,parallel?scalePilot.selectionLimit():1,strict),
             new MultiBrandStatus(strict,!poolEnabled && !guard.strictThreadsMapping() && guard.enabled()
                 && pool.stream().anyMatch(CompanySheetAccountMapping.PoolAccount::connectionReady) && !hasLiveOrUnsettledThreads(w),
