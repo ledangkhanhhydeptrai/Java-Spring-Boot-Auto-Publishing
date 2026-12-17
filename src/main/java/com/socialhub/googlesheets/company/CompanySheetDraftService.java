@@ -53,7 +53,12 @@ public class CompanySheetDraftService {
                           String fingerprint, boolean confirmEnabled, boolean dispatchIntegrated, String targetPlatform, List<GroupAccount> sharedGroupAccounts) {}
     public record Request(Integer startRow, String fingerprint, boolean confirmImport) {}
     public record Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated,
-                         int deferredMediaRows) {}
+                         int deferredMediaRows, Integer mediaResumeRow, boolean mediaUploadRetry) {
+        public Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated,
+                      int deferredMediaRows) {
+            this(sourceId,importId,imported,nextRow,dispatchIntegrated,deferredMediaRows,null,false);
+        }
+    }
     private record Plan(Preview preview, List<CompanySheetRows.Row> selected, Set<Integer> heldRows) {}
     private record StoredMedia(String type, String source, String publicUrl) {}
     boolean importEnabled(String platform) {
@@ -253,16 +258,17 @@ public class CompanySheetDraftService {
             // Prepare persistent media receipts outside the draft transaction. A failed
             // import must not roll back the receipt for an already uploaded file.
             // Only an explicitly authorized background claim may auto-upload.
-            final Set<Integer> blockedMediaRows;
+            final CompanySheetMediaBatch preparation;
             if(claim!=null) {
                 requireAutomaticClaim(w,source,claim);
                 var initial=plan(w,source,sources.auditSource(w,source,request.startRow()));
                 if(!initial.preview().confirmEnabled() || !initial.preview().fingerprint().equals(request.fingerprint()))
                     throw conflict("Sheet, tài khoản hoặc dữ liệu import thay đổi; preview lại");
                 if(initial.selected().isEmpty()) throw conflict("Không có dòng mới đủ điều kiện");
-                blockedMediaRows=prepareAutomaticMedia(w,source,claim,initial.selected());
+                preparation=prepareMediaBatch(w,source,claim,initial.selected(),
+                        "THREADS".equals(initial.preview().targetPlatform()));
             } else {
-                blockedMediaRows=Set.of();
+                preparation=null; // manual confirmation retains its original validation path
             }
             // Re-read after uploads; the transaction below still verifies the exact
             // fingerprint, actor, lease, approval and source binding before creating posts.
@@ -288,10 +294,14 @@ public class CompanySheetDraftService {
                 if(!p.confirmEnabled()) throw conflict("Company Sheet draft import chưa bật cho nền tảng này");
                 if(!p.fingerprint().equals(request.fingerprint())) throw conflict("Sheet, tài khoản hoặc dữ liệu import thay đổi; preview lại");
                 if(plan.selected().isEmpty()) throw conflict("Không có dòng mới đủ điều kiện");
-                // Filter only AFTER revalidating the complete preview fingerprint and lease.
-                // No binding is created for a rejected row: the next cycle can retry it.
-                var selected=withoutBlockedMediaRows(plan.selected(),blockedMediaRows);
-                if(selected.isEmpty()) return new Result(source,null,0,p.nextRow(),false,blockedMediaRows.size());
+                // Only fully verified rows are selected, AFTER revalidating the complete
+                // preview fingerprint and lease. Unbound rows remain eligible for a future scan.
+                var selected=preparation==null?plan.selected():
+                        plan.selected().stream().filter(row->preparation.readyRows().contains(row.rowNumber())).toList();
+                int invalid=preparation==null?0:preparation.invalidRows();
+                Integer resume=preparation==null?null:preparation.resumeRow();
+                boolean uploadRetry=preparation!=null&&preparation.uploadRetry();
+                if(selected.isEmpty()) return new Result(source,null,0,p.nextRow(),false,invalid,resume,uploadRetry);
                 for(var row:selected) {
                     String media=CompanySheetDraftRules.mediaCell(row);
                     if(DriveMediaCenterService.containsDrive(media,"")) {
@@ -323,7 +333,7 @@ public class CompanySheetDraftService {
                             source,row.rowNumber(),row.fingerprint(),post,plan.heldRows().contains(row.rowNumber())?"CROSS_SOURCE_DUPLICATE":null,row.subject())!=1)
                         throw conflict("Không lưu được liên kết nguồn; rollback");
                 }
-                return new Result(source,imported.id(),selected.size(),p.nextRow(),false,blockedMediaRows.size());
+                return new Result(source,imported.id(),selected.size(),p.nextRow(),false,invalid,resume,uploadRetry);
             }));
         } finally {slots.release();}
     }
@@ -343,11 +353,21 @@ public class CompanySheetDraftService {
     }
     // Package-private for regression tests. Only called by the authorized automatic path.
     Set<Integer> prepareAutomaticMedia(UUID w,UUID source,UUID claim,List<CompanySheetRows.Row> rows) {
+        var batch=prepareMediaBatch(w,source,claim,rows,false);
+        Set<Integer> blocked=new LinkedHashSet<>();
+        for(var row:rows) if(!batch.readyRows().contains(row.rowNumber())) blocked.add(row.rowNumber());
+        return Set.copyOf(blocked);
+    }
+    CompanySheetMediaBatch prepareMediaBatch(UUID w,UUID source,UUID claim,List<CompanySheetRows.Row> rows,boolean incremental) {
         int uploaded=0;
         long started=System.nanoTime();
         Set<String> checked=new HashSet<>();
-        Set<Integer> blocked=new LinkedHashSet<>();
+        var batch=new CompanySheetMediaBatch.Builder(rows.stream().map(CompanySheetRows.Row::rowNumber).toList());
         for(var row:rows) {
+            boolean valid=true;
+            // Yield after a bounded elapsed slice, even when all assets use cached mappings.
+            if(incremental && batch.hasVisited() && System.nanoTime()-started>=java.util.concurrent.TimeUnit.MINUTES.toNanos(2))
+                return batch.yieldBefore(row.rowNumber());
             for(var media:row.media()) {
                 String url=media.sourceUrl();
                 if(!DriveMediaCenterService.containsDrive(url,"")) continue;
@@ -361,14 +381,17 @@ public class CompanySheetDraftService {
                     // O:Y is one file per cell. Never discard or substitute an attachment.
                     requireSingleMedia(restored,media.expectedType());
                     if(restored.items().getFirst().publicUrl()==null) {
-                        if(mediaBudgetReached(uploaded,System.nanoTime()-started))
+                        if(mediaBudgetReached(uploaded,System.nanoTime()-started)) {
+                            if(incremental) return batch.yieldBefore(row.rowNumber());
                             throw new MediaPreparationPending();
+                        }
                         requireAutomaticClaim(w,source,claim);
                         stage="CONVERT";
+                        // Count attempts, not only successes, against the existing upload budget.
+                        uploaded++;
                         var result=drive.direct(w,new DriveMediaCenterService.Request(url,"",restored.fingerprint(),true),true);
                         requireSingleMedia(result,media.expectedType());
                         if(result.items().getFirst().publicUrl()==null) throw conflict("Chưa có mapping Cloudinary sau chuyển đổi");
-                        uploaded++;
                         org.slf4j.LoggerFactory.getLogger(getClass()).info(
                                 "Company Sheet media prepared source={} row={} column={}",source,row.rowNumber(),media.column());
                     }
@@ -378,24 +401,34 @@ public class CompanySheetDraftService {
                     String reason=ex instanceof RowMediaMismatch mismatch ? mismatch.reason
                             : ex instanceof DriveMediaCenterService.UnsupportedMediaMime ? "MEDIA_UNSUPPORTED_MIME" : null;
                     if(reason!=null) {
-                        blocked.add(row.rowNumber());
+                        batch.invalid(row.rowNumber());
+                        valid=false;
                         org.slf4j.LoggerFactory.getLogger(getClass()).warn(
                                 "Company Sheet media row deferred source={} row={} column={} stage={} http={} reason={}",
                                 source,row.rowNumber(),media.column(),stage,ex.status.value(),reason);
                         break;
                     }
-                    // Authorization, provider, mapping, stale source and other errors remain fail-closed.
+                    if(incremental && "CONVERT".equals(stage) && ex instanceof DriveMediaCenterService.MediaUploadPending) {
+                        // Stop provider work for this slice on the first upload error. The row is
+                        // left unbound and revisited on the next full cycle. Later rows get a turn.
+                        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                                "Company Sheet media upload deferred source={} row={} column={} http=503",source,row.rowNumber(),media.column());
+                        return batch.uploadFailed(row.rowNumber());
+                    }
+                    // Authorization, admission, mapping, stale source and other errors remain fail-closed.
                     org.slf4j.LoggerFactory.getLogger(getClass()).warn(
                             "Company Sheet media failed source={} row={} column={} stage={} http={}",
                             source,row.rowNumber(),media.column(),stage,ex.status.value());
                     throw ex;
                 }
             }
+            if(valid) batch.ready(row.rowNumber());
         }
-        if(!blocked.isEmpty()) org.slf4j.LoggerFactory.getLogger(getClass()).info(
+        var result=batch.complete();
+        if(result.invalidRows()>0) org.slf4j.LoggerFactory.getLogger(getClass()).info(
                 "Company Sheet media preparation source={} selected={} deferred={} ready={}",
-                source,rows.size(),blocked.size(),rows.size()-blocked.size());
-        return Set.copyOf(blocked);
+                source,rows.size(),result.invalidRows(),result.readyRows().size());
+        return result;
     }
     static List<CompanySheetRows.Row> withoutBlockedMediaRows(List<CompanySheetRows.Row> rows,Set<Integer> blocked) {
         return rows.stream().filter(row->!blocked.contains(row.rowNumber())).toList();

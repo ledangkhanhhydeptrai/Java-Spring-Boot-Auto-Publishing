@@ -20,6 +20,13 @@ public class DriveMediaCenterService {
             super(HttpStatus.BAD_REQUEST,"Drive media plan rejected: Unsupported or unknown Drive media MIME");
         }
     }
+    /** Only upload/format conversion failed after an authorized Drive download.
+     * Not emitted for admission, authorization, stale source or mapping failures. */
+    public static final class MediaUploadPending extends ApiException {
+        public MediaUploadPending() {
+            super(HttpStatus.SERVICE_UNAVAILABLE,"Media upload not completed; retry with fresh preview");
+        }
+    }
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
     private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry;
     private final WorkspaceGoogleIdentityService identities;
@@ -464,8 +471,17 @@ public class DriveMediaCenterService {
         } catch (DriveMediaPlan.UnsupportedMimeException rejected) {
             throw new UnsupportedMediaMime();
         }
-        if (DriveImageFormats.normalize(asset.mime())) return cloudinary.uploadNormalizedImage(bytes,key);
-        return "IMAGE".equals(asset.type()) ? cloudinary.uploadImage(bytes,key) : cloudinary.uploadVideo(bytes,key);
+        try {
+            if (DriveImageFormats.normalize(asset.mime())) return cloudinary.uploadNormalizedImage(bytes,key);
+            return "IMAGE".equals(asset.type()) ? cloudinary.uploadImage(bytes,key) : cloudinary.uploadVideo(bytes,key);
+        } catch(ApiException error) {
+            // Preserve explicit provider status/permission/rate-limit signals.
+            throw error;
+        } catch(IllegalStateException error) {
+            // Storage adapter wraps I/O / conversion failures. Do not expose provider bodies.
+            if(Thread.currentThread().isInterrupted()) throw error;
+            throw new MediaUploadPending();
+        }
     }
     private static boolean validAssetUrl(DriveMediaPlan.Asset asset, String url) {
         if (DriveImageFormats.normalize(asset.mime())) return CloudinaryImageUrl.isJpegDeliveryUrl(url);

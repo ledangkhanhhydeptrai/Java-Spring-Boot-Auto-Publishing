@@ -126,6 +126,42 @@ class CompanySheetMediaIsolationTest {
                 ()->service.prepareAutomaticMedia(w,source,claim,List.of(row(127,media("P",BAD))))).status);
         verifyNoInteractions(importer);
     }
+    @Test void incrementalBudgetCommitsOnlyFullyReadyPrefix() {
+        var rows=new java.util.ArrayList<CompanySheetRows.Row>();
+        for(int n=2;n<=7;n++) {
+            String url="https://drive.google.com/file/d/batchFile000"+n+"/view";
+            rows.add(row(n,media("P",url)));
+            when(drive.restore(w,request(url))).thenReturn(result("IMAGE",null));
+        }
+        when(drive.direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true))).thenReturn(mapped("IMAGE"));
+        var batch=service.prepareMediaBatch(w,source,claim,rows,true);
+        assertEquals(Set.of(2,3,4,5,6),batch.readyRows());
+        assertEquals(7,batch.resumeRow());
+        assertFalse(batch.uploadRetry());
+        verify(drive,times(5)).direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true));
+    }
+    @Test void failedSecondAttachmentDoesNotImportFirstAttachmentAlone() {
+        when(drive.restore(w,request(GOOD))).thenReturn(mapped("IMAGE"));
+        when(drive.restore(w,request(BAD))).thenReturn(result("IMAGE",null));
+        when(drive.direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true)))
+                .thenThrow(new DriveMediaCenterService.MediaUploadPending());
+        var rows=List.of(row(26,media("P",GOOD)),row(28,media("P",GOOD),media("Q",BAD)),row(29,media("P",LATER)));
+        var batch=service.prepareMediaBatch(w,source,claim,rows,true);
+        assertEquals(Set.of(26),batch.readyRows());
+        assertEquals(29,batch.resumeRow());
+        assertTrue(batch.uploadRetry());
+        verify(drive,never()).restore(w,request(LATER));
+    }
+    @Test void generic503AndAuthorizationErrorsRemainFailClosed() {
+        when(drive.restore(w,request(GOOD))).thenReturn(mapped("IMAGE"));
+        when(drive.restore(w,request(BAD))).thenReturn(result("IMAGE",null));
+        for(var status:List.of(HttpStatus.SERVICE_UNAVAILABLE,HttpStatus.TOO_MANY_REQUESTS,HttpStatus.FORBIDDEN,HttpStatus.UNAUTHORIZED,HttpStatus.CONFLICT)) {
+            var error=new ApiException(status,"provider error");
+            doThrow(error).when(drive).direct(eq(w),any(DriveMediaCenterService.Request.class),eq(true));
+            assertSame(error,assertThrows(ApiException.class,()->service.prepareMediaBatch(w,source,claim,
+                List.of(row(26,media("P",GOOD)),row(28,media("P",BAD))),true)));
+        }
+    }
     @Test void revokedClaimDoesNotCallMediaProvider() {
         when(db.queryForObject(anyString(),eq(Boolean.class),eq(w),eq(source),eq(actor),eq(claim))).thenReturn(false);
         assertThrows(ApiException.class,()->service.prepareAutomaticMedia(w,source,claim,List.of(row(127,media("P",BAD)))));

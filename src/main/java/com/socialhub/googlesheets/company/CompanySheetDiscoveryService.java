@@ -206,15 +206,19 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             }
             int imported=0;
             int deferredMediaRows=0;
+            Integer mediaResumeRow=null;
+            boolean mediaUploadRetry=false;
             if(p.eligible()>0) {
                 stage="CONFIRM_DRAFT";
                 var r=drafts.confirmAutomatic(c.workspace(),c.source(),
                         new CompanySheetDraftService.Request(c.row(),p.fingerprint(),true),c.token());
                 imported=r.imported();
                 deferredMediaRows=r.deferredMediaRows();
+                mediaResumeRow=r.mediaResumeRow();
+                mediaUploadRetry=r.mediaUploadRetry();
             }
             stage="ADVANCE_CURSOR";
-            Integer nextRow=p.nextRow();
+            Integer nextRow=mediaResumeRow!=null?mediaResumeRow:p.nextRow();
             // Only optimize Threads, only after a page selected no new rows. Read the full G column,
             // not a sample; on any uncertain snapshot fall back to ordinary bounded pagination.
             if(nextRow!=null && p.eligible()==0 && !p.scanLimitReached() && "THREADS".equals(p.targetPlatform())) {
@@ -227,8 +231,17 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             var next=CompanySheetDiscoveryRules.afterPage(nextRow);
             String state=p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
                     p.scanLimitReached()&&next.cycleComplete()?"SCAN_LIMIT":
+                    mediaUploadRetry?"WAIT_DISCOVERY_ERROR":
+                    mediaResumeRow!=null?"WAIT_MEDIA":
                     deferredMediaRows>0?"WAIT_MEDIA_INVALID":
                     next.cycleComplete()?"WAIT_NEXT_CYCLE":"WAIT_NEXT_PAGE";
+            // A failed upload is not treated as a successful preparation. Delay the
+            // next slice; the affected row remains unbound until a later cycle.
+            int delay=mediaUploadRetry?Math.max(120,next.delaySeconds()):
+                    mediaResumeRow!=null?Math.max(15,next.delaySeconds()):next.delaySeconds();
+            if(mediaResumeRow!=null || mediaUploadRetry) LoggerFactory.getLogger(getClass()).info(
+                    "Company Sheet incremental source={} imported={} resumeRow={} uploadRetry={}",
+                    c.source(),imported,next.nextRow(),mediaUploadRetry);
             db.update("""
                     UPDATE company_sheet_discovery SET next_row=?,
                       next_due_at=now()+make_interval(secs=>?),lease_token=NULL,lease_until=NULL,
@@ -237,7 +250,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                       last_state=?,last_page_imported=?,last_scan_limit_reached=?,
                       consecutive_errors=0,updated_at=now()
                     WHERE source_id=? AND lease_token=? AND auto_enabled=true
-                    """,next.nextRow(),next.delaySeconds(),next.cycleComplete(),state,imported,p.scanLimitReached(),c.source(),c.token());
+                    """,next.nextRow(),delay,next.cycleComplete(),state,imported,p.scanLimitReached(),c.source(),c.token());
         } catch(CompanySheetDraftService.MediaPreparationPending pending) {
             db.update("""
                     UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,
