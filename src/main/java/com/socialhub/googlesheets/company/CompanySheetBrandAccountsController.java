@@ -1,0 +1,134 @@
+package com.socialhub.googlesheets.company;
+
+import com.socialhub.common.ApiException;
+import com.socialhub.maintenance.MaintenanceGate;
+import com.socialhub.security.AccessService;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.bind.annotation.*;
+import java.util.*;
+
+@RestController
+@RequestMapping("/api/workspaces/{workspaceId}/google-sheets/company/sources/{sourceId}/brand-accounts")
+public class CompanySheetBrandAccountsController {
+    private final JdbcTemplate db;
+    private final TransactionTemplate tx;
+    private final AccessService access;
+    private final CompanySheetAccountMapping mapping;
+
+    public CompanySheetBrandAccountsController(JdbcTemplate db, TransactionTemplate tx, AccessService access,
+                                              CompanySheetAccountMapping mapping) {
+        this.db=db; this.tx=tx; this.access=access; this.mapping=mapping;
+    }
+    public record Account(UUID id,String name,boolean connectionReady,String assignedBrand) {}
+    public record Current(String brand,boolean isolationActive,boolean poolMode,boolean allPaused,
+                          List<Account> accounts,List<String> reservedIdentities) {}
+    public record Request(String expectedBrand,List<UUID> accountIds,List<String> expectedReservedIdentities,boolean confirmAuthorized) {}
+    private String brand(UUID workspace,UUID source) {
+        var names=db.query("""
+            SELECT brand_name FROM company_sheet_sources WHERE id=? AND workspace_id=? AND target_platform='THREADS'
+            """,(r,n)->r.getString(1),source,workspace);
+        if(names.size()!=1)throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy nguồn Threads");
+        return names.getFirst();
+    }
+    private boolean allPaused(UUID workspace) {
+        return !Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM company_sheet_sources s LEFT JOIN company_sheet_dispatch_status l ON l.source_id=s.id
+               WHERE s.workspace_id=? AND s.target_platform='THREADS' AND (s.desired_enabled OR coalesce(l.live_enabled,false)))
+            """,Boolean.class,workspace));
+    }
+    private List<String> reserved(UUID w,String name) {
+        return db.queryForList("""
+            SELECT external_account_id FROM company_sheet_brand_accounts WHERE workspace_id=? AND brand_name=?
+            ORDER BY external_account_id
+            """,String.class,w,name);
+    }
+    private Current current(UUID w,UUID source,String name) {
+        var accounts=db.query("""
+            SELECT a.id,coalesce(nullif(btrim(a.display_name),''),a.external_account_id),
+              coalesce(a.status='CONNECTED' AND a.token_expires_at>now()
+                AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL AND a.external_account_id ~ '^[0-9]+$'
+                AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                  AND h.state IN ('AUTH_INVALID','ACCESS_DENIED') AND
+                  (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at)),false),
+              ba.brand_name
+            FROM social_accounts a LEFT JOIN company_sheet_brand_accounts ba
+              ON ba.workspace_id=a.workspace_id AND ba.external_account_id=a.external_account_id
+            WHERE a.workspace_id=? AND a.platform='THREADS' ORDER BY a.display_name,a.id
+            """,(r,n)->new Account(r.getObject(1,UUID.class),r.getString(2),r.getBoolean(3),r.getString(4)),w);
+        return new Current(name,CompanySheetBrandAccounts.configured(db,source),
+            mapping.accountSource(w)==CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL,
+            allPaused(w),List.copyOf(accounts),List.copyOf(reserved(w,name)));
+    }
+    @GetMapping
+    public Current get(@PathVariable("workspaceId") UUID w,@PathVariable("sourceId") UUID source) {
+        access.admin(w);
+        return current(w,source,brand(w,source));
+    }
+    private static ApiException conflict(String message) {return new ApiException(HttpStatus.CONFLICT,message);}
+    @PutMapping
+    public Current save(@PathVariable("workspaceId") UUID w,@PathVariable("sourceId") UUID source,@RequestBody Request request) {
+        access.admin(w);
+        if(request==null || !request.confirmAuthorized() || request.accountIds()==null || request.accountIds().isEmpty()
+            || request.accountIds().stream().anyMatch(Objects::isNull) || request.expectedReservedIdentities()==null
+            || new HashSet<>(request.accountIds()).size()!=request.accountIds().size())
+            throw new ApiException(HttpStatus.BAD_REQUEST,"Chọn ít nhất một tài khoản được cấp quyền cho Brand và xác nhận");
+        try(var lease=MaintenanceGate.tryEnter()) {
+            if(lease==null)throw conflict("Đang bảo trì");
+            return Objects.requireNonNull(tx.execute(st->{
+                access.admin(w);
+                // Same workspace -> source lock order as enable/pause. Wait for in-flight source transactions.
+                if(db.query("SELECT id FROM workspaces WHERE id=? FOR NO KEY UPDATE",(r,n)->r.getObject(1,UUID.class),w).size()!=1)
+                    throw conflict("Workspace không tồn tại");
+                db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? ORDER BY id FOR UPDATE",(r,n)->r.getObject(1,UUID.class),w);
+                String name=brand(w,source);
+                if(!name.equals(request.expectedBrand()))throw conflict("Brand đã thay đổi; tải lại");
+                if(mapping.accountSource(w)!=CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL)
+                    throw conflict("Chỉ hỗ trợ Workspace đã xác nhận dùng Tài khoản MXH");
+                if(!allPaused(w))throw conflict("Tạm dừng toàn bộ Brand Threads trước khi chỉnh nhóm tài khoản");
+                if(!reserved(w,name).equals(request.expectedReservedIdentities()))throw conflict("Nhóm đã thay đổi; tải lại");
+                if(Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m JOIN company_sheet_sources s ON s.id=m.source_id
+                      JOIN publishing_jobs j ON j.id=m.job_id WHERE s.workspace_id=? AND s.target_platform='THREADS'
+                      AND j.status='PROCESSING')
+                    """,Boolean.class,w)))throw conflict("Còn bài đang xử lý, hãy đợi hoàn tất");
+                var selected=new LinkedHashSet<String>();
+                for(UUID id:request.accountIds()) {
+                    var identities=db.query("""
+                        SELECT a.external_account_id FROM social_accounts a WHERE a.id=? AND a.workspace_id=?
+                          AND a.platform='THREADS' AND a.external_account_id ~ '^[0-9]+$'
+                          AND (EXISTS(SELECT 1 FROM company_sheet_brand_accounts b WHERE b.workspace_id=a.workspace_id
+                                AND b.external_account_id=a.external_account_id AND b.brand_name=?)
+                            OR (a.status='CONNECTED' AND a.token_expires_at>now()
+                              AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
+                              AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                                AND h.state IN ('AUTH_INVALID','ACCESS_DENIED') AND
+                                (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at))))
+                          AND NOT EXISTS(SELECT 1 FROM company_sheet_brand_accounts b WHERE b.workspace_id=a.workspace_id
+                              AND b.external_account_id=a.external_account_id AND b.brand_name<>?)
+                        FOR UPDATE OF a
+                        """,(r,n)->r.getString(1),id,w,name,name);
+                    if(identities.size()!=1 || !selected.add(identities.getFirst()))throw conflict("Tài khoản không khả dụng hoặc đã thuộc Brand khác");
+                }
+                // Pending and ambiguous jobs remain bound to their original account. Never rewrite them here.
+                var pending=db.query("""
+                    SELECT s.brand_name,a.external_account_id FROM company_sheet_dispatch_jobs m
+                      JOIN company_sheet_sources s ON s.id=m.source_id JOIN publishing_jobs j ON j.id=m.job_id
+                      JOIN social_accounts a ON a.id=j.social_account_id
+                    WHERE s.workspace_id=? AND s.target_platform='THREADS'
+                      AND j.status IN ('PENDING','PROCESSING','RETRY','NEEDS_REVIEW')
+                    """,(r,n)->Map.entry(r.getString(1),r.getString(2)),w);
+                for(var job:pending) {
+                    if(name.equals(job.getKey()) != selected.contains(job.getValue()))
+                        throw conflict("Có job chưa hoàn tất xung đột nhóm tài khoản; đối soát hoặc hoàn tất trước");
+                }
+                db.update("DELETE FROM company_sheet_brand_accounts WHERE workspace_id=? AND brand_name=?",w,name);
+                for(String external:selected)
+                    db.update("INSERT INTO company_sheet_brand_accounts(workspace_id,brand_name,external_account_id,assigned_by) VALUES(?,?,?,?)",
+                        w,name,external,access.userId());
+                return current(w,source,name);
+            }));
+        }
+    }
+}

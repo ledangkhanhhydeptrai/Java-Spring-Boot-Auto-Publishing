@@ -64,6 +64,12 @@ public class CompanySheetAccountMapping {
             var page=sources.auditSource(w,source,requested);
             var mode=accountSource(w);
             var pool=poolAccounts(w);
+            if(mode==AccountSource.WORKSPACE_POOL && CompanySheetBrandAccounts.configured(db,source)){
+                var assigned=new HashSet<>(db.query("""
+                    SELECT a.id FROM social_accounts a WHERE a.workspace_id=? AND a.platform='THREADS' AND
+                    """ + CompanySheetBrandAccounts.ALLOWED,(rs,n)->rs.getObject(1,UUID.class),w,source));
+                pool=pool.stream().filter(a->assigned.contains(a.id())).toList();
+            }
             if(page.endRow()<page.startRow()) return new Report(source,mode==AccountSource.SHEET_MAPPING,page.startRow(),page.endRow(),page.nextRow(),List.of(),mode,pool);
             if(mode!=AccountSource.SHEET_MAPPING){
                 boolean ready=pool.stream().anyMatch(PoolAccount::connectionReady);

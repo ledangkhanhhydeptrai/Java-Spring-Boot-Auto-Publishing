@@ -451,7 +451,10 @@ public class CompanySheetDispatchService implements DisposableBean {
                 if(threads) SheetCompletionView.observe(s.workspace(),s.source(),work.row(),draft.post(),draft.fingerprint(),null);
                 var verified=checked.get();
                 String media=verified.media();
-                var account=threads?choose(s.workspace(),verified.targetExternalId()):chooseFanpage(s.workspace());
+                if(threads && CompanySheetBrandAccounts.configured(db,s.source()) && !CompanySheetBrandAccounts.hasGroup(db,s.source())){
+                    state(s,"BRAND_ACCOUNT_NOT_ASSIGNED",60);return;
+                }
+                var account=threads?choose(s.workspace(),s.source(),verified.targetExternalId()):chooseFanpage(s.workspace());
                 if(account.isEmpty()){
                     // A verified explicit target can be held without changing its destination.
                     // Do not bypass unknown mapping, ordinary quotas or an empty workspace pool.
@@ -472,6 +475,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                 UUID job=Objects.requireNonNull(tx.execute(st->{
                     var locked=guard.draft(s.source(),work.row(),true);
                     if(!locked.equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
+                    if(threads) CompanySheetBrandAccounts.requireAccount(db,s.source(),a);
                     // Create the READY/APPROVED Post with the existing approval history service.
                     if(db.update("UPDATE posts SET status='READY' WHERE id=? AND workspace_id=? AND status='DRAFT' AND approval_status='NOT_SUBMITTED'",draft.post(),s.workspace())!=1)
                         throw CompanySheetDispatchGuard.conflict("POST_CHANGED");
@@ -523,16 +527,18 @@ public class CompanySheetDispatchService implements DisposableBean {
             """,(rs,n)->rs.getObject(1,UUID.class),w,fanpageCap);
         return ids.stream().findFirst();
     }
-    private Optional<UUID> choose(UUID w,String targetExternalId){
+    private Optional<UUID> choose(UUID w,UUID source,String targetExternalId){
         var ids=db.query("""
-            WITH identities AS (SELECT DISTINCT ON(external_account_id) id,external_account_id FROM social_accounts
+            WITH identities AS (SELECT DISTINCT ON(external_account_id) id,external_account_id FROM social_accounts a
               WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now()
                 AND (CAST(? AS text) IS NULL OR external_account_id=?)
                 AND nullif(btrim(access_token_encrypted),'') IS NOT NULL
                 AND external_account_id ~ '^[0-9]+$'
-                AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=social_accounts.id
+                AND """ + CompanySheetBrandAccounts.ALLOWED + """
+
+                AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
                     AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
-                    AND (social_accounts.last_connected_at IS NULL OR h.changed_at>=social_accounts.last_connected_at))
+                    AND (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at))
                 ORDER BY external_account_id,id)
             SELECT i.id FROM identities i
             CROSS JOIN LATERAL (
@@ -551,7 +557,7 @@ public class CompanySheetDispatchService implements DisposableBean {
               AND NOT EXISTS(SELECT 1 FROM social_accounts a JOIN threads_sheet_auto_runs r ON r.account_id=a.id
                  WHERE a.platform='THREADS' AND a.external_account_id=i.external_account_id AND r.state IN ('QUEUED','PREPARING','RUNNING'))
             ORDER BY stats.last_used NULLS FIRST,stats.used,i.id LIMIT 10
-            """,(rs,n)->rs.getObject(1,UUID.class),w,targetExternalId,targetExternalId,cap);
+            """,(rs,n)->rs.getObject(1,UUID.class),w,targetExternalId,targetExternalId,source,cap);
         for(UUID id:ids){if(Thread.currentThread().isInterrupted())break;if(publisher.companyQuotaAvailable(w,id))return Optional.of(id);}
         return Optional.empty();
     }

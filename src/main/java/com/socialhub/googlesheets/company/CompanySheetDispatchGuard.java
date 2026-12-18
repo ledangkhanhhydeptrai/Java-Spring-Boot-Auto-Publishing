@@ -147,6 +147,7 @@ public class CompanySheetDispatchGuard {
     public void lockForClaim(UUID job){
         var brand=CompanySheetPublishCooldown.lockForJob(db,job);
         Row locked=row(" AND s.target_platform='THREADS'"+JOB_FILTER+" FOR UPDATE OF s,dis,live,d,p",job);
+        CompanySheetBrandAccounts.requireJob(db,locked.source(),job);
         if(!CompanySheetPublishCooldown.sameBrand(db,locked.source(),brand))throw conflict("SOURCE_CHANGED");
         if(CompanySheetPublishCooldown.sharedBrandBusy(db,locked.source())
                 || CompanySheetPublishCooldown.nextDue(db,locked.source())!=null)
@@ -202,6 +203,7 @@ public class CompanySheetDispatchGuard {
         return r.subject();
     }
     private void requireJobTarget(UUID job,Row r,String target) {
+        CompanySheetBrandAccounts.requireJob(db,r.source(),job);
         if(target==null) return; // legacy single-brand mode remains unchanged
         if(!Boolean.TRUE.equals(db.queryForObject("""
             SELECT EXISTS(SELECT 1 FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id

@@ -102,12 +102,19 @@ public class CompanySheetSourceService {
         if (inserted.isEmpty()) throw new ApiException(HttpStatus.CONFLICT, "Tab này đã được đăng ký trong workspace");
         return one(inserted);
     }
+    @org.springframework.transaction.annotation.Transactional
     public Source updateMetadata(UUID workspace, UUID id, MetadataRequest request) {
         if (request == null) throw bad("Thiếu thông tin Brand");
         final String name;
         final int priority;
         try { name = CompanySheetSourceRules.brand(request.brandName()); priority = CompanySheetSourceRules.priority(request.priority()); }
         catch (IllegalArgumentException e) { throw bad(e.getMessage()); }
+        // Serialize Brand renames with account assignment. Priority changes stay available.
+        db.query("SELECT id FROM workspaces WHERE id=? FOR NO KEY UPDATE",(rs,n)->rs.getObject(1,UUID.class),workspace);
+        Source existing=one(db.query("SELECT "+COLUMNS+" FROM "+TABLE+" WHERE workspace_id=? AND id=? FOR UPDATE",MAP,workspace,id));
+        if("THREADS".equals(existing.targetPlatform()) && !existing.brandName().equals(name)
+            && CompanySheetBrandAccounts.configured(db,id))
+            throw new ApiException(HttpStatus.CONFLICT,"Workspace đã dùng nhóm tài khoản riêng; chưa hỗ trợ đổi tên Brand Threads");
         // Source identity is immutable. Do not replace an old tab with a different tab.
         return one(db.query("UPDATE " + TABLE + " SET brand_name=?,priority=?,updated_at=now()"
                 + " WHERE workspace_id=? AND id=? RETURNING " + COLUMNS, MAP, name, priority, workspace, id));
