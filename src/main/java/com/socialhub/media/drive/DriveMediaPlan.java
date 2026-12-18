@@ -15,6 +15,15 @@ public final class DriveMediaPlan {
     static final class UnsupportedMimeException extends IllegalArgumentException {
         UnsupportedMimeException() { super("Unsupported or unknown Drive media MIME"); }
     }
+    /** Definite mismatch of declared MIME and validated bytes. */
+    static final class MediaSignatureException extends IllegalStateException {
+        MediaSignatureException(){super("Drive bytes do not match supported media format");}
+    }
+    /** A verified file changed or its byte stream could not be completed. Not an authorization error. */
+    static final class AssetRetryException extends IllegalStateException {
+        final DriveMediaRetryReason reason;
+        AssetRetryException(DriveMediaRetryReason reason) { super(reason.name()); this.reason=reason; }
+    }
     /** Only an otherwise verified file exceeding the selected byte ceiling. */
     static final class MediaSizeException extends IllegalArgumentException {
         final String type;
@@ -177,10 +186,10 @@ public final class DriveMediaPlan {
         }
     }
     public static void validateBytes(Asset a,byte[] b) {
-        if(b.length!=a.size()) throw new IllegalStateException("Drive file size changed after preview");
+        if(b.length!=a.size()) throw new AssetRetryException(DriveMediaRetryReason.SIZE_CHANGED);
         try {
             String hash=HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(b));
-            if(!hash.equalsIgnoreCase(a.md5())) throw new IllegalStateException("Drive content changed after preview");
+            if(!hash.equalsIgnoreCase(a.md5())) throw new AssetRetryException(DriveMediaRetryReason.CHECKSUM_CHANGED);
         } catch(java.security.NoSuchAlgorithmException ex){throw new IllegalStateException(ex);}
         boolean valid=switch(a.mime()) {
             case "image/jpeg" -> b.length>=3 && (b[0]&255)==255 && (b[1]&255)==216 && (b[2]&255)==255;
@@ -189,8 +198,9 @@ public final class DriveMediaPlan {
             case "video/mp4","video/quicktime" -> b.length>=12 && ascii(b,4,"ftyp");
             default -> DriveImageFormats.valid(a.mime(),b);
         };
+        // Bytes already passed length and MD5 checks; a bad signature is a definite row-local rejection.
         if(!valid && DriveImageFormats.normalize(a.mime())) throw new UnsupportedMimeException();
-        if(!valid) throw new IllegalStateException("Drive bytes do not match supported media format");
+        if(!valid) throw new MediaSignatureException();
     }
     private static boolean ascii(byte[] bytes,int offset,String s) {
         for(int i=0;i<s.length();i++) if(bytes[offset+i]!=(byte)s.charAt(i)) return false; return true;

@@ -33,6 +33,19 @@ public class DriveMediaCenterService {
             super(HttpStatus.SERVICE_UNAVAILABLE,"Media upload not completed; retry with fresh preview");
         }
     }
+    /** A complete, checksum-matching file does not match the declared standard media MIME. */
+    public static final class MediaSignatureRejected extends ApiException {
+        public MediaSignatureRejected(){super(HttpStatus.BAD_REQUEST,"Drive media signature does not match MIME");}
+    }
+    /** Only a typed, row-local revision or byte transport failure (not access/admission/mapping). */
+    public static final class MediaReadPending extends ApiException {
+        private final DriveMediaRetryReason reason;
+        public MediaReadPending(DriveMediaRetryReason reason) {
+            super(HttpStatus.SERVICE_UNAVAILABLE,"Drive media retry: "+reason.name());
+            this.reason=reason;
+        }
+        public DriveMediaRetryReason reason(){return reason;}
+    }
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
     private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry;
     private final WorkspaceGoogleIdentityService identities;
@@ -368,6 +381,13 @@ public class DriveMediaCenterService {
                 }else items.add(toItem(workspace,a,convert));
             }
             return new Result(!convert,plan.fingerprint(),plan.bytes(),List.copyOf(items),plan.ignored());
+         } catch(DriveMediaPlan.MediaSignatureException e) {
+            log.warn("[DRIVE CENTER] Media rejected reason=MEDIA_SIGNATURE_MISMATCH");
+            throw new MediaSignatureRejected();
+         } catch(DriveMediaPlan.AssetRetryException e) {
+            if(Thread.currentThread().isInterrupted()) throw e;
+            log.warn("[DRIVE CENTER] Media read deferred reason={}",e.reason);
+            throw new MediaReadPending(e.reason);
          } catch(DriveMediaPlan.MediaSizeException e) {
             log.warn("[DRIVE CENTER] File size rejected type={} bytes={} limit={}",e.type,e.bytes,e.limit);
             throw new MediaSizeRejected(e.type,e.bytes,e.limit);
@@ -377,7 +397,7 @@ public class DriveMediaCenterService {
         } catch(ApiException e){throw e;} catch(IllegalArgumentException e){ log.warn("[DRIVE CENTER] Plan rejected: {}", safeReason(e)); throw new ApiException(HttpStatus.BAD_REQUEST,"Drive media plan rejected: "+e.getMessage());}
           catch(RuntimeException e){
               // Provider errors may include credentials or URLs: do not expose raw exception chains.
-              log.warn("[DRIVE CENTER] Operation failed: {}",e.getClass().getSimpleName());
+              log.warn("[DRIVE CENTER] Operation failed: {} reason={}",e.getClass().getSimpleName(),safeOperationReason(e));
               throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Drive media operation not completed; check Drive access, limits and Cloudinary; retry with fresh preview. Existing uploads are not deleted.");
           }
     }
@@ -561,6 +581,17 @@ public class DriveMediaCenterService {
     private static boolean validAssetUrl(DriveMediaPlan.Asset asset, String url) {
         if (DriveImageFormats.normalize(asset.mime())) return CloudinaryImageUrl.isJpegDeliveryUrl(url);
         return validUrl(asset.type(),url);
+    }
+    private static String safeOperationReason(RuntimeException e) {
+        // Fixed local messages only; never pass raw provider messages into logs.
+        return switch(Objects.toString(e.getMessage(),"")) {
+            case "Invalid stored media delivery URL","Invalid cached media delivery URL" -> "INVALID_CACHED_MEDIA_URL";
+            case "Invalid media delivery URL","Cloudinary returned invalid delivery URL" -> "INVALID_DELIVERY_URL";
+            case "Conflicting media delivery receipt" -> "MAPPING_CONFLICT";
+            case "Drive revision or access changed; preview again" -> "IDENTITY_OR_ACCESS_CHANGED";
+            case "Workspace Drive credentials unavailable","Drive read credentials unavailable; configure service account and Drive API" -> "DRIVE_CREDENTIALS_UNAVAILABLE";
+            default -> "UNCLASSIFIED";
+        };
     }
     private static String safeReason(IllegalArgumentException e) {
         // Only log a known static category, not untrusted URLs, file names or credentials.

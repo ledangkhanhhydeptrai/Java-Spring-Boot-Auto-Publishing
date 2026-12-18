@@ -403,7 +403,9 @@ public class CompanySheetDraftService {
                 } catch(ApiException ex) {
                     String reason=ex instanceof RowMediaMismatch mismatch ? mismatch.reason
                             : ex instanceof DriveMediaCenterService.UnsupportedMediaMime ? "MEDIA_UNSUPPORTED_MIME"
-                            : ex instanceof DriveMediaCenterService.MediaSizeRejected ? "MEDIA_SIZE_EXCEEDED" : null;
+                            : ex instanceof DriveMediaCenterService.MediaSizeRejected ? "MEDIA_SIZE_EXCEEDED"
+                            : incremental && "THREADS".equals(platform) && ex instanceof DriveMediaCenterService.MediaSignatureRejected
+                                ? "MEDIA_SIGNATURE_MISMATCH" : null;
                     if(reason!=null) {
                         batch.invalid(row.rowNumber());
                         valid=false;
@@ -411,6 +413,15 @@ public class CompanySheetDraftService {
                                 "Company Sheet media row deferred source={} row={} column={} stage={} http={} reason={}",
                                 source,row.rowNumber(),media.column(),stage,ex.status.value(),reason);
                         break;
+                    }
+                    if(incremental && "THREADS".equals(platform) && ex instanceof DriveMediaCenterService.MediaReadPending pending
+                            && !Thread.currentThread().isInterrupted()) {
+                        // Commit only fully verified rows; do not bind the failing row.
+                        // The normal cursor/backoff re-visits it in a later full cycle.
+                        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                                "Company Sheet media read deferred source={} row={} column={} stage={} http={} reason={}",
+                                source,row.rowNumber(),media.column(),stage,ex.status.value(),pending.reason());
+                        return batch.uploadFailed(row.rowNumber());
                     }
                     if(incremental && "CONVERT".equals(stage) && ex instanceof DriveMediaCenterService.MediaUploadPending) {
                         // Stop provider work for this slice on the first upload error. The row is

@@ -53,17 +53,45 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
         }
         return r.build();
     }
+    private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(GoogleDriveMediaClient.class);
+    private static final class TransientReadException extends IllegalStateException {
+        final DriveMediaRetryReason reason;
+        TransientReadException(DriveMediaRetryReason reason){super(reason.name());this.reason=reason;}
+    }
+    private static final class ResponseTooLargeException extends IllegalStateException {
+        ResponseTooLargeException(){super("Drive response too large");}
+    }
+    private static boolean causedBy(Throwable ex,Class<? extends Throwable> type) {
+        for(int depth=0;ex!=null && depth<12;depth++,ex=ex.getCause()) if(type.isInstance(ex)) return true;
+        return false;
+    }
+    static boolean temporaryHttpStatus(int status){return status==429 || (status>=500 && status<=599);}
     private byte[] read(HttpRequest request,int limit,int seconds) {
-        CompletableFuture<HttpResponse<byte[]>> future=http.sendAsync(request,info->new BoundedSubscriber(limit));
+        // Error bodies are never interpreted as media or retained in memory.
+        CompletableFuture<HttpResponse<byte[]>> future=http.sendAsync(request,
+                info->info.statusCode()==200?new BoundedSubscriber(limit):HttpResponse.BodySubscribers.replacing(new byte[0]));
         try {
             var response=future.get(seconds,TimeUnit.SECONDS);
+            if(response.statusCode()!=200) LOG.warn("[DRIVE CENTER] Drive read rejected http={}",response.statusCode());
             if(scopedToken!=null&&(response.statusCode()==403||response.statusCode()==404))
                 throw new com.socialhub.common.ApiException(org.springframework.http.HttpStatus.FORBIDDEN,"Workspace identity cannot read or download Drive source; check sharing and API configuration");
+            if(temporaryHttpStatus(response.statusCode()))
+                throw new TransientReadException(response.statusCode()==429?DriveMediaRetryReason.READ_HTTP_429:DriveMediaRetryReason.READ_HTTP_5XX);
             if(response.statusCode()!=200) throw new IllegalStateException("Drive API HTTP "+response.statusCode()+"; check shared access/API/quota");
             return response.body();
         } catch(InterruptedException e) { future.cancel(true); Thread.currentThread().interrupt(); throw new IllegalStateException("Drive request interrupted"); }
-          catch(TimeoutException e) { future.cancel(true); throw new IllegalStateException("Drive request timed out"); }
-          catch(ExecutionException e) { throw new IllegalStateException("Drive download/read failed or exceeded size limit"); }
+          catch(TimeoutException e) { future.cancel(true); throw new TransientReadException(DriveMediaRetryReason.READ_TIMEOUT); }
+          catch(ExecutionException e) {
+              if(Thread.currentThread().isInterrupted() || causedBy(e,InterruptedException.class)) {
+                  Thread.currentThread().interrupt();
+                  throw new IllegalStateException("Drive request interrupted");
+              }
+              if(causedBy(e,ResponseTooLargeException.class)) throw new ResponseTooLargeException();
+              if(causedBy(e,HttpTimeoutException.class)) throw new TransientReadException(DriveMediaRetryReason.READ_TIMEOUT);
+              if(causedBy(e,java.io.IOException.class)) throw new TransientReadException(DriveMediaRetryReason.READ_IO);
+              LOG.warn("[DRIVE CENTER] Drive read failed reason=UNCLASSIFIED_READ_FAILURE");
+              throw new IllegalStateException("Drive download/read failed or exceeded size limit");
+          }
     }
     private JsonNode json(String url,String id,String key) {
         try {return mapper.readTree(read(request(url,id,key,25),4*1024*1024,25));}
@@ -111,13 +139,24 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
     }
     public void verifyRevision(DriveMediaPlan.Asset a) {
         if(!DriveMediaPlan.validId(a.driveId())||a.size()<1||a.size()>("VIDEO".equals(a.type())?CompanyMediaSizePolicy.THREADS_VIDEO_MAX:CompanyMediaSizePolicy.TRANSPORT_IMAGE_MAX)) throw new IllegalArgumentException("Invalid download target");
-        var current=get(a.driveId(),a.resourceKey());
-        if(!a.driveId().equals(current.id())||!Objects.equals(a.version(),current.version())||!Objects.equals(a.md5(),current.md5())||current.size()!=a.size()||current.trashed()||!current.downloadable()) throw new IllegalStateException("Drive revision or access changed; preview again");
+        final DriveMediaPlan.FileInfo current;
+        try { current=get(a.driveId(),a.resourceKey()); }
+        catch(TransientReadException ex){throw new DriveMediaPlan.AssetRetryException(ex.reason);}
+        if(!a.driveId().equals(current.id())||current.trashed()||!current.downloadable()) {
+            LOG.warn("[DRIVE CENTER] Drive asset rejected reason=IDENTITY_OR_ACCESS_CHANGED");
+            throw new IllegalStateException("Drive revision or access changed; preview again");
+        }
+        if(!Objects.equals(a.version(),current.version())||!Objects.equals(a.md5(),current.md5())
+                ||current.size()!=a.size()||!Objects.equals(a.mime(),current.mime()))
+            throw new DriveMediaPlan.AssetRetryException(DriveMediaRetryReason.REVISION_CHANGED);
     }
     public byte[] download(DriveMediaPlan.Asset a) {
         if(a.size()>CompanyMediaSizePolicy.TRANSPORT_VIDEO_MAX) throw new IllegalArgumentException("Byte-array download limit exceeded");
         verifyRevision(a);
-        byte[] data=read(request(BASE+"/"+a.driveId()+"?alt=media&supportsAllDrives=true",a.driveId(),a.resourceKey(),90),Math.toIntExact(a.size()),90);
+        final byte[] data;
+        try { data=read(request(BASE+"/"+a.driveId()+"?alt=media&supportsAllDrives=true",a.driveId(),a.resourceKey(),90),Math.toIntExact(a.size()),90); }
+        catch(TransientReadException ex){throw new DriveMediaPlan.AssetRetryException(ex.reason);}
+        catch(ResponseTooLargeException ex){throw new DriveMediaPlan.AssetRetryException(DriveMediaRetryReason.SIZE_CHANGED);}
         DriveMediaPlan.validateBytes(a,data); return data;
     }
     /** Server-owned file only; never returns an unverified or partially downloaded video. */
@@ -132,6 +171,7 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
                     info.statusCode()==200?sink:HttpResponse.BodySubscribers.replacing(0L));
             try {
                 var response=future.get(seconds,TimeUnit.SECONDS);
+                if(response.statusCode()!=200) LOG.warn("[DRIVE CENTER] Drive read rejected http={}",response.statusCode());
                 if(scopedToken!=null&&(response.statusCode()==403||response.statusCode()==404))
                     throw new com.socialhub.common.ApiException(org.springframework.http.HttpStatus.FORBIDDEN,"Workspace identity cannot download Drive source");
                 if(response.statusCode()!=200) throw new IllegalStateException("Drive API HTTP "+response.statusCode());
@@ -155,7 +195,7 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
         public void onSubscribe(Flow.Subscription s){if(subscription!=null){s.cancel();return;} subscription=s;s.request(1);}
         public void onNext(List<ByteBuffer> buffers){
             if(body.isDone()) return;
-            try { for(ByteBuffer b:buffers) {if((long)out.size()+b.remaining()>limit) throw new IllegalStateException("Drive response too large"); byte[] part=new byte[b.remaining()];b.get(part);out.writeBytes(part);} subscription.request(1); }
+            try { for(ByteBuffer b:buffers) {if((long)out.size()+b.remaining()>limit) throw new ResponseTooLargeException(); byte[] part=new byte[b.remaining()];b.get(part);out.writeBytes(part);} subscription.request(1); }
             catch(RuntimeException e){subscription.cancel();body.completeExceptionally(e);}
         }
         public void onError(Throwable error){body.completeExceptionally(error);}

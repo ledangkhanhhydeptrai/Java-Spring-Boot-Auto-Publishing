@@ -3,6 +3,7 @@ package com.socialhub.googlesheets.company;
 import com.socialhub.common.ApiException;
 import com.socialhub.excelimport.service.interfaces.ExcelImportService;
 import com.socialhub.media.drive.DriveMediaCenterService;
+import com.socialhub.media.drive.DriveMediaRetryReason;
 import com.socialhub.security.AccessService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -180,5 +181,51 @@ class CompanySheetMediaIsolationTest {
         assertThrows(ApiException.class,()->service.prepareAutomaticMedia(w,source,claim,List.of(row(127,media("P",BAD)))));
         verify(drive,never()).restoreCompanyMedia(any(),any(),anyString());
         verifyNoInteractions(importer);
+    }
+    @Test void driveReadFailureOnImageOfMixedRowPreservesReadyPrefixAndResume() {
+        String video="https://drive.google.com/file/d/videoFile001/view";
+        when(drive.restoreCompanyMedia(w,request(GOOD),"THREADS")).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(video),"THREADS"))
+                .thenReturn(result("VIDEO","https://res.cloudinary.com/test/video/upload/test.mp4"));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(result("IMAGE",null));
+        when(drive.convertCompanyMedia(eq(w),any(DriveMediaCenterService.Request.class),eq("THREADS")))
+                .thenThrow(new DriveMediaCenterService.MediaReadPending(DriveMediaRetryReason.CHECKSUM_CHANGED));
+        var rows=List.of(row(27,media("P",GOOD)),row(28,new CompanySheetRows.Media("O",video,"VIDEO"),media("P",BAD)),row(29,media("P",LATER)));
+        var batch=service.prepareMediaBatch(w,source,claim,rows,true);
+        assertEquals(Set.of(27),batch.readyRows());
+        assertEquals(29,batch.resumeRow());
+        assertTrue(batch.uploadRetry());
+        verify(drive,never()).restoreCompanyMedia(w,request(LATER),"THREADS");
+        verifyNoInteractions(importer);
+    }
+    @Test void malformedImageSkipsOnlyItsRowAndNextRowIsReady() {
+        when(drive.restoreCompanyMedia(w,request(GOOD),"THREADS")).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(result("IMAGE",null));
+        when(drive.convertCompanyMedia(eq(w),any(DriveMediaCenterService.Request.class),eq("THREADS")))
+                .thenThrow(new DriveMediaCenterService.MediaSignatureRejected());
+        when(drive.restoreCompanyMedia(w,request(LATER),"THREADS")).thenReturn(mapped("IMAGE"));
+        var batch=service.prepareMediaBatch(w,source,claim,
+                List.of(row(27,media("P",GOOD)),row(28,media("P",BAD)),row(29,media("P",LATER))),true);
+        assertEquals(Set.of(27,29),batch.readyRows());
+        assertEquals(1,batch.invalidRows());
+        assertFalse(batch.uploadRetry());
+    }
+    @Test void typedRestoreRevisionFailurePreservesReadyRows() {
+        when(drive.restoreCompanyMedia(w,request(GOOD),"THREADS")).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS"))
+                .thenThrow(new DriveMediaCenterService.MediaReadPending(DriveMediaRetryReason.REVISION_CHANGED));
+        var batch=service.prepareMediaBatch(w,source,claim,
+                List.of(row(27,media("P",GOOD)),row(28,media("P",BAD)),row(29,media("P",LATER))),true);
+        assertEquals(Set.of(27),batch.readyRows());
+        assertEquals(29,batch.resumeRow());
+        assertTrue(batch.uploadRetry());
+    }
+    @Test void newReadDeferralDoesNotApplyToFanpageOrManual() {
+        var failure=new DriveMediaCenterService.MediaReadPending(DriveMediaRetryReason.READ_HTTP_5XX);
+        when(drive.restoreCompanyMedia(w,request(BAD),"FACEBOOK_PAGE")).thenThrow(failure);
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenThrow(failure);
+        var rows=List.of(row(28,media("P",BAD)));
+        assertSame(failure,assertThrows(ApiException.class,()->service.prepareMediaBatch(w,source,claim,rows,true,"FACEBOOK_PAGE")));
+        assertSame(failure,assertThrows(ApiException.class,()->service.prepareMediaBatch(w,source,claim,rows,false,"THREADS")));
     }
 }
