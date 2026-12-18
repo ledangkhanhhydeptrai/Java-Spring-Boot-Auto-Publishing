@@ -47,7 +47,8 @@ class ThreadsPublishingSafetyTest {
                 tx,
                 access,
                 accounts,
-                new ObjectMapper()
+                new ObjectMapper(),
+                mock(ThreadsEgressRoutes.class)
         );
 
         // Chỉ bật manual publishing trong Unit Test.

@@ -29,6 +29,7 @@ public class FacebookSheetVideoVerificationWorker {
     private final ObjectMapper json;
     private final TransactionTemplate transactions;
     private final FacebookTokenStorage tokenStorage;
+    private final com.socialhub.threads.ThreadsEgressRoutes egress;
     private final ObjectProvider<ConfirmedLinkSyncService> syncProvider;
     @Value("${app.facebook.sheet-run.enabled:false}") private boolean enabled;
     @Value("${app.company-sheet.fanpage-dispatch.enabled:false}") private boolean companyEnabled;
@@ -83,14 +84,15 @@ public class FacebookSheetVideoVerificationWorker {
         if(claimed!=1)return;
         String token=tokenStorage.getPageAccessToken(j.workspace(),j.page(),j.binding());
         if(token==null||token.isBlank())return;
+        HttpClient http=egress.forJob(j.job(),HTTP);
         String verifiedUrl="";
         try {
-            JsonNode node=graph(id,"id,status,permalink_url",token);
+            JsonNode node=graph(http,id,"id,status,permalink_url",token);
             if(id.equals(node.path("id").asText("")) && "published".equalsIgnoreCase(
                 node.path("status").path("publishing_phase").path("publish_status").asText("")))
                 verifiedUrl=absolute(node.path("permalink_url").asText(""));
         }catch(Exception ignored){ /* A separate Page post read can still confirm publication. */ }
-        if(!valid(verifiedUrl)) verifiedUrl=findPublishedPost(j.page(),id,token);
+        if(!valid(verifiedUrl)) verifiedUrl=findPublishedPost(http,j.page(),id,token);
         if(!valid(verifiedUrl))return;
         final String url=verifiedUrl;
         transactions.executeWithoutResult(tx->{
@@ -122,12 +124,12 @@ public class FacebookSheetVideoVerificationWorker {
             log.info("[VIDEO VERIFY] confirmed PUBLISHED job={}",j.job());
         });
     }
-    private String findPublishedPost(String page,String video,String token)throws Exception {
+    private String findPublishedPost(HttpClient http,String page,String video,String token)throws Exception {
         // Graph may omit publishing_phase for an ordinary Video. Match a real published Page post,
         // never guess a Page post ID from the uploaded video ID.
         String cursor="";
         for(int i=0;i<3;i++) {
-            JsonNode data=graphPath(page+"/published_posts?fields=id,object_id,is_published,permalink_url&limit=25"+cursor,token);
+            JsonNode data=graphPath(http,page+"/published_posts?fields=id,object_id,is_published,permalink_url&limit=25"+cursor,token);
             for(JsonNode post:data.path("data")) {
                 if(video.equals(post.path("object_id").asText("")) && post.path("is_published").isBoolean()
                         && post.path("is_published").asBoolean() && valid(absolute(post.path("permalink_url").asText(""))))
@@ -142,13 +144,13 @@ public class FacebookSheetVideoVerificationWorker {
     private static String absolute(String raw) {
         return raw.startsWith("/")&&!raw.startsWith("//")?"https://www.facebook.com"+raw:raw;
     }
-    private JsonNode graph(String id,String fields,String token)throws Exception {
-        return graphPath(id+"?fields="+fields,token);
+    private JsonNode graph(HttpClient http,String id,String fields,String token)throws Exception {
+        return graphPath(http,id+"?fields="+fields,token);
     }
-    private JsonNode graphPath(String path,String token)throws Exception {
+    private JsonNode graphPath(HttpClient http,String path,String token)throws Exception {
         var req=HttpRequest.newBuilder(URI.create(base+"/"+version+"/"+path)).timeout(Duration.ofSeconds(20))
                 .header("Authorization","Bearer "+token).GET().build();
-        var response=HTTP.send(req,HttpResponse.BodyHandlers.ofString());
+        var response=http.send(req,HttpResponse.BodyHandlers.ofString());
         if(response.statusCode()!=200)throw new IllegalStateException("Graph HTTP "+response.statusCode());
         return json.readTree(response.body());
     }

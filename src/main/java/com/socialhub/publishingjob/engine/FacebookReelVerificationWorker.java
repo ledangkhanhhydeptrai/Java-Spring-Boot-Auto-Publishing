@@ -46,6 +46,7 @@ public class FacebookReelVerificationWorker {
     private final ObjectMapper json;
     private final TransactionTemplate transactions;
     private final FacebookTokenStorage tokenStorage;
+    private final com.socialhub.threads.ThreadsEgressRoutes egress;
 
     // Optional API-role writeback service. Preserve the existing constructor.
     @Autowired
@@ -265,8 +266,9 @@ public class FacebookReelVerificationWorker {
             return;
         }
 
+        HttpClient http=egress.forJob(jobId,HTTP);
         // Read publication status from Meta Graph API.
-        JsonNode result = graphGet(
+        JsonNode result = graphGet(http,
                 videoId,
                 "status",
                 token
@@ -344,7 +346,7 @@ public class FacebookReelVerificationWorker {
 
         try {
 
-            JsonNode video = graphGet(
+            JsonNode video = graphGet(http,
                     videoId,
                     "permalink_url",
                     token
@@ -533,7 +535,7 @@ public class FacebookReelVerificationWorker {
      * The Page token is sent in the Authorization header,
      * never as a query parameter.
      */
-    private JsonNode graphGet(
+    private JsonNode graphGet(HttpClient http,
             String videoId,
             String fields,
             String token
@@ -562,7 +564,7 @@ public class FacebookReelVerificationWorker {
                         .build();
 
         HttpResponse<String> response =
-                HTTP.send(
+                http.send(
                         request,
                         HttpResponse.BodyHandlers.ofString()
                 );

@@ -65,6 +65,7 @@ public class FacebookVideoVerificationWorker {
     private final ObjectMapper json;
     private final TransactionTemplate transactions;
     private final FacebookTokenStorage tokenStorage;
+    private final com.socialhub.threads.ThreadsEgressRoutes egress;
 
     @Value("${app.facebook.video-auto-verify-enabled:false}")
     private boolean enabled;
@@ -188,9 +189,10 @@ public class FacebookVideoVerificationWorker {
             return;
         }
 
+        HttpClient http=egress.forJob(jobId,HTTP);
         // Video processing can finish before publishing. Do not treat `ready`
         // or HTTP 200 alone as proof a public post exists.
-        JsonNode meta = graphGet(videoId, "status", token);
+        JsonNode meta = graphGet(http, videoId, "status", token);
         JsonNode status = meta.path("status");
         String videoStatus = status.path("video_status").asText("");
         String publishStatus = status.path("publishing_phase")
@@ -207,7 +209,7 @@ public class FacebookVideoVerificationWorker {
             // Separate fields call: a missing permalink field must not invalidate
             // an explicit Meta publication confirmation.
             try {
-                permalink = graphGet(videoId, "permalink_url", token)
+                permalink = graphGet(http, videoId, "permalink_url", token)
                         .path("permalink_url").asText("");
             } catch (Exception ignored) {
                 // Use canonical URL only after Meta independently confirmed publication.
@@ -216,7 +218,7 @@ public class FacebookVideoVerificationWorker {
             // Some VIDEO responses expose readiness without publishing_phase.
             // Read an explicit publication flag if this field is available.
             try {
-                JsonNode video = graphGet(videoId,
+                JsonNode video = graphGet(http, videoId,
                         "is_published,permalink_url", token);
                 if (video.path("is_published").asBoolean(false)) {
                     published = true;
@@ -228,7 +230,7 @@ public class FacebookVideoVerificationWorker {
             // Otherwise require an explicitly published Page feed post
             // tied to the exact video ID, never just an encoded video.
             if (!published) {
-                PagePostProof pagePost = findPublishedPagePost(pageId, videoId, token);
+                PagePostProof pagePost = findPublishedPagePost(http, pageId, videoId, token);
                 if (pagePost != null) {
                     published = true;
                     permalink = pagePost.permalink();
@@ -289,11 +291,11 @@ public class FacebookVideoVerificationWorker {
     private record PagePostProof(String permalink) {
     }
 
-    private PagePostProof findPublishedPagePost(String pageId, String videoId,
+    private PagePostProof findPublishedPagePost(HttpClient http, String pageId, String videoId,
                                                 String token) {
         try {
             // The feed is read-only. Never publish or retry here.
-            JsonNode feed = graphGet(pageId + "/feed",
+            JsonNode feed = graphGet(http, pageId + "/feed",
                     "id,object_id,is_published,permalink_url", token);
             for (JsonNode post : feed.path("data")) {
                 if (videoId.equals(post.path("object_id").asText(""))
@@ -322,7 +324,7 @@ public class FacebookVideoVerificationWorker {
         }
     }
 
-    private JsonNode graphGet(String path, String fields, String token) throws Exception {
+    private JsonNode graphGet(HttpClient http, String path, String fields, String token) throws Exception {
         // Both path segments are generated from numeric IDs and a fixed API suffix.
         String url = LIVE_GRAPH + "/" + graphVersion + "/" + path
                 + "?fields=" + URLEncoder.encode(fields, StandardCharsets.UTF_8);
@@ -330,7 +332,7 @@ public class FacebookVideoVerificationWorker {
                 .timeout(Duration.ofSeconds(15))
                 .header("Authorization", "Bearer " + token)
                 .GET().build();
-        HttpResponse<String> response = HTTP.send(request,
+        HttpResponse<String> response = http.send(request,
                 HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() != 200) {
             throw new IllegalStateException("Meta read HTTP " + response.statusCode());

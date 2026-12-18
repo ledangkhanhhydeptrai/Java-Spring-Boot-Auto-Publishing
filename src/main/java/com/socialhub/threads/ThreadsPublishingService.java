@@ -197,7 +197,7 @@ public class ThreadsPublishingService {
     private final SocialAccountRepository accounts;
     private final ObjectMapper json;
 
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+    private final ThreadsEgressRoutes routes;
 
     /**
      * Scheduler and manual endpoints share the same atomic claim and publish path.
@@ -315,7 +315,7 @@ public class ThreadsPublishingService {
             if(a.tokenExpiresAt==null || !a.tokenExpiresAt.isAfter(OffsetDateTime.now()) || !a.externalAccountId.matches("[0-9]+")) return false;
             var request=HttpRequest.newBuilder(URI.create(GRAPH_BASE+a.externalAccountId+"/threads_publishing_limit?fields=quota_usage,config"))
                 .timeout(Duration.ofSeconds(20)).header("Authorization","Bearer "+decrypt(a.accessTokenEncrypted)).GET().build();
-            var response=http.send(request,HttpResponse.BodyHandlers.ofString());
+            var response=routes.forAccount(accountId).send(request,HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
                 JsonNode error = null;
                 try { error = json.readTree(response.body()); }
@@ -362,7 +362,7 @@ public class ThreadsPublishingService {
         try {
             SocialAccount account=accounts.findById(accountId).orElseThrow();
             String token=decrypt(account.accessTokenEncrypted);
-            var grant = ThreadsReplyGrant.verify(http, json, longTextAppId, longTextAppSecret,
+            var grant = ThreadsReplyGrant.verify(routes.forAccount(accountId), json, longTextAppId, longTextAppSecret,
                     account.externalAccountId, token, false);
             if (!grant.verified()) {
                 log.warn("[THREADS] Reply permission verification accountId={} outcome={} http={} code={} subcode={}",
@@ -423,6 +423,7 @@ public class ThreadsPublishingService {
         }
         Claim claim = tx.execute(status -> {
             if(company!=null) company.lockForClaim(jobId);
+            routes.lockJobAccount(jobId);
             String sql = """
                     UPDATE publishing_jobs j
                     SET status='PROCESSING', attempt_count=attempt_count+1,
@@ -532,6 +533,7 @@ public class ThreadsPublishingService {
             if (claim.text() == null || claim.text().isBlank() || (claim.part()==null && claim.text().codePointCount(0, claim.text().length()) > 500))
                 throw new IllegalArgumentException("Threads text must contain 1-500 characters");
             SocialAccount account = accounts.findById(claim.accountId()).orElseThrow();
+            HttpClient http = routes.forAccount(claim.accountId());
             if (account.tokenExpiresAt == null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now()))
                 throw new IllegalStateException("Threads token expired; reconnect account");
             String token = decrypt(account.accessTokenEncrypted);
@@ -555,7 +557,7 @@ public class ThreadsPublishingService {
             String creationId;
             if(part!=null && part.no()>1) {
                 // Same account, reply to the last confirmed post; no image resend.
-                creationId=requireContainerId(post(base+"/threads","media_type=TEXT&text="+enc(part.body())+"&reply_to_id="+enc(part.previousId()),
+                creationId=requireContainerId(post(http, base+"/threads","media_type=TEXT&text="+enc(part.body())+"&reply_to_id="+enc(part.previousId()),
                     token,claim.jobId(),claim.attempt()));
             } else {
                 String topicSuffix=company==null ? "" : ThreadsTopicTag.formSuffix(claim.topic(),subject);
@@ -563,15 +565,15 @@ public class ThreadsPublishingService {
                     log.warn("[THREADS] Invalid Company Sheet topic omitted | jobId={}",claim.jobId());
                 if(!topicSuffix.isEmpty()) log.info("[THREADS] Company Sheet topic included | jobId={}, sourceColumn={}",
                         claim.jobId(),claim.topic()!=null && !claim.topic().isBlank() ? "F" : "B");
-                creationId=createThreadsContainer(base,token,part==null?claim.text():part.body(),claim.jobId(),claim.attempt(),media,sheetRunId!=null,topicSuffix);
+                creationId=createThreadsContainer(http, base,token,part==null?claim.text():part.body(),claim.jobId(),claim.attempt(),media,sheetRunId!=null,topicSuffix);
             }
             log.info("[THREADS] Container created | jobId={}, creationId={}", claim.jobId(), creationId);
             // Video encoding can take longer than image processing.
             boolean videoPost = (part==null || part.no()==1) && media.stream().anyMatch(m -> "VIDEO".equals(m.mediaType()));
-            awaitContainerReady(creationId, token, claim.jobId(), videoPost ? 60 : 6);
+            awaitContainerReady(http, creationId, token, claim.jobId(), videoPost ? 60 : 6);
             // Parent FINISHED can precede visibility at Meta's publish endpoint.
             // One publish attempt only: NEVER blindly retry /threads_publish.
-            settleContainerForPublish(creationId, token, claim.jobId());
+            settleContainerForPublish(http, creationId, token, claim.jobId());
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             if(company!=null) {
                 if(!companyQuotaAvailable((UUID)info.getFirst().get("workspaceId"),claim.accountId()))
@@ -582,7 +584,7 @@ public class ThreadsPublishingService {
             }
             log.info("[THREADS] Publishing container | jobId={}, creationId={}", claim.jobId(), creationId);
             publishStarted = true; // Any error after this point remains uncertain.
-            JsonNode published = post(base + "/threads_publish", "creation_id=" + enc(creationId), token, claim.jobId(), claim.attempt());
+            JsonNode published = post(http, base + "/threads_publish", "creation_id=" + enc(creationId), token, claim.jobId(), claim.attempt());
             String postId = published.path("id").asText("");
             if (!postId.matches("[0-9]+")) throw new IllegalStateException("Threads published post ID missing");
 
@@ -635,7 +637,7 @@ public class ThreadsPublishingService {
             // GET only. Never reissue threads_publish to recover a permalink.
             String finalUrl = null;
             try {
-                String confirmedUrl = fetchPermalinkWithRetry(rootPostId, token, claim.jobId());
+                String confirmedUrl = fetchPermalinkWithRetry(http, rootPostId, token, claim.jobId());
                 saveConfirmedPermalink(claim.jobId(), rootPostId, confirmedUrl);
                 if (company != null) ThreadsAccountHealth.permalinkRecovered(db,claim.accountId(),account.lastConnectedAt);
                 finalUrl = confirmedUrl; // Report a URL only after the DB transaction commits.
@@ -750,7 +752,7 @@ public class ThreadsPublishingService {
             var r=receipts.getFirst();var account=accounts.findById(r.account()).orElseThrow();
             if(account.tokenExpiresAt==null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now())) return false;
             try {
-                saveConfirmedPermalink(jobId,r.externalId(),fetchPermalinkWithRetry(r.externalId(),decrypt(account.accessTokenEncrypted),jobId));
+                saveConfirmedPermalink(jobId,r.externalId(),fetchPermalinkWithRetry(routes.forAccount(r.account()), r.externalId(),decrypt(account.accessTokenEncrypted),jobId));
                 ThreadsAccountHealth.permalinkRecovered(db,r.account(),account.lastConnectedAt);
                 return true;
             } catch (ThreadsApiException api) {
@@ -783,7 +785,7 @@ public class ThreadsPublishingService {
             SocialAccount account = accounts.findById(accountId).orElseThrow();
             if (account.tokenExpiresAt == null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now())) return false;
             String postId = ids.getFirst();
-            String url = fetchPermalinkWithRetry(postId, decrypt(account.accessTokenEncrypted), jobId);
+            String url = fetchPermalinkWithRetry(routes.forAccount(accountId), postId, decrypt(account.accessTokenEncrypted), jobId);
             saveConfirmedPermalink(jobId, postId, url);
             return true;
         } catch (Exception ex) {
@@ -800,7 +802,7 @@ public class ThreadsPublishingService {
         return error instanceof ThreadsApiException api && ThreadsAccountHealth.classify(api.httpStatus,api.code)!=null;
     }
 
-    private String fetchPermalinkWithRetry(String postId, String token, UUID jobId) throws Exception {
+    private String fetchPermalinkWithRetry(HttpClient http, String postId, String token, UUID jobId) throws Exception {
         Exception last = null;
         for (int check = 1; check <= 3; check++) {
             try {
@@ -893,20 +895,20 @@ public class ThreadsPublishingService {
         return form + (child ? "&is_carousel_item=true" : "");
     }
 
-    private String createThreadsContainer(String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun, String topicSuffix) throws Exception {
+    private String createThreadsContainer(HttpClient http, String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun, String topicSuffix) throws Exception {
         if (media.isEmpty()) {
-            return requireContainerId(post(base + "/threads", "media_type=TEXT&text=" + enc(text) + topicSuffix, token, jobId, attempt));
+            return requireContainerId(post(http, base + "/threads", "media_type=TEXT&text=" + enc(text) + topicSuffix, token, jobId, attempt));
         }
         if (media.size() == 1) {
             MediaItem item = media.getFirst();
             String body = mediaForm(item, false);
-            return requireContainerId(post(base + "/threads", body + "&text=" + enc(text) + topicSuffix, token, jobId, attempt));
+            return requireContainerId(post(http, base + "/threads", body + "&text=" + enc(text) + topicSuffix, token, jobId, attempt));
         }
         List<String> children = new ArrayList<>();
         for (MediaItem item : media) {
-            String childId = requireContainerId(post(base + "/threads", mediaForm(item, true), token, jobId, attempt));
+            String childId = requireContainerId(post(http, base + "/threads", mediaForm(item, true), token, jobId, attempt));
             log.info("[THREADS] Carousel child created | jobId={}, mediaId={}, childId={}", jobId, item.id(), childId);
-            awaitContainerReady(childId, token, jobId, "VIDEO".equals(item.mediaType()) ? 60 : 6);
+            awaitContainerReady(http, childId, token, jobId, "VIDEO".equals(item.mediaType()) ? 60 : 6);
             children.add(childId);
         }
         // The last FINISHED response can precede availability of the child ID on
@@ -917,7 +919,7 @@ public class ThreadsPublishingService {
         for (int parentTry = 1; parentTry <= CAROUSEL_PARENT_MAX_ATTEMPTS; parentTry++) {
             try {
                 log.info("[THREADS] Creating carousel parent | jobId={}, attempt={}/{}, children={}", jobId, parentTry, CAROUSEL_PARENT_MAX_ATTEMPTS, children.size());
-                return requireContainerId(post(base + "/threads", parentForm, token, jobId, attempt));
+                return requireContainerId(post(http, base + "/threads", parentForm, token, jobId, attempt));
             } catch (ThreadsApiException | java.net.http.HttpTimeoutException ex) {
                 boolean propagation = isCarouselChildPropagationError(ex);
                 boolean transientFailure = sheetRun && isTransientContainerFailure(ex);
@@ -930,7 +932,7 @@ public class ThreadsPublishingService {
                 // Never recreate children and NEVER call /threads_publish here.
                 // A failed readiness recheck aborts safely to manual review.
                 for (String childId : children) {
-                    awaitContainerReady(childId, token, jobId, 3);
+                    awaitContainerReady(http, childId, token, jobId, 3);
                 }
             }
         }
@@ -943,7 +945,7 @@ public class ThreadsPublishingService {
         return id;
     }
 
-    private JsonNode post(String url, String form, String token, UUID jobId, int attempt) throws Exception {
+    private JsonNode post(HttpClient http, String url, String form, String token, UUID jobId, int attempt) throws Exception {
         String endpoint = URI.create(url).getPath();
         log.info("[THREADS] Sending request to {}", endpoint);
         HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(60)).header("Authorization", "Bearer " + token).header("Content-Type", "application/x-www-form-urlencoded").POST(HttpRequest.BodyPublishers.ofString(form)).build();
@@ -1035,7 +1037,7 @@ public class ThreadsPublishingService {
                 String url = GRAPH_BASE + account.externalAccountId + "/threads?fields=id,text,permalink,timestamp,media_type&limit=50" + (cursor.isEmpty() ? "" : "&after=" + enc(cursor));
                 var req = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(15))
                         .header("Authorization", "Bearer " + token).GET().build();
-                var response = http.send(req, HttpResponse.BodyHandlers.ofString());
+                var response = routes.forAccount(accountId).send(req, HttpResponse.BodyHandlers.ofString());
                 if (response.statusCode() != 200) {
                     warning = "Meta trả HTTP " + response.statusCode() + "; dừng đọc, không suy ra bài chưa đăng.";
                     break;
@@ -1122,22 +1124,22 @@ public class ThreadsPublishingService {
      * Meta may report container FINISHED before it becomes visible to /threads_publish.
      * Delay then recheck via GET only. This does not publish or create new media.
      */
-    private void settleContainerForPublish(String creationId, String token, UUID jobId) throws Exception {
+    private void settleContainerForPublish(HttpClient http, String creationId, String token, UUID jobId) throws Exception {
         long delayMs = Math.max(5000L, Math.min(publishSettleMs, 60000L));
         log.info("[THREADS] Waiting for Meta propagation before publish | jobId={}, " + "creationId={}, delayMs={}", jobId, creationId, delayMs);
         Thread.sleep(delayMs);
-        awaitContainerReady(creationId, token, jobId, 3);
+        awaitContainerReady(http, creationId, token, jobId, 3);
         log.info("[THREADS] Propagation readiness rechecked | jobId={}, creationId={}", jobId, creationId);
     }
 
-    private void awaitContainerReady(String creationId, String token, UUID jobId) throws Exception {
-        awaitContainerReady(creationId, token, jobId, 6);
+    private void awaitContainerReady(HttpClient http, String creationId, String token, UUID jobId) throws Exception {
+        awaitContainerReady(http, creationId, token, jobId, 6);
     }
 
-    private void awaitContainerReady(String creationId, String token, UUID jobId, int maxChecks) throws Exception {
+    private void awaitContainerReady(HttpClient http, String creationId, String token, UUID jobId, int maxChecks) throws Exception {
         final long intervalMillis = 2000L;
         for (int check = 1; check <= maxChecks; check++) {
-            JsonNode response = getContainerStatus(creationId, token);
+            JsonNode response = getContainerStatus(http, creationId, token);
             String state = response.path("status").asText("UNKNOWN");
             log.info("[THREADS] Container readiness | jobId={}, check={}/{}, state={}", jobId, check, maxChecks, state);
             switch (state) {
@@ -1159,7 +1161,7 @@ public class ThreadsPublishingService {
         }
     }
 
-    private JsonNode getContainerStatus(String creationId, String token) throws Exception {
+    private JsonNode getContainerStatus(HttpClient http, String creationId, String token) throws Exception {
         String url = GRAPH_BASE + enc(creationId) + "?fields=id,status,error_message";
         HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + token).GET().build();
         HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
