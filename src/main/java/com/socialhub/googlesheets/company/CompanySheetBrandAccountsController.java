@@ -22,7 +22,7 @@ public class CompanySheetBrandAccountsController {
         this.db=db; this.tx=tx; this.access=access; this.mapping=mapping;
     }
     public record Account(UUID id,String name,boolean connectionReady,String assignedBrand) {}
-    public record Current(String brand,boolean isolationActive,boolean poolMode,boolean allPaused,
+    public record Current(String brand,boolean isolationActive,boolean poolMode,boolean allPaused,boolean brandPaused,
                           List<Account> accounts,List<String> reservedIdentities) {}
     public record Request(String expectedBrand,List<UUID> accountIds,List<String> expectedReservedIdentities,boolean confirmAuthorized) {}
     private String brand(UUID workspace,UUID source) {
@@ -32,11 +32,23 @@ public class CompanySheetBrandAccountsController {
         if(names.size()!=1)throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy nguồn Threads");
         return names.getFirst();
     }
-    private boolean allPaused(UUID workspace) {
-        return !Boolean.TRUE.equals(db.queryForObject("""
+    // Null scope is required only for the first activation, which changes the whole workspace.
+    static final String ACTIVE_SQL = """
             SELECT EXISTS(SELECT 1 FROM company_sheet_sources s LEFT JOIN company_sheet_dispatch_status l ON l.source_id=s.id
-               WHERE s.workspace_id=? AND s.target_platform='THREADS' AND (s.desired_enabled OR coalesce(l.live_enabled,false)))
-            """,Boolean.class,workspace));
+               WHERE s.workspace_id=? AND s.target_platform='THREADS'
+                 AND (CAST(? AS text) IS NULL OR s.brand_name=?)
+                 AND (s.desired_enabled OR coalesce(l.live_enabled,false)))
+            """;
+    static final String PROCESSING_SQL = """
+            SELECT EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m JOIN company_sheet_sources s ON s.id=m.source_id
+              JOIN publishing_jobs j ON j.id=m.job_id WHERE s.workspace_id=? AND s.target_platform='THREADS'
+              AND (CAST(? AS text) IS NULL OR s.brand_name=?) AND j.status='PROCESSING')
+            """;
+    private boolean paused(UUID workspace,String scope) {
+        return !Boolean.TRUE.equals(db.queryForObject(ACTIVE_SQL,Boolean.class,workspace,scope,scope));
+    }
+    static String saveScope(boolean isolationActive,String brand) {
+        return isolationActive ? Objects.requireNonNull(brand) : null;
     }
     private List<String> reserved(UUID w,String name) {
         return db.queryForList("""
@@ -59,7 +71,7 @@ public class CompanySheetBrandAccountsController {
             """,(r,n)->new Account(r.getObject(1,UUID.class),r.getString(2),r.getBoolean(3),r.getString(4)),w);
         return new Current(name,CompanySheetBrandAccounts.configured(db,source),
             mapping.accountSource(w)==CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL,
-            allPaused(w),List.copyOf(accounts),List.copyOf(reserved(w,name)));
+            paused(w,null),paused(w,name),List.copyOf(accounts),List.copyOf(reserved(w,name)));
     }
     @GetMapping
     public Current get(@PathVariable("workspaceId") UUID w,@PathVariable("sourceId") UUID source) {
@@ -86,13 +98,16 @@ public class CompanySheetBrandAccountsController {
                 if(!name.equals(request.expectedBrand()))throw conflict("Brand đã thay đổi; tải lại");
                 if(mapping.accountSource(w)!=CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL)
                     throw conflict("Chỉ hỗ trợ Workspace đã xác nhận dùng Tài khoản MXH");
-                if(!allPaused(w))throw conflict("Tạm dừng toàn bộ Brand Threads trước khi chỉnh nhóm tài khoản");
+                boolean isolationActive=CompanySheetBrandAccounts.configured(db,source);
+                String scope=saveScope(isolationActive,name);
+                if(!paused(w,scope))throw conflict(isolationActive
+                    ? "Tạm dừng tất cả Sheet Threads của Brand này trước khi lưu nhóm"
+                    : "Lần đầu bật phân bổ riêng phải tạm dừng toàn bộ Brand Threads");
                 if(!reserved(w,name).equals(request.expectedReservedIdentities()))throw conflict("Nhóm đã thay đổi; tải lại");
-                if(Boolean.TRUE.equals(db.queryForObject("""
-                    SELECT EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m JOIN company_sheet_sources s ON s.id=m.source_id
-                      JOIN publishing_jobs j ON j.id=m.job_id WHERE s.workspace_id=? AND s.target_platform='THREADS'
-                      AND j.status='PROCESSING')
-                    """,Boolean.class,w)))throw conflict("Còn bài đang xử lý, hãy đợi hoàn tất");
+                if(Boolean.TRUE.equals(db.queryForObject(PROCESSING_SQL,Boolean.class,w,scope,scope)))
+                    throw conflict(isolationActive
+                        ? "Brand này còn bài đang xử lý, hãy đợi hoàn tất"
+                        : "Workspace còn bài đang xử lý, hãy đợi hoàn tất trước khi bật phân bổ riêng");
                 var selected=new LinkedHashSet<String>();
                 for(UUID id:request.accountIds()) {
                     var identities=db.query("""
