@@ -656,7 +656,7 @@ public class ThreadsPublishingService {
             boolean safeFailure = isSafeSheetContainerFailure(sheetRunId != null, requestStarted, publishStarted, ex);
             boolean companySafe = company != null && !publishStarted && (
                     (ex instanceof ApiException api && api.status == HttpStatus.CONFLICT
-                            && "SOURCE_PAUSED_OR_NOT_READY".equals(api.getMessage()))
+                            && CompanyThreadsRetryPolicy.isRetryableGuardConflict(api.getMessage()))
                     || (requestStarted && isTransientContainerFailure(ex)));
             if(claim.part()!=null){
                 var part=claim.part();

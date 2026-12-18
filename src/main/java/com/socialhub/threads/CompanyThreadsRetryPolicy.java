@@ -10,6 +10,11 @@ public final class CompanyThreadsRetryPolicy {
         return company && !publishStarted && safeFailure && attempt >= 1 && attempt < MAX_ATTEMPTS;
     }
 
+    /** Only explicitly classified temporary guard conflicts, never changed content or access errors. */
+    public static boolean isRetryableGuardConflict(String reason) {
+        return "SOURCE_PAUSED_OR_NOT_READY".equals(reason) || "GOOGLE_UNAVAILABLE".equals(reason);
+    }
+
     // The enclosing queries already scope j to the company source/account. No human review is fabricated.
     // At claim: look up the last completed attempt. At verification: look up the previous attempt.
     public static final String EVIDENCE = """
