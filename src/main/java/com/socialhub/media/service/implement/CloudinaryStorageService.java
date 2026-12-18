@@ -166,4 +166,24 @@ public class CloudinaryStorageService {
             );
         }
     }
+    /** Chunked upload using the existing signed Cloudinary configuration and stable receipt key. */
+    public String uploadLargeVideo(java.nio.file.Path file,String publicId,long expectedBytes) throws IOException {
+        if(expectedBytes<=0 || java.nio.file.Files.size(file)!=expectedBytes)
+            throw new IllegalArgumentException("Invalid large video file");
+        try {
+            Map<?,?> result=cloudinary.uploader().uploadLarge(file.toFile(),ObjectUtils.asMap(
+                    "resource_type","video","folder","socialhub/videos","public_id",publicId,
+                    "overwrite",false,"unique_filename",false,"chunk_size",10_000_000));
+            Object url=result.get("secure_url"), bytes=result.get("bytes");
+            // Only a final receipt with the exact asset size is accepted. No partial chunk receipt.
+            if(!(url instanceof String value)||value.isBlank()||! "video".equals(result.get("resource_type"))
+                    || !(bytes instanceof Number n)||n.longValue()!=expectedBytes
+                    || Boolean.FALSE.equals(result.get("done")))
+                throw new IllegalStateException("Cloudinary large video final receipt not verified");
+            return value;
+        } catch(IOException | RuntimeException e) {
+            log.warn("[CLOUDINARY VIDEO] Chunk upload failed | type={}",e.getClass().getSimpleName());
+            throw new IllegalStateException("Cloudinary chunk upload failed");
+        }
+    }
 }

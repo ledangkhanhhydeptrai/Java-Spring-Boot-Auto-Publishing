@@ -110,14 +110,40 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
         throw new IllegalStateException("Drive pagination limit exceeded");
     }
     public void verifyRevision(DriveMediaPlan.Asset a) {
-        if(!DriveMediaPlan.validId(a.driveId())||a.size()<1||a.size()>95L*1024*1024) throw new IllegalArgumentException("Invalid download target");
+        if(!DriveMediaPlan.validId(a.driveId())||a.size()<1||a.size()>("VIDEO".equals(a.type())?CompanyMediaSizePolicy.THREADS_VIDEO_MAX:CompanyMediaSizePolicy.TRANSPORT_IMAGE_MAX)) throw new IllegalArgumentException("Invalid download target");
         var current=get(a.driveId(),a.resourceKey());
         if(!a.driveId().equals(current.id())||!Objects.equals(a.version(),current.version())||!Objects.equals(a.md5(),current.md5())||current.size()!=a.size()||current.trashed()||!current.downloadable()) throw new IllegalStateException("Drive revision or access changed; preview again");
     }
     public byte[] download(DriveMediaPlan.Asset a) {
+        if(a.size()>CompanyMediaSizePolicy.TRANSPORT_VIDEO_MAX) throw new IllegalArgumentException("Byte-array download limit exceeded");
         verifyRevision(a);
         byte[] data=read(request(BASE+"/"+a.driveId()+"?alt=media&supportsAllDrives=true",a.driveId(),a.resourceKey(),90),Math.toIntExact(a.size()),90);
         DriveMediaPlan.validateBytes(a,data); return data;
+    }
+    /** Server-owned file only; never returns an unverified or partially downloaded video. */
+    void downloadLargeVideo(DriveMediaPlan.Asset a,java.nio.file.Path target) throws java.io.IOException {
+        if(!"VIDEO".equals(a.type())||a.size()<=CompanyMediaSizePolicy.TRANSPORT_VIDEO_MAX
+                ||a.size()>CompanyMediaSizePolicy.THREADS_VIDEO_MAX) throw new IllegalArgumentException("Invalid large video target");
+        verifyRevision(a);
+        int seconds=600;
+        try(var sink=new BoundedVideoBody(target,a.size())) {
+            var req=request(BASE+"/"+a.driveId()+"?alt=media&supportsAllDrives=true",a.driveId(),a.resourceKey(),seconds);
+            CompletableFuture<HttpResponse<Long>> future=http.sendAsync(req,info->
+                    info.statusCode()==200?sink:HttpResponse.BodySubscribers.replacing(0L));
+            try {
+                var response=future.get(seconds,TimeUnit.SECONDS);
+                if(scopedToken!=null&&(response.statusCode()==403||response.statusCode()==404))
+                    throw new com.socialhub.common.ApiException(org.springframework.http.HttpStatus.FORBIDDEN,"Workspace identity cannot download Drive source");
+                if(response.statusCode()!=200) throw new IllegalStateException("Drive API HTTP "+response.statusCode());
+                if(response.body()!=a.size()) throw new IllegalStateException("Incomplete large video");
+            } catch(InterruptedException e) {
+                future.cancel(true); Thread.currentThread().interrupt(); throw new IllegalStateException("Drive request interrupted");
+            } catch(TimeoutException | ExecutionException e) {
+                future.cancel(true); throw new IllegalStateException("Large Drive download failed or timed out");
+            }
+        }
+        BoundedVideoBody.verify(target,a.size(),a.md5());
+        verifyRevision(a);
     }
     // Cancel during streaming (not after reading an unlimited response into memory).
     static final class BoundedSubscriber implements HttpResponse.BodySubscriber<byte[]> {

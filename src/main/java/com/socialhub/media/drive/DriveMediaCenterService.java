@@ -54,8 +54,8 @@ public class DriveMediaCenterService {
     @Value("${app.media.drive-center.max-image-mb:10}") private int maxImage;
     @Value("${app.media.drive-center.max-video-mb:50}") private int maxVideo;
     @Value("${app.media.drive-center.max-total-mb:250}") private int maxTotal;
-    // Separate from provider maximum: existing byte-array transport is limited to 95 MiB.
-    @Value("${app.media.drive-center.company-transfer-video-mb:95}") private int companyTransferVideoMb;
+    // Company Threads uses bounded disk streaming above 95 MiB; other paths retain legacy limits.
+    @Value("${app.media.drive-center.company-transfer-video-mb:954}") private int companyTransferVideoMb;
     @Value("${app.facebook.graph-version:v23.0}") private String facebookGraphVersion;
     private DriveMediaPlan.Limits companyLimits(String platform) {
         return CompanyMediaSizePolicy.resolve(platform,facebookGraphVersion,companyTransferVideoMb,limits());
@@ -84,6 +84,7 @@ public class DriveMediaCenterService {
     private record Cells(String first,String second){}
     private record SavedPlan(DriveMediaPlan.Plan plan,Cells cells){}
     private DriveMediaPlan.Limits limits(){
+        if(maxVideo>95) throw new IllegalArgumentException("Legacy Drive video transport limit exceeded");
         return new DriveMediaPlan.Limits(maxFiles,maxEntries,maxDepth,maxImage*1048576L,maxVideo*1048576L,maxTotal*1048576L);
     }
     private DriveMediaPlan.Plan plan(UUID workspace,Cells cells){
@@ -443,13 +444,13 @@ public class DriveMediaCenterService {
     /** Verify even cached Fanpage receipts; a Sheet link is never an authorization. */
     public void verifyPreparedAsset(UUID workspace,DriveMediaPlan.Asset asset) {
         authorize(workspace);
-        if(asset==null||asset.driveId()==null)throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required");
+        if(asset==null||asset.driveId()==null||asset.size()>CompanyMediaSizePolicy.TRANSPORT_VIDEO_MAX)throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required within legacy transfer limit");
         verifyAssetGrant(workspace,asset);
         client(workspace).verifyRevision(asset);
     }
     public String convertPreparedAsset(UUID workspace,DriveMediaPlan.Asset asset,Set<String> verifiedSheetRoots) {
         authorize(workspace);
-        if(asset==null||asset.driveId()==null)throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required");
+        if(asset==null||asset.driveId()==null||asset.size()>CompanyMediaSizePolicy.TRANSPORT_VIDEO_MAX)throw new ApiException(HttpStatus.BAD_REQUEST,"Drive asset required within legacy transfer limit");
         var src=DriveMediaPlan.parse(asset.sourceUrl());
         if(src.id()==null||verifiedSheetRoots==null||!verifiedSheetRoots.contains(src.id()))throw new ApiException(HttpStatus.FORBIDDEN,"Source does not match verified Sheet row");
         var slot=admit(workspace,true);
@@ -498,7 +499,47 @@ public class DriveMediaCenterService {
         }
         return new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),url,status);
     }
+    // Large transfers share the existing admission and maintenance gate, with a single
+    // additional JVM-wide slot to bound scratch disk, heap and bandwidth.
+    private final java.util.concurrent.Semaphore largeVideoSlot=new java.util.concurrent.Semaphore(1);
+    private String uploadLargeVideo(UUID workspace, DriveMediaPlan.Asset asset, String key) {
+        if(!largeVideoSlot.tryAcquire()) throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,"Large video transfer busy; retry later");
+        java.nio.file.Path temp=null;
+        try {
+            var root=java.nio.file.Path.of(System.getProperty("java.io.tmpdir"));
+            // Keep 2 GiB spare; this is a disk safety reserve, not a Sheet limit.
+            if(java.nio.file.Files.getFileStore(root).getUsableSpace()<asset.size()+2L*1024*1024*1024)
+                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Insufficient temporary disk space for large video");
+            temp=java.nio.file.Files.createTempFile(root,"socialhub-video-", "video/quicktime".equals(asset.mime())?".mov":".mp4");
+            log.info("[DRIVE CENTER] Large video download started bytes={}",asset.size());
+            client(workspace).downloadLargeVideo(asset,temp);
+            verifyAssetGrant(workspace,asset);
+            client(workspace).verifyRevision(asset);
+            log.info("[DRIVE CENTER] Large video verified; chunk upload started bytes={}",asset.size());
+            String url;
+            try {url=cloudinary.uploadLargeVideo(temp,key,asset.size());}
+            catch(IllegalStateException e) {
+                if(Thread.currentThread().isInterrupted()) throw e;
+                throw new MediaUploadPending();
+            }
+            verifyAssetGrant(workspace,asset);
+            client(workspace).verifyRevision(asset);
+            log.info("[DRIVE CENTER] Large video chunk upload complete bytes={}",asset.size());
+            return url;
+        } catch(ApiException e) {throw e;}
+        catch(java.io.IOException e) {
+            if(Thread.currentThread().isInterrupted()) throw new IllegalStateException("Large video interrupted");
+            log.warn("[DRIVE CENTER] Large video transfer failed type={}",e.getClass().getSimpleName());
+            throw new MediaUploadPending();
+        } finally {
+            if(temp!=null) try { java.nio.file.Files.deleteIfExists(temp); }
+            catch(java.io.IOException e) {log.warn("[DRIVE CENTER] Temporary video cleanup failed");}
+            largeVideoSlot.release();
+        }
+    }
     private String uploadAsset(UUID workspace, DriveMediaPlan.Asset asset, String key) {
+        if("VIDEO".equals(asset.type()) && asset.size()>CompanyMediaSizePolicy.TRANSPORT_VIDEO_MAX)
+            return uploadLargeVideo(workspace,asset,key);
         byte[] bytes;
         try {
             bytes = client(workspace).download(asset);

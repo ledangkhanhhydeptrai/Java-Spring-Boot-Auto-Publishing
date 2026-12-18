@@ -40,7 +40,7 @@ public final class DriveMediaPlan {
     public record Limits(int maxFiles, int maxEntries, int maxDepth, long maxImage, long maxVideo, long maxTotal) {
         public Limits {
             if (maxFiles<1 || maxFiles>5000 || maxEntries<maxFiles || maxEntries>5000 || maxDepth<0 || maxDepth>20
-                || maxImage<1 || maxImage>10L*1024*1024 || maxVideo<1 || maxVideo>95L*1024*1024
+                || maxImage<1 || maxImage>10L*1024*1024 || maxVideo<1 || maxVideo>CompanyMediaSizePolicy.THREADS_VIDEO_MAX
                 || maxTotal<1 || maxTotal>4096L*1024*1024) throw new IllegalArgumentException("Invalid Drive media limits");
         }
     }
