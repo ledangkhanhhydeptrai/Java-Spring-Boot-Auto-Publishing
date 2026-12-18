@@ -145,8 +145,11 @@ public class CompanySheetDispatchGuard {
         """;
     /** In the publisher claim transaction; Pause serializes with claim. */
     public void lockForClaim(UUID job){
+        var brand=CompanySheetPublishCooldown.lockForJob(db,job);
         Row locked=row(" AND s.target_platform='THREADS'"+JOB_FILTER+" FOR UPDATE OF s,dis,live,d,p",job);
-        if(CompanySheetPublishCooldown.nextDue(db,locked.source())!=null)
+        if(!CompanySheetPublishCooldown.sameBrand(db,locked.source(),brand))throw conflict("SOURCE_CHANGED");
+        if(CompanySheetPublishCooldown.sharedBrandBusy(db,locked.source())
+                || CompanySheetPublishCooldown.nextDue(db,locked.source())!=null)
             throw conflict("WAIT_BRAND_COOLDOWN");
     }
     public void lockForFanpageClaim(UUID job){row(" AND s.target_platform='FACEBOOK_PAGE'"+JOB_FILTER+" FOR UPDATE OF s,dis,live,d,p",job);}
