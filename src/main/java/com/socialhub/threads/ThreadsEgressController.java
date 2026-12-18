@@ -19,7 +19,7 @@ public class ThreadsEgressController {
     public ThreadsEgressController(JdbcTemplate db,TransactionTemplate tx,AccessService access,ThreadsEgressRoutes routes){
         this.db=db;this.tx=tx;this.access=access;this.routes=routes;
     }
-    public record Account(UUID id,String displayName,String platform,String proxyKey){}
+    public record Account(UUID id,String displayName,String proxyKey){}
     public record View(boolean configValid,List<String> proxyKeys,int capacity,List<Account> accounts){}
     public record Assign(String proxyKey,String expectedProxyKey){}
     private static ApiException conflict(String msg){return new ApiException(HttpStatus.CONFLICT,msg);}
@@ -27,17 +27,16 @@ public class ThreadsEgressController {
     public View get(@PathVariable("workspaceId") UUID w){
         access.admin(w);
         var accounts=db.query("""
-            SELECT a.id,a.display_name,a.platform,b.proxy_key FROM social_accounts a LEFT JOIN threads_egress_bindings b ON b.account_id=a.id
-            WHERE a.workspace_id=? AND a.platform IN ('THREADS','FACEBOOK_PAGE') ORDER BY a.display_name,a.id
-            """,(r,n)->new Account(r.getObject(1,UUID.class),r.getString(2),r.getString(3),r.getString(4)),w);
+            SELECT a.id,a.display_name,b.proxy_key FROM social_accounts a LEFT JOIN threads_egress_bindings b ON b.account_id=a.id
+            WHERE a.workspace_id=? AND a.platform='THREADS' ORDER BY a.display_name,a.id
+            """,(r,n)->new Account(r.getObject(1,UUID.class),r.getString(2),r.getString(3)),w);
         return new View(routes.configured(),routes.keys(),routes.capacity(),accounts);
     }
     @GetMapping("/routes/{key}/health")
-    public ThreadsEgressRoutes.Probe health(@PathVariable("workspaceId") UUID w,@PathVariable("key") String key,@RequestParam(defaultValue="THREADS") String platform){
+    public ThreadsEgressRoutes.Probe health(@PathVariable("workspaceId") UUID w,@PathVariable("key") String key){
         access.admin(w);
         if(!routes.known(key))throw conflict("Proxy chưa được cấu hình");
-        if(!List.of("THREADS","FACEBOOK_PAGE").contains(platform))throw conflict("Nền tảng chưa hỗ trợ");
-        return routes.probe(key,platform);
+        return routes.probe(key);
     }
     @PutMapping("/accounts/{accountId}")
     public View assign(@PathVariable("workspaceId") UUID w,@PathVariable("accountId") UUID account,@RequestBody Assign req){
@@ -47,9 +46,9 @@ public class ThreadsEgressController {
             if(lease==null)throw conflict("Đang bảo trì");
             tx.executeWithoutResult(st->{
                 var found=db.query("""
-                    SELECT id FROM social_accounts WHERE id=? AND workspace_id=? AND platform IN ('THREADS','FACEBOOK_PAGE') FOR UPDATE
+                    SELECT id FROM social_accounts WHERE id=? AND workspace_id=? AND platform='THREADS' FOR UPDATE
                     """,(r,n)->r.getObject(1,UUID.class),account,w);
-                if(found.size()!=1)throw conflict("Không tìm thấy tài khoản Meta");
+                if(found.size()!=1)throw conflict("Không tìm thấy tài khoản Threads");
                 var keys=db.query("SELECT proxy_key FROM threads_egress_bindings WHERE account_id=?",(r,n)->r.getString(1),account);
                 String old=keys.isEmpty()?null:keys.getFirst();
                 if(!Objects.equals(old,req.expectedProxyKey()))throw conflict("Proxy đã thay đổi; tải lại");

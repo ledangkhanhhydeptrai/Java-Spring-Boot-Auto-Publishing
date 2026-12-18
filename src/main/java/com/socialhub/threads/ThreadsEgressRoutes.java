@@ -76,29 +76,17 @@ public class ThreadsEgressRoutes {
     public boolean configured(){return configValid;}
     public List<String> keys(){return List.copyOf(clients.keySet());}
     public boolean known(String key){return configValid && key!=null && clients.containsKey(key);}
-    public HttpClient forAccount(UUID account){return forAccount(account,direct);}
-    public HttpClient forAccount(UUID account,HttpClient defaultClient){
+    public HttpClient forAccount(UUID account){
         var keys=db.query("SELECT proxy_key FROM threads_egress_bindings WHERE account_id=?",(r,n)->r.getString(1),account);
-        if(keys.isEmpty())return defaultClient;
-        if(keys.size()!=1 || !known(keys.getFirst()))throw new IllegalStateException("Assigned Meta egress unavailable");
+        if(keys.isEmpty())return direct;
+        if(keys.size()!=1 || !known(keys.getFirst()))throw new IllegalStateException("Assigned Threads egress unavailable");
         return clients.get(keys.getFirst());
     }
-    public HttpClient forJob(UUID job,HttpClient defaultClient){
-        var ids=db.query("SELECT social_account_id FROM publishing_jobs WHERE id=?",(r,n)->r.getObject(1,UUID.class),job);
-        if(ids.size()!=1)throw new IllegalStateException("Publishing account unavailable");
-        return forAccount(ids.getFirst(),defaultClient);
-    }
     public record Probe(boolean reachable,Integer httpStatus,String state){}
-    public Probe probe(String key){return probe(key,"THREADS");}
-    public Probe probe(String key,String platform){
+    public Probe probe(String key){
         if(!known(key))return new Probe(false,null,"ROUTE_UNAVAILABLE");
-        String endpoint=switch(platform){
-            case "THREADS" -> "https://graph.threads.net/";
-            case "FACEBOOK_PAGE" -> "https://graph.facebook.com/";
-            default -> throw new IllegalArgumentException("Unsupported platform");
-        };
         try{
-            var request=HttpRequest.newBuilder(URI.create(endpoint))
+            var request=HttpRequest.newBuilder(URI.create("https://graph.threads.net/"))
                 .timeout(Duration.ofSeconds(12)).GET().build();
             int status=clients.get(key).send(request,HttpResponse.BodyHandlers.discarding()).statusCode();
             boolean reachable=status>=200 && status<500 && status!=407 && status!=429;
@@ -108,7 +96,7 @@ public class ThreadsEgressRoutes {
         }catch(Exception e){return new Probe(false,null,"CONNECTION_FAILED");}
     }
     /** Serialize assignment and provider claim on the same persisted account. */
-    public void lockJobAccount(UUID job){
+    void lockJobAccount(UUID job){
         var ids=db.query("SELECT a.id FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id WHERE j.id=? FOR UPDATE OF a",
             (r,n)->r.getObject(1,UUID.class),job);
         // Invalid/missing configured route must not consume a publishing attempt.

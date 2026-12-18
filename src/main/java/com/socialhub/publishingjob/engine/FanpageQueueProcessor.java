@@ -52,22 +52,6 @@ public class FanpageQueueProcessor {
     private final ObjectMapper json;
     private final TransactionTemplate transactions;
     private final FacebookTokenStorage tokenStorage;
-    @Autowired
-    private com.socialhub.threads.ThreadsEgressRoutes egress;
-
-    private void lockEgress(UUID jobId){
-        if(isLive()){
-            if(egress==null)throw new IllegalStateException("Meta egress service unavailable");
-            egress.lockJobAccount(jobId);
-        }
-    }
-    private HttpClient graphClient(UUID jobId){
-        HttpClient fallback=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
-                .followRedirects(HttpClient.Redirect.NEVER).build();
-        if(isMock())return fallback;
-        if(egress==null)throw new IllegalStateException("Meta egress service unavailable");
-        return egress.forJob(jobId,fallback);
-    }
 
     // Optional API-role service. Keep the existing constructor and lazy resolution.
     @Autowired
@@ -325,7 +309,12 @@ public class FanpageQueueProcessor {
         }
     }
 
-    private RestClient createClient(HttpClient httpClient) {
+    private RestClient createClient() {
+
+        HttpClient httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
 
         JdkClientHttpRequestFactory factory =
                 new JdkClientHttpRequestFactory(httpClient);
@@ -618,7 +607,6 @@ public class FanpageQueueProcessor {
             }
 
             ClaimedJob job = claimed.getFirst();
-            lockEgress(job.id());
             if (isLive()) {
                 var admission = PublishingClaimGuard.check(db, job.id());
                 if (admission != PublishingClaimGuard.Decision.ALLOWED) {
@@ -806,7 +794,6 @@ public class FanpageQueueProcessor {
             }
 
             ClaimedJob job = claimed.getFirst();
-            lockEgress(job.id());
             if (isLive()) {
                 var admission = PublishingClaimGuard.check(db, job.id());
                 if (admission != PublishingClaimGuard.Decision.ALLOWED) {
@@ -989,7 +976,6 @@ public class FanpageQueueProcessor {
                     jobId, allowedPageId, maxImagesPerPost);
             if (rows.isEmpty()) return null;
             ClaimedJob item = rows.getFirst();
-            lockEgress(item.id());
             var admission = PublishingClaimGuard.check(db, item.id());
             if (admission != PublishingClaimGuard.Decision.ALLOWED) {
                 status.setRollbackOnly();
@@ -1034,7 +1020,6 @@ public class FanpageQueueProcessor {
                 RETURNING j.id,j.attempt_count
                 """,(rs,n)->new ClaimedJob(rs.getObject(1,UUID.class),rs.getInt(2)),jobId);
             if(rows.size()!=1)return null;
-            lockEgress(jobId);
             if(PublishingClaimGuard.checkCompanyFanpage(db,jobId)!=PublishingClaimGuard.Decision.ALLOWED){tx.setRollbackOnly();return null;}
             guard.checkFanpageLocalClaim(jobId);
             db.update("INSERT INTO publishing_attempts(publishing_job_id,attempt_number,status) VALUES (?,1,'PROCESSING')",jobId);
@@ -1196,8 +1181,7 @@ public class FanpageQueueProcessor {
             String endpoint;
             String requestBody;
             String accessToken = "&access_token=" + formEncode(token);
-            HttpClient http = graphClient(job.id());
-            RestClient client = createClient(http);
+            RestClient client = createClient();
 
             if (reelUrl != null) {
                 // Do not mark PUBLISHED merely because Meta accepted FINISH.
@@ -1206,7 +1190,7 @@ public class FanpageQueueProcessor {
                 if(company!=null)company.verifyClaimedFanpageJob(job.id(),content,companyMedia,companyBinding,pageId);
                 extendLease(job);
                 requestMayHaveBeenSent = true;
-                String reelId = publishPageReel(http, client, pageId, token, content, reelUrl, job,
+                String reelId = publishPageReel(client, pageId, token, content, reelUrl, job,
                         ()->{if(company!=null)company.verifyClaimedFanpageJob(job.id(),content,companyMedia,companyBinding,pageId);});
                 markNeedsReview(job, "Facebook Reel FINISH accepted (video_id=" + reelId
                         + "); verify status/permalink before completing publication");
@@ -1224,7 +1208,8 @@ public class FanpageQueueProcessor {
                 extendLease(job);
                 requestMayHaveBeenSent = true;
                 JdkClientHttpRequestFactory videoFactory = new JdkClientHttpRequestFactory(
-                        http);
+                        HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+                                .followRedirects(HttpClient.Redirect.NEVER).build());
                 videoFactory.setReadTimeout(Duration.ofSeconds(90));
                 RestClient videoClient = RestClient.builder().baseUrl(VIDEO_LIVE_URL)
                         .requestFactory(videoFactory).build();
@@ -1430,7 +1415,7 @@ public class FanpageQueueProcessor {
      * publishing job PUBLISHED before external verification. A network error
      * after START is an ambiguous outcome and requires manual reconciliation.
      */
-    private String publishPageReel(HttpClient http, RestClient client, String pageId, String token,
+    private String publishPageReel(RestClient client, String pageId, String token,
                                    String description, String publicVideoUrl, ClaimedJob job, Runnable beforeRequest)
             throws Exception {
         // Restrict CDN sources to the same configured trusted Cloudinary host.
@@ -1467,7 +1452,10 @@ public class FanpageQueueProcessor {
                 .header("file_url", publicVideoUrl)
                 .POST(java.net.http.HttpRequest.BodyPublishers.noBody())
                 .build();
-        java.net.http.HttpResponse<String> uploaded = http.send(upload, java.net.http.HttpResponse.BodyHandlers.ofString());
+        java.net.http.HttpResponse<String> uploaded = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build().send(upload, java.net.http.HttpResponse.BodyHandlers.ofString());
         if (uploaded.statusCode() / 100 != 2) {
             throw new IllegalStateException("Reels upload failed HTTP " + uploaded.statusCode()
                     + " for video_id=" + videoId + "; reconcile before retrying");
