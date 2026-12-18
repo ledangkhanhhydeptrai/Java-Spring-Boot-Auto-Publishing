@@ -33,4 +33,19 @@ class CompanyThreadsRetryPolicyTest {
         assertTrue(CompanyThreadsRetryPolicy.GUARD.contains("j.attempt_count-1"));
         assertFalse(CompanyThreadsRetryPolicy.EVIDENCE.contains("UNKNOWN"));
     }
+    @Test void legacyVideoRecoveryRequiresSeparateOperatorProofAndReview() {
+        String proof = CompanyThreadsRetryPolicy.OPERATOR_EVIDENCE;
+        assertTrue(proof.contains(CompanyThreadsRetryPolicy.OPERATOR_PROOF));
+        assertTrue(proof.contains("pa.status='UNKNOWN'"));
+        assertTrue(proof.contains("r.decision='CONFIRM_NOT_PUBLISHED'"));
+        assertTrue(proof.contains("wm.role IN ('OWNER','ADMIN')"));
+        assertTrue(proof.contains("j.attempt_count=1"));
+        assertTrue(proof.contains("j.attempt_count=2"));
+        assertFalse(proof.contains("j.attempt_count=3"));
+        assertTrue(proof.contains("company_sheet_threads_parts"));
+        assertTrue(proof.contains("company_sheet_receipt_writeback"));
+        assertTrue(CompanyThreadsRetryPolicy.CLAIM.contains(proof));
+        assertTrue(CompanyThreadsRetryPolicy.GUARD.contains(proof));
+        assertFalse(CompanyThreadsRetryPolicy.EVIDENCE.contains(CompanyThreadsRetryPolicy.OPERATOR_PROOF));
+    }
 }
