@@ -99,6 +99,17 @@ class CompanySheetMediaIsolationTest {
         verify(drive).restoreCompanyMedia(w,request(LATER),"THREADS");
         verifyNoInteractions(importer);
     }
+    @Test void missingRevisionDefersWholeThreadsRowOnly() {
+        when(drive.restoreCompanyMedia(w,request(GOOD),"THREADS")).thenReturn(mapped("IMAGE"));
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenThrow(new DriveMediaCenterService.MissingMediaRevision());
+        when(drive.restoreCompanyMedia(w,request(LATER),"THREADS")).thenReturn(mapped("IMAGE"));
+        var batch=service.prepareMediaBatch(w,source,claim,List.of(row(84,media("P",GOOD)),
+                row(85,media("P",GOOD),media("Q",BAD)),row(86,media("P",LATER))),true,"THREADS");
+        assertEquals(Set.of(84,86),batch.readyRows());
+        assertEquals(1,batch.invalidRows());
+        assertFalse(batch.uploadRetry());
+        verifyNoInteractions(importer);
+    }
     @Test void unrelatedBadRequestStillAbortsInsteadOfSkipping() {
         var error=new ApiException(HttpStatus.BAD_REQUEST,"Unrelated validation failure");
         when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenThrow(error);

@@ -15,6 +15,10 @@ public final class DriveMediaPlan {
     static final class UnsupportedMimeException extends IllegalArgumentException {
         UnsupportedMimeException() { super("Unsupported or unknown Drive media MIME"); }
     }
+    /** Authorized file lacks the metadata needed for verified media transfer. */
+    static final class MissingRevisionMetadata extends IllegalArgumentException {
+        MissingRevisionMetadata() { super("Drive file lacks size or revision checksum"); }
+    }
     /** Definite mismatch of declared MIME and validated bytes. */
     static final class MediaSignatureException extends IllegalStateException {
         MediaSignatureException(){super("Drive bytes do not match supported media format");}
@@ -178,8 +182,9 @@ public final class DriveMediaPlan {
                     throw new UnsupportedMimeException();
                 ignored.add(f.id()+" | "+f.name()+" | "+f.mime()); return;
             }
-            if(!f.downloadable()||f.size()<1||f.version()==null||!f.version().matches("[0-9]+")||f.md5()==null||!f.md5().matches("(?i)[a-f0-9]{32}"))
-                throw new IllegalArgumentException("Drive file lacks download permission, size or revision checksum");
+            if(!f.downloadable()) throw new IllegalArgumentException("Drive file lacks download permission");
+            if(f.size()<1||f.version()==null||!f.version().matches("[0-9]+")||f.md5()==null||!f.md5().matches("(?i)[a-f0-9]{32}"))
+                throw new MissingRevisionMetadata();
             long limit=type.equals("IMAGE")?limits.maxImage():limits.maxVideo();
             if (type.equals("IMAGE") && limit>CompanyMediaSizePolicy.TRANSPORT_IMAGE_MAX
                     && !CompanyThreadsImageOptimizer.supports(f.mime())) limit=CompanyMediaSizePolicy.THREADS_IMAGE_MAX;

@@ -20,6 +20,12 @@ public class DriveMediaCenterService {
             super(HttpStatus.BAD_REQUEST,"Drive media plan rejected: Unsupported or unknown Drive media MIME");
         }
     }
+    /** Authorized media lacks required size/version/checksum; never a permission rejection. */
+    public static final class MissingMediaRevision extends ApiException {
+        public MissingMediaRevision() {
+            super(HttpStatus.BAD_REQUEST,"Drive media lacks size or revision checksum");
+        }
+    }
     /** Exact size rejection; safe for Company Sheet to defer only this row. */
     public static final class MediaSizeRejected extends ApiException {
         public MediaSizeRejected(String type,long bytes,long limit) {
@@ -392,6 +398,9 @@ public class DriveMediaCenterService {
          } catch(DriveMediaPlan.MediaSizeException e) {
             log.warn("[DRIVE CENTER] File size rejected type={} bytes={} limit={}",e.type,e.bytes,e.limit);
             throw new MediaSizeRejected(e.type,e.bytes,e.limit);
+        } catch(DriveMediaPlan.MissingRevisionMetadata e) {
+            log.warn("[DRIVE CENTER] Plan rejected reason=MEDIA_REVISION_METADATA_MISSING");
+            throw new MissingMediaRevision();
         } catch(DriveMediaPlan.UnsupportedMimeException e) {
             log.warn("[DRIVE CENTER] Plan rejected: Unsupported or unknown Drive media MIME");
             throw new UnsupportedMediaMime();
@@ -621,7 +630,19 @@ public class DriveMediaCenterService {
         String reason=Objects.toString(e.getMessage(),"");
         for(String prefix:List.of("Media file count exceeds", "Drive scan exceeds", "Total Drive bytes exceeds", "Total Drive bytes exceed", "Drive file exceeds configured", "Drive file lacks download permission", "Unsupported or unknown Drive media MIME", "Drive shortcuts are not supported", "Invalid Drive media limits", "Drive folder depth exceeds", "No supported media found"))
             if(reason.startsWith(prefix)) return prefix;
-        return "invalid input or metadata";
+        return switch(reason) {
+            case "Invalid or trashed Drive entry" -> "INVALID_OR_TRASHED_ENTRY";
+            case "Ambiguous Drive parent" -> "AMBIGUOUS_PARENT";
+            case "Invalid Drive parent" -> "INVALID_PARENT";
+            case "Unsupported Drive shortcut or metadata" -> "SHORTCUT_OR_MISSING_MIME";
+            case "Invalid Drive resource key", "Invalid resource key" -> "INVALID_RESOURCE_KEY";
+            case "Invalid Drive file/folder ID or resource key", "Invalid Drive ID" -> "INVALID_SOURCE_ID_OR_KEY";
+            case "Duplicate Drive URL parameter" -> "DUPLICATE_URL_PARAMETER";
+            case "Drive source root is not authorized for this workspace" -> "ROOT_NOT_AUTHORIZED";
+            case "Use HTTPS Google Drive or direct Cloudinary media URLs" -> "INVALID_SOURCE_URL";
+            case "Drive shortcuts are not supported; share the target file/folder instead" -> "UNSUPPORTED_SHORTCUT";
+            default -> "invalid input or metadata";
+        };
     }
     private static boolean validUrl(String type,String url){return "IMAGE".equals(type)?CloudinaryImageUrl.isDirectImageUrl(url):DriveMediaPlan.videoUrl(url);}
 }
