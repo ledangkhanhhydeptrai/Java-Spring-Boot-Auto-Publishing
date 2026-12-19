@@ -11,6 +11,7 @@ public final class CompanyMediaSizePolicy {
     static final long TRANSPORT_IMAGE_MAX = 10 * MIB; // DriveMediaPlan.Limits
     static final long THREADS_VIDEO_MAX = 1_000_000_000L;
     static final long THREADS_IMAGE_MAX = 8_000_000L;
+    static final long THREADS_IMAGE_INPUT_MAX = 30 * MIB;
     private CompanyMediaSizePolicy() {}
 
     static DriveMediaPlan.Limits resolve(String platform, String graphVersion, int transferVideoMb,
@@ -22,7 +23,8 @@ public final class CompanyMediaSizePolicy {
                 : "v23.0".equals(graphVersion) ? 10_000_000L : 4_000_000L;
         long videoTransfer = Math.min("THREADS".equals(platform) ? THREADS_VIDEO_MAX : TRANSPORT_VIDEO_MAX, transferVideoMb * MIB);
         long video = "THREADS".equals(platform) ? Math.min(videoTransfer, THREADS_VIDEO_MAX) : videoTransfer;
-        long image = Math.min(Math.min(legacy.maxImage(), TRANSPORT_IMAGE_MAX), providerImage);
+        long image = "THREADS".equals(platform) ? THREADS_IMAGE_INPUT_MAX
+                : Math.min(Math.min(legacy.maxImage(), TRANSPORT_IMAGE_MAX), providerImage);
         // One bounded source plan, not a Sheet-wide limit. Actual upload is sequential.
         int fileLimit = Math.min(legacy.maxFiles(), 20);
         return new DriveMediaPlan.Limits(fileLimit, legacy.maxEntries(), legacy.maxDepth(),

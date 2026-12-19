@@ -49,7 +49,7 @@ public final class DriveMediaPlan {
     public record Limits(int maxFiles, int maxEntries, int maxDepth, long maxImage, long maxVideo, long maxTotal) {
         public Limits {
             if (maxFiles<1 || maxFiles>5000 || maxEntries<maxFiles || maxEntries>5000 || maxDepth<0 || maxDepth>20
-                || maxImage<1 || maxImage>10L*1024*1024 || maxVideo<1 || maxVideo>CompanyMediaSizePolicy.THREADS_VIDEO_MAX
+                || maxImage<1 || maxImage>CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX || maxVideo<1 || maxVideo>CompanyMediaSizePolicy.THREADS_VIDEO_MAX
                 || maxTotal<1 || maxTotal>4096L*1024*1024) throw new IllegalArgumentException("Invalid Drive media limits");
         }
     }
@@ -181,6 +181,8 @@ public final class DriveMediaPlan {
             if(!f.downloadable()||f.size()<1||f.version()==null||!f.version().matches("[0-9]+")||f.md5()==null||!f.md5().matches("(?i)[a-f0-9]{32}"))
                 throw new IllegalArgumentException("Drive file lacks download permission, size or revision checksum");
             long limit=type.equals("IMAGE")?limits.maxImage():limits.maxVideo();
+            if (type.equals("IMAGE") && limit>CompanyMediaSizePolicy.TRANSPORT_IMAGE_MAX
+                    && !CompanyThreadsImageOptimizer.supports(f.mime())) limit=CompanyMediaSizePolicy.THREADS_IMAGE_MAX;
             if(f.size()>limit) throw new MediaSizeException(type,f.size(),limit);
             if(seenAssets.add("drive:"+f.id())) add(new Asset(source,f.id(),key,f.name(),f.mime(),f.size(),f.version(),f.md5(),type,null));
         }

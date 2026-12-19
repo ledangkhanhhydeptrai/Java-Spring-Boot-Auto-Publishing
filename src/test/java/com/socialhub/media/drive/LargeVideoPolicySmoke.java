@@ -23,14 +23,15 @@ public final class LargeVideoPolicySmoke {
         long mb=1024L*1024;
         var legacy=new DriveMediaPlan.Limits(3000,5000,10,10*mb,50*mb,1024*mb);
         var threads=CompanyMediaSizePolicy.resolve("THREADS","v23.0",954,legacy);
-        check(threads.maxVideo()==1_000_000_000L && threads.maxImage()==8_000_000L);
+        check(threads.maxVideo()==1_000_000_000L && threads.maxImage()==30*1024L*1024);
         check(plan(threads,"video/mp4",75*mb,true).bytes()==75*mb);
         reject(legacy,"video/mp4",75*mb);
         check(plan(threads,"video/mp4",560*mb,true).bytes()==560*mb);
         check(plan(threads,"video/mp4",1_000_000_000L,true).bytes()==1_000_000_000L);
         reject(threads,"video/mp4",1_000_000_001L);
         reject(CompanyMediaSizePolicy.resolve("THREADS","v23.0",95,legacy),"video/mp4",95*mb+1);
-        reject(threads,"image/jpeg",8_000_001);
+        reject(threads,"image/jpeg",30*1024L*1024+1);
+        check(plan(threads,"image/jpeg",12_505_020,true).bytes()==12_505_020);
         check(plan(threads,"image/jpeg",8_000_000,true).bytes()==8_000_000);
         var page23=CompanyMediaSizePolicy.resolve("FACEBOOK_PAGE","v23.0",954,legacy);
         var page27=CompanyMediaSizePolicy.resolve("FACEBOOK_PAGE","v27.0",95,legacy);
