@@ -597,7 +597,7 @@ public class ThreadsPublishingService {
                     log.warn("[THREADS] Invalid Company Sheet topic omitted | jobId={}",claim.jobId());
                 if(!topicSuffix.isEmpty()) log.info("[THREADS] Company Sheet topic included | jobId={}, sourceColumn={}",
                         claim.jobId(),claim.topic()!=null && !claim.topic().isBlank() ? "F" : "B");
-                creationId=createThreadsContainer(http, base,token,part==null?claim.text():part.body(),claim.jobId(),claim.attempt(),media,sheetRunId!=null,topicSuffix);
+                creationId=createThreadsContainer(http, base,token,part==null?claim.text():part.body(),claim.jobId(),claim.attempt(),media,sheetRunId!=null,topicSuffix,company!=null);
             }
             log.info("[THREADS] Container created | jobId={}, creationId={}", claim.jobId(), creationId);
             // Video encoding can take longer than image processing.
@@ -927,18 +927,28 @@ public class ThreadsPublishingService {
         return form + (child ? "&is_carousel_item=true" : "");
     }
 
-    private String createThreadsContainer(HttpClient http, String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun, String topicSuffix) throws Exception {
+    static String containerMediaForm(MediaItem item, boolean child, boolean companySheet) {
+        // Derive delivery only after the original approved snapshot has been verified.
+        // Never mutate post_media, Drive receipts, or the approved snapshot.
+        if (companySheet && "IMAGE".equals(item.mediaType())) {
+            String delivery = CompanyThreadsImageDelivery.boundedUrl(item.publicUrl());
+            return mediaForm(new MediaItem(item.id(), delivery, item.sourceType()), child);
+        }
+        return mediaForm(item, child);
+    }
+
+    private String createThreadsContainer(HttpClient http, String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun, String topicSuffix, boolean companySheet) throws Exception {
         if (media.isEmpty()) {
             return requireContainerId(post(http, base + "/threads", "media_type=TEXT&text=" + enc(text) + topicSuffix, token, jobId, attempt));
         }
         if (media.size() == 1) {
             MediaItem item = media.getFirst();
-            String body = mediaForm(item, false);
+            String body = containerMediaForm(item, false, companySheet);
             return requireContainerId(post(http, base + "/threads", body + "&text=" + enc(text) + topicSuffix, token, jobId, attempt));
         }
         List<String> children = new ArrayList<>();
         for (MediaItem item : media) {
-            String childId = requireContainerId(post(http, base + "/threads", mediaForm(item, true), token, jobId, attempt));
+            String childId = requireContainerId(post(http, base + "/threads", containerMediaForm(item, true, companySheet), token, jobId, attempt));
             log.info("[THREADS] Carousel child created | jobId={}, mediaId={}, childId={}", jobId, item.id(), childId);
             awaitContainerReady(http, childId, token, jobId, "VIDEO".equals(item.mediaType()) ? 60 : 6);
             children.add(childId);
