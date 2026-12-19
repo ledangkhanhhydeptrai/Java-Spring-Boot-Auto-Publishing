@@ -380,6 +380,38 @@ public class ThreadsPublishingService {
         return value != null && value.isIntegralNumber() && value.canConvertToLong()
             ? Long.toString(value.longValue()) : "MISSING_OR_INVALID";
     }
+    // Read-only proof for a reauthorized account, independent of publishing/brand assignment.
+    // This never creates a container, changes a job, or bypasses quota.
+    enum HealthAccess { VERIFIED, UNVERIFIED, RATE_LIMITED }
+
+    HealthAccess verifyReauthorizedHealth(UUID accountId, String externalId, String encryptedToken) {
+        if (externalId == null || !externalId.matches("[0-9]+")) return HealthAccess.UNVERIFIED;
+        try {
+            var request = HttpRequest.newBuilder(URI.create(GRAPH_BASE + externalId
+                    + "/threads_publishing_limit?fields=quota_usage,config"))
+                .timeout(Duration.ofSeconds(20))
+                .header("Authorization", "Bearer " + decrypt(encryptedToken)).GET().build();
+            var response = routes.forAccount(accountId).send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 429) return HealthAccess.RATE_LIMITED;
+            JsonNode body = json.readTree(response.body());
+            return healthAccess(response.statusCode(), body);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return HealthAccess.UNVERIFIED;
+        } catch (Exception e) {
+            return HealthAccess.UNVERIFIED;
+        }
+    }
+
+    static HealthAccess healthAccess(int status, JsonNode body) {
+        int code = body == null ? -1 : body.path("error").path("code").asInt(-1);
+        if (status == 429 || code == 4 || code == 17 || code == 32 || code == 613)
+            return HealthAccess.RATE_LIMITED;
+        if (status != 200 || body == null || body.hasNonNull("error"))
+            return HealthAccess.UNVERIFIED;
+        return companyQuotaResponseValid(body) ? HealthAccess.VERIFIED : HealthAccess.UNVERIFIED;
+    }
+
     static boolean companyQuotaHasRoom(JsonNode response) {
         if (!companyQuotaResponseValid(response)) return false;
         var data = response.path("data").get(0);
