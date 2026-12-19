@@ -496,7 +496,7 @@ public class DriveMediaCenterService {
     }
     private static String mediaKey(UUID workspace,DriveMediaPlan.Asset a,boolean companyThreads) {
         String key=DriveMediaPlan.assetKey(workspace,a);
-        return optimizeImage(a,companyThreads)?"drive_v2_"+DriveMediaPlan.sha256(key+"|threads-opt-v1"):key;
+        return optimizeImage(a,companyThreads)?"drive_v2_"+DriveMediaPlan.sha256(key+"|threads-cloud-opt-v2"):key;
     }
     private String lookupMapping(UUID workspace,DriveMediaPlan.Asset a,boolean companyThreads){
         return DrivePersistentMapping.lookup(mappingStore(),workspace,mediaKey(workspace,a,companyThreads),()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a);},u->validAssetUrl(a,u));
@@ -574,13 +574,11 @@ public class DriveMediaCenterService {
             if(!imageOptimizationSlot.tryAcquire()) throw new MediaUploadPending();
             try {
                 byte[] original=client(workspace).download(asset);
-                byte[] optimized;
-                try { optimized=CompanyThreadsImageOptimizer.optimize(original,asset.mime()); }
-                catch(java.io.IOException | IllegalArgumentException ex) {
-                    throw new MediaSizeRejected("IMAGE",asset.size(),CompanyMediaSizePolicy.THREADS_IMAGE_MAX);
+                try { return cloudinary.uploadThreadsOptimizedImage(original,key); }
+                catch(IllegalStateException ex) {
+                    if(Thread.currentThread().isInterrupted()) throw ex;
+                    throw new MediaUploadPending();
                 }
-                try { return cloudinary.uploadImage(optimized,key); }
-                catch(IllegalStateException ex) { throw new MediaUploadPending(); }
             } finally { imageOptimizationSlot.release(); }
         }
         if("VIDEO".equals(asset.type()) && asset.size()>CompanyMediaSizePolicy.TRANSPORT_VIDEO_MAX)
