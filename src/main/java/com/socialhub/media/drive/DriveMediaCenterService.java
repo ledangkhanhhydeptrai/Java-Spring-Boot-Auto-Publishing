@@ -404,7 +404,7 @@ public class DriveMediaCenterService {
         } catch(DriveMediaPlan.UnsupportedMimeException e) {
             log.warn("[DRIVE CENTER] Plan rejected: Unsupported or unknown Drive media MIME");
             throw new UnsupportedMediaMime();
-        } catch(ApiException e){throw e;} catch(IllegalArgumentException e){ log.warn("[DRIVE CENTER] Plan rejected: {}", safeReason(e)); throw new ApiException(HttpStatus.BAD_REQUEST,"Drive media plan rejected: "+e.getMessage());}
+        } catch(ApiException e){throw e;} catch(IllegalArgumentException e){ log.warn("[DRIVE CENTER] Plan rejected: {} origin={}", safeReason(e), e.getStackTrace().length==0?"unknown":e.getStackTrace()[0]); throw new ApiException(HttpStatus.BAD_REQUEST,"Drive media plan rejected: "+e.getMessage());}
           catch(RuntimeException e){
               // Provider errors may include credentials or URLs: do not expose raw exception chains.
               log.warn("[DRIVE CENTER] Operation failed: {} reason={}",e.getClass().getSimpleName(),safeOperationReason(e));
@@ -508,7 +508,7 @@ public class DriveMediaCenterService {
         return optimizeImage(a,companyThreads)?"drive_v2_"+DriveMediaPlan.sha256(key+"|threads-cloud-opt-v2"):key;
     }
     private String lookupMapping(UUID workspace,DriveMediaPlan.Asset a,boolean companyThreads){
-        return DrivePersistentMapping.lookup(mappingStore(),workspace,mediaKey(workspace,a,companyThreads),()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a);},u->validAssetUrl(a,u));
+        return DrivePersistentMapping.lookup(mappingStore(),workspace,mediaKey(workspace,a,companyThreads),()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a,optimizeImage(a,companyThreads));},u->validAssetUrl(a,u));
     }
     private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert) {
         return toItem(workspace,a,convert,false);
@@ -520,12 +520,12 @@ public class DriveMediaCenterService {
             String key=mediaKey(workspace,a,companyThreads);
             // All authorized service-account media use the same workspace-scoped receipt keys.
             if(persistentMappingEnabled) {
-                var resolved=DrivePersistentMapping.resolve(mappingStore(),workspace,key,()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a);},()->{
+                var resolved=DrivePersistentMapping.resolve(mappingStore(),workspace,key,()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a,optimizeImage(a,companyThreads));},()->{
                     return uploadAsset(workspace,a,key,companyThreads);
                 },u->validAssetUrl(a,u));
                 return new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),resolved.url(),resolved.reused()?"REUSED_CACHE":"READY");
             }
-            client(workspace).verifyRevision(a);
+            client(workspace).verifyRevision(a,optimizeImage(a,companyThreads));
             url=cache.get(key);
             if(url!=null) {
                 if(!validAssetUrl(a,url)) throw new IllegalStateException("Invalid cached media delivery URL");
@@ -582,7 +582,7 @@ public class DriveMediaCenterService {
         if(optimizeImage(asset,companyThreads)) {
             if(!imageOptimizationSlot.tryAcquire()) throw new MediaUploadPending();
             try {
-                byte[] original=client(workspace).download(asset);
+                byte[] original=client(workspace).download(asset,true);
                 try { return cloudinary.uploadThreadsOptimizedImage(original,key); }
                 catch(IllegalStateException ex) {
                     if(Thread.currentThread().isInterrupted()) throw ex;
@@ -631,6 +631,7 @@ public class DriveMediaCenterService {
         for(String prefix:List.of("Media file count exceeds", "Drive scan exceeds", "Total Drive bytes exceeds", "Total Drive bytes exceed", "Drive file exceeds configured", "Drive file lacks download permission", "Unsupported or unknown Drive media MIME", "Drive shortcuts are not supported", "Invalid Drive media limits", "Drive folder depth exceeds", "No supported media found"))
             if(reason.startsWith(prefix)) return prefix;
         return switch(reason) {
+            case "Invalid download target" -> "INVALID_DOWNLOAD_TARGET";
             case "Invalid or trashed Drive entry" -> "INVALID_OR_TRASHED_ENTRY";
             case "Ambiguous Drive parent" -> "AMBIGUOUS_PARENT";
             case "Invalid Drive parent" -> "INVALID_PARENT";

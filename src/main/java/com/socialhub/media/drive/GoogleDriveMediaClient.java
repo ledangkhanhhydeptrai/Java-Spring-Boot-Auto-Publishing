@@ -137,8 +137,11 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
         }
         throw new IllegalStateException("Drive pagination limit exceeded");
     }
-    public void verifyRevision(DriveMediaPlan.Asset a) {
-        if(!DriveMediaPlan.validId(a.driveId())||a.size()<1||a.size()>("VIDEO".equals(a.type())?CompanyMediaSizePolicy.THREADS_VIDEO_MAX:CompanyMediaSizePolicy.TRANSPORT_IMAGE_MAX)) throw new IllegalArgumentException("Invalid download target");
+    public void verifyRevision(DriveMediaPlan.Asset a) { verifyRevision(a,false); }
+    void verifyRevision(DriveMediaPlan.Asset a, boolean optimizedThreadsImage) {
+        long imageLimit=optimizedThreadsImage && "IMAGE".equals(a.type()) && CompanyThreadsImageOptimizer.supports(a.mime())
+                ? CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX : CompanyMediaSizePolicy.TRANSPORT_IMAGE_MAX;
+        if(!DriveMediaPlan.validId(a.driveId())||a.size()<1||a.size()>("VIDEO".equals(a.type())?CompanyMediaSizePolicy.THREADS_VIDEO_MAX:imageLimit)) throw new IllegalArgumentException("Invalid download target");
         final DriveMediaPlan.FileInfo current;
         try { current=get(a.driveId(),a.resourceKey()); }
         catch(TransientReadException ex){throw new DriveMediaPlan.AssetRetryException(ex.reason);}
@@ -150,9 +153,10 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
                 ||current.size()!=a.size()||!Objects.equals(a.mime(),current.mime()))
             throw new DriveMediaPlan.AssetRetryException(DriveMediaRetryReason.REVISION_CHANGED);
     }
-    public byte[] download(DriveMediaPlan.Asset a) {
+    public byte[] download(DriveMediaPlan.Asset a) { return download(a,false); }
+    byte[] download(DriveMediaPlan.Asset a, boolean optimizedThreadsImage) {
         if(a.size()>CompanyMediaSizePolicy.TRANSPORT_VIDEO_MAX) throw new IllegalArgumentException("Byte-array download limit exceeded");
-        verifyRevision(a);
+        verifyRevision(a,optimizedThreadsImage);
         final byte[] data;
         try { data=read(request(BASE+"/"+a.driveId()+"?alt=media&supportsAllDrives=true",a.driveId(),a.resourceKey(),90),Math.toIntExact(a.size()),90); }
         catch(TransientReadException ex){throw new DriveMediaPlan.AssetRetryException(ex.reason);}
