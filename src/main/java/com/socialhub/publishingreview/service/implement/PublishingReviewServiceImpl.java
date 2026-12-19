@@ -182,7 +182,16 @@ public class PublishingReviewServiceImpl implements PublishingReviewService {
         if(com.socialhub.threads.CompanyThreadsLongText.exists(jdbc,jobId))
             throw new ApiException(HttpStatus.CONFLICT,"Long Threads text requires part-specific review; do not retry or confirm the entire job");
 
-        if (!"NEEDS_REVIEW".equals(job.getStatus())) {
+        boolean terminal = "FAILED".equals(job.getStatus());
+        if (terminal && !Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM publishing_jobs j WHERE j.id=? AND j.status='FAILED'
+                  AND j.attempt_count=3 AND j.locked_until IS NULL AND j.next_retry_at IS NULL
+                  AND j.last_error=? AND
+                """ + com.socialhub.threads.CompanyThreadsRetryPolicy.TERMINAL_HISTORY + ")", Boolean.class,
+                jobId, com.socialhub.threads.CompanyThreadsRetryPolicy.TERMINAL_ERROR))) {
+            throw new ApiException(HttpStatus.CONFLICT,"Not an eligible terminal pre-publish IMAGE job");
+        }
+        if (!terminal && !"NEEDS_REVIEW".equals(job.getStatus())) {
             throw new ApiException(
                     HttpStatus.CONFLICT,
                     "Only NEEDS_REVIEW jobs can be verified"
@@ -274,6 +283,19 @@ public class PublishingReviewServiceImpl implements PublishingReviewService {
         PublishingReview saved = reviews.saveAndFlush(review);
 
         entityManager.refresh(saved);
+        if (terminal) {
+            // Explicit admin confirmation authorizes exactly one additional claim. Existing dispatcher
+            // still verifies live Sheet approval, media snapshot, account binding and quota.
+            job.setStatus("PENDING");
+            job.setLastError(com.socialhub.threads.CompanyThreadsRetryPolicy.TERMINAL_PROOF);
+            job.setNextRetryAt(OffsetDateTime.now());
+            job.setLockedUntil(null);
+            job.setProcessingStartedAt(null);
+            jobs.saveAndFlush(job);
+            // This is a writeback dedup marker, not the attempt/review audit ledger.
+            // Re-arm failure writeback if the fourth attempt also fails.
+            jdbc.update("DELETE FROM company_sheet_failure_writeback WHERE job_id=?",jobId);
+        }
 
         return view(saved);
     }

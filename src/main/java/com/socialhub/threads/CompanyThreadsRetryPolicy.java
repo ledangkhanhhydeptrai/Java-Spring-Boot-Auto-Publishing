@@ -47,15 +47,57 @@ public final class CompanyThreadsRetryPolicy {
           AND pa.status='UNKNOWN' AND pa.error_message='Threads result uncertain. Review Backend logs and Threads before any retry.'
           AND pa.finished_at IS NOT NULL AND pa.finished_at>=pa.started_at AND r.created_at>=pa.finished_at)
         """;
-    public static final String CLAIM = """
+    // A separate, one-time authorization for an exhausted, proven pre-publish IMAGE job.
+    public static final String TERMINAL_ERROR = "Company Threads pre-publish attempts exhausted; no publish request submitted.";
+    public static final String TERMINAL_PROOF = "COMPANY_THREADS_TERMINAL_RECOVERY_V89";
+    public static final String TERMINAL_HISTORY = """
+        (SELECT count(*) FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id AND pa.attempt_number<=3)=3
+        AND (SELECT count(DISTINCT pa.attempt_number) FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id
+          AND pa.attempt_number BETWEEN 1 AND 3 AND pa.status='FAILED' AND pa.finished_at>=pa.started_at
+          AND ((pa.attempt_number IN (1,2) AND pa.error_message='COMPANY_THREADS_PRE_PUBLISH_SAFE_V84')
+            OR (pa.attempt_number=3 AND pa.error_message='Company Threads pre-publish attempts exhausted; no publish request submitted.')))=3
+        AND NOT EXISTS (SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id
+          AND (pa.attempt_number NOT BETWEEN 1 AND 4 OR pa.status IN ('SUCCESS','UNKNOWN')
+            OR (pa.attempt_number=4 AND (j.status<>'PROCESSING' OR pa.status<>'PROCESSING'))))
+        AND j.external_post_id IS NULL AND j.published_at IS NULL AND j.published_url IS NULL
+        AND (SELECT count(*) FROM post_media pm WHERE pm.post_id=j.post_id)=1
+        AND EXISTS (SELECT 1 FROM post_media pm WHERE pm.post_id=j.post_id AND pm.media_type='IMAGE')
+        AND NOT EXISTS (SELECT 1 FROM company_sheet_threads_parts tp WHERE tp.job_id=j.id)
+        AND NOT EXISTS (SELECT 1 FROM publishing_jobs other WHERE other.post_id=j.post_id AND other.id<>j.id)
+        AND NOT EXISTS (SELECT 1 FROM group_publishing_tasks other WHERE other.post_id=j.post_id)
+        AND NOT EXISTS (SELECT 1 FROM campaign_jobs c WHERE c.publishing_job_id=j.id)
+        AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs t WHERE t.job_id=j.id)
+        AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs m
+          JOIN company_sheet_sources s ON s.id=m.source_id AND s.target_platform='THREADS'
+          JOIN company_sheet_draft_rows d ON d.source_id=s.id AND d.source_row_number=m.source_row_number AND d.post_id=j.post_id
+          JOIN posts p ON p.id=j.post_id AND p.workspace_id=s.workspace_id
+          JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=s.workspace_id AND a.platform='THREADS'
+          WHERE m.job_id=j.id AND d.hold_reason IS NULL
+          AND NOT EXISTS (SELECT 1 FROM company_sheet_receipt_writeback wb WHERE wb.job_id=j.id OR (wb.source_id=s.id AND wb.source_row_number=m.source_row_number)))
+        """;
+    public static final String TERMINAL_AUTHORIZED = """
+        j.last_error='COMPANY_THREADS_TERMINAL_RECOVERY_V89'
+        AND ((j.status='PENDING' AND j.attempt_count=3 AND j.next_retry_at<=now())
+          OR (j.status='PROCESSING' AND j.attempt_count=4))
+        AND EXISTS (SELECT 1 FROM publishing_reviews r
+          JOIN publishing_attempts pa ON pa.publishing_job_id=r.publishing_job_id AND pa.attempt_number=r.attempt_number
+          JOIN company_sheet_dispatch_jobs m ON m.job_id=r.publishing_job_id
+          JOIN company_sheet_sources s ON s.id=m.source_id
+          JOIN workspace_members wm ON wm.workspace_id=s.workspace_id AND wm.user_id=r.reviewed_by AND wm.role IN ('OWNER','ADMIN')
+          WHERE r.publishing_job_id=j.id AND r.attempt_number=3 AND r.decision='CONFIRM_NOT_PUBLISHED'
+            AND nullif(btrim(r.evidence),'') IS NOT NULL AND nullif(btrim(r.note),'') IS NOT NULL
+            AND r.external_post_id IS NULL AND r.published_url IS NULL AND r.created_at>=pa.finished_at)
+        AND
+        """ + TERMINAL_HISTORY;
+    public static final String CLAIM = "(" + TERMINAL_AUTHORIZED + ") OR (" + """
         j.attempt_count BETWEEN 1 AND 2 AND j.external_post_id IS NULL
         AND j.published_at IS NULL AND j.published_url IS NULL
         AND j.next_retry_at IS NOT NULL AND j.next_retry_at<=now()
         AND (
-        """ + "(" + EVIDENCE + ") OR (" + OPERATOR_EVIDENCE + "))";
-    public static final String GUARD = """
+        """ + "(" + EVIDENCE + ") OR (" + OPERATOR_EVIDENCE + ")))";
+    public static final String GUARD = "(" + TERMINAL_AUTHORIZED + ") OR (" + """
         ((j.status='PENDING' AND j.attempt_count BETWEEN 1 AND 2 AND j.next_retry_at IS NOT NULL AND j.next_retry_at<=now())
           OR (j.status='PROCESSING' AND j.attempt_count BETWEEN 2 AND 3))
         AND (
-        """ + "(" + EVIDENCE + ") OR (" + OPERATOR_EVIDENCE + "))";
+        """ + "(" + EVIDENCE + ") OR (" + OPERATOR_EVIDENCE + ")))";
 }

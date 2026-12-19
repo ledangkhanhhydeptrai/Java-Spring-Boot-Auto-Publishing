@@ -48,4 +48,17 @@ class CompanyThreadsRetryPolicyTest {
         assertTrue(CompanyThreadsRetryPolicy.GUARD.contains(proof));
         assertFalse(CompanyThreadsRetryPolicy.EVIDENCE.contains(CompanyThreadsRetryPolicy.OPERATOR_PROOF));
     }
+    @Test void terminalRecoveryIsSeparateAndBounded() {
+        assertFalse(CompanyThreadsRetryPolicy.canRetry(true,false,true,3));
+        assertFalse(CompanyThreadsRetryPolicy.canRetry(true,false,true,4));
+        String proof=CompanyThreadsRetryPolicy.TERMINAL_AUTHORIZED;
+        assertTrue(proof.contains("j.attempt_count=3"));
+        assertTrue(proof.contains("j.attempt_count=4"));
+        assertTrue(proof.contains("r.attempt_number=3"));
+        assertTrue(proof.contains("wm.role IN ('OWNER','ADMIN')"));
+        assertTrue(proof.contains("pa.status IN ('SUCCESS','UNKNOWN')"));
+        assertTrue(proof.contains("pm.media_type='IMAGE'"));
+        assertTrue(CompanyThreadsRetryPolicy.CLAIM.contains(proof));
+        assertTrue(CompanyThreadsRetryPolicy.GUARD.contains(proof));
+    }
 }
