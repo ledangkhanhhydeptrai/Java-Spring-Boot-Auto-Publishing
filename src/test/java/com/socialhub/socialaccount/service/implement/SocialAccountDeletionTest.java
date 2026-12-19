@@ -23,12 +23,14 @@ class SocialAccountDeletionTest {
     private SocialAccountRepository repo;
     private AccessService access;
     private SocialAccountServiceImpl service;
+    private CompanyThreadsAccountDeletion deletion;
 
     @BeforeEach
     void setUp() {
         repo = mock(SocialAccountRepository.class);
         access = mock(AccessService.class);
-        service = new SocialAccountServiceImpl(repo, access);
+        deletion = mock(CompanyThreadsAccountDeletion.class);
+        service = new SocialAccountServiceImpl(repo, access, deletion);
     }
 
     @Test
@@ -41,6 +43,7 @@ class SocialAccountDeletionTest {
         when(repo.findForDeletion(workspace, id)).thenReturn(Optional.of(account));
         when(repo.hasPublishingJobs(id)).thenReturn(true);
 
+        doThrow(new ApiException(HttpStatus.CONFLICT, "Unsafe history")).when(deletion).prepare(workspace, id, null);
         ApiException error = assertThrows(ApiException.class, () -> service.delete(workspace, id));
         assertEquals(HttpStatus.CONFLICT, error.status);
         assertEquals("CONNECTED", account.status);
@@ -50,6 +53,23 @@ class SocialAccountDeletionTest {
         order.verify(repo).findForDeletion(workspace, id);
         order.verify(repo).hasPublishingJobs(id);
         verifyNoMoreInteractions(repo);
+    }
+
+    @Test
+    void eligibleThreadsHistoryUsesPreparationBeforeDeletion() {
+        SocialAccount account = new SocialAccount();
+        account.id = id;
+        account.platform = "THREADS";
+        account.externalAccountId = "123";
+        when(repo.findForDeletion(workspace, id)).thenReturn(Optional.of(account));
+        when(repo.hasPublishingJobs(id)).thenReturn(true);
+        service.delete(workspace, id);
+        InOrder order = inOrder(repo, deletion);
+        order.verify(repo).findForDeletion(workspace, id);
+        order.verify(repo).hasPublishingJobs(id);
+        order.verify(deletion).prepare(workspace, id, "123");
+        order.verify(repo).delete(account);
+        order.verify(repo).flush();
     }
 
     @Test

@@ -19,6 +19,7 @@ import com.socialhub.socialaccount.service.interfaces.SocialAccountService;
 public class SocialAccountServiceImpl implements SocialAccountService {
     private final SocialAccountRepository repo;
     private final AccessService access;
+    private final CompanyThreadsAccountDeletion deletion;
 
     private SocialAccountDto.View view(SocialAccount e) {
         return new SocialAccountDto.View(e.id, e.platform, e.externalAccountId, e.displayName, e.status);
@@ -54,6 +55,12 @@ public class SocialAccountServiceImpl implements SocialAccountService {
         // Never cascade-delete a publication, attempt, or pending/uncertain job.
         // Do not change the account, credentials or any job when rejecting deletion.
         if (repo.hasPublishingJobs(id)) {
+            if ("THREADS".equals(e.platform)) {
+                deletion.prepare(workspaceId, id, e.externalAccountId);
+                repo.delete(e);
+                repo.flush();
+                return;
+            }
             throw new ApiException(HttpStatus.CONFLICT,
                     "Không thể xóa tài khoản MXH vì còn lịch đăng hoặc lịch sử đăng bài. "
                             + "Hệ thống giữ nguyên tài khoản và dữ liệu để tránh mất lịch sử.");
