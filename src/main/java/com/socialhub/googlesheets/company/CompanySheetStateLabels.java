@@ -150,6 +150,8 @@ final class CompanySheetStateLabels {
             case "WORKSPACE_CONTENT" -> "Trùng nội dung trong không gian làm việc";
             case "PAGE_DUPLICATE" -> "Trùng trong lượt nhập hiện tại";
             case "CROSS_SOURCE_DUPLICATE" -> "Trùng nội dung giữa các nguồn";
+            case "ACCOUNT_DELETED_PUBLISHED" -> "Đã đăng - tài khoản đã bị xóa";
+            case "ACCOUNT_DELETED_PENDING" -> "Đã dừng - tài khoản đã bị xóa";
             case "UNKNOWN" -> "Chưa xác định";
             case "ELIGIBLE" -> "Đủ điều kiện";
             case "PREVIEW_ONLY" -> "Chỉ kiểm tra trước";
