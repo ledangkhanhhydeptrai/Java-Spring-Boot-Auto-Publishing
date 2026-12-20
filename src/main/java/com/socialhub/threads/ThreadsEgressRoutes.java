@@ -69,9 +69,12 @@ public class ThreadsEgressRoutes {
                         || clients.containsKey(key) || username.isBlank() != password.isBlank()
                         || !endpoints.add(host.toLowerCase(Locale.ROOT) + ":" + port))
                     throw new IllegalArgumentException("Invalid route");
-                var builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+                var builder = HttpClient.newBuilder()
+                        .version(HttpClient.Version.HTTP_1_1)
+                        .connectTimeout(Duration.ofSeconds(10))
                         .followRedirects(HttpClient.Redirect.NEVER)
-                        .proxy(ProxySelector.of(InetSocketAddress.createUnresolved(host, port)));
+                        .proxy(ProxySelector.of(
+                                InetSocketAddress.createUnresolved(host, port)));
                 if (!username.isBlank()) {
                     builder.authenticator(new Authenticator() {
                         @Override
