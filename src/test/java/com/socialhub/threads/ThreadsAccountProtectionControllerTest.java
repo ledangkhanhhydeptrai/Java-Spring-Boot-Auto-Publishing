@@ -22,6 +22,15 @@ class ThreadsAccountProtectionControllerTest {
         assertEquals("TOKEN_EXPIRED",state("CONNECTED",true,NOW,"RECOVERED",INCIDENT,OLD));
     }
 
+    @Test void activityHoldTakesPriorityOverTokenAndReconnect() {
+        for (String status : new String[]{"CONNECTED","DISCONNECTED","EXPIRED"}) {
+            assertEquals("ACTIVITY_RESTRICTED",ThreadsAccountProtectionController.classify(
+                status,false,null,"ACCESS_DENIED","2207051",INCIDENT,NOW,NOW));
+        }
+        assertEquals("REAUTH_PENDING",ThreadsAccountProtectionController.classify(
+            "CONNECTED",true,NOW.plusDays(1),"ACCESS_DENIED","0",INCIDENT,NOW,NOW));
+    }
+
     @Test void newerOauthDoesNotCountAsRecoveredUntilVerified() {
         assertEquals("AUTH_INVALID",state("CONNECTED",true,NOW.plusDays(1),"AUTH_INVALID",INCIDENT,OLD));
         assertEquals("ACCESS_DENIED",state("CONNECTED",true,NOW.plusDays(1),"ACCESS_DENIED",INCIDENT,INCIDENT));

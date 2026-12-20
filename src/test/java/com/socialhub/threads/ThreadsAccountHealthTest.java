@@ -17,6 +17,26 @@ class ThreadsAccountHealthTest {
         assertNull(ThreadsAccountHealth.classify(429,"4"));
         assertNull(ThreadsAccountHealth.classify(503,"0"));
     }
+    @Test void activityRejectionIsAnAccessHoldNotAnOrdinaryRateLimit() {
+        assertEquals("ACCESS_DENIED",ThreadsAccountHealth.classify(400,"1","2207051"));
+        assertEquals("ACCESS_DENIED",ThreadsAccountHealth.classify(429,"4","2207051"));
+        assertNull(ThreadsAccountHealth.classify(400,"1","2207050"));
+        assertNull(ThreadsAccountHealth.classify(200,"1","2207051"));
+        assertTrue(ThreadsAccountHealth.restrictedIncident("ACCESS_DENIED","2207051"));
+        assertFalse(ThreadsAccountHealth.restrictedIncident("AUTH_INVALID","2207051"));
+        var rejected = new ThreadsPublishingService.ThreadsApiException("/v1.0/123/threads",503,"1","2207051");
+        assertFalse(ThreadsPublishingService.isTransientContainerFailure(rejected));
+        assertFalse(ThreadsPublishingService.shouldRetryCarouselParent(rejected,true,false,1));
+        assertTrue(ThreadsPublishingService.permalinkAuthRejected(rejected));
+    }
+    @Test void activityRestrictionUsesExistingConnectionScopedStorage() {
+        JdbcTemplate db=mock(JdbcTemplate.class);
+        UUID id=UUID.randomUUID();
+        OffsetDateTime connected=OffsetDateTime.now();
+        ThreadsAccountHealth.rejected(db,id,connected,"encrypted-test",400,"1","2207051");
+        verify(db).update(ThreadsAccountHealth.REJECT_SQL,"ACCESS_DENIED",400,"1","2207051",
+            id,connected,"encrypted-test",connected);
+    }
     @Test void permalinkAuthErrorsStopGetRetriesButTemporaryErrorsDoNot() {
         assertTrue(ThreadsPublishingService.permalinkAuthRejected(new ThreadsPublishingService.ThreadsApiException("permalink GET",401,null,null)));
         assertTrue(ThreadsPublishingService.permalinkAuthRejected(new ThreadsPublishingService.ThreadsApiException("permalink GET",403,null,null)));

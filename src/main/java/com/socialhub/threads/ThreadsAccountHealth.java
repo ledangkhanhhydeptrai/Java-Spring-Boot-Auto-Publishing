@@ -11,7 +11,24 @@ final class ThreadsAccountHealth {
     private static final Logger log = LoggerFactory.getLogger(ThreadsAccountHealth.class);
     private ThreadsAccountHealth() { }
 
+    static final String ACTIVITY_RESTRICTION_SUBCODE = "2207051";
+
+    static boolean activityRestricted(int http, String subcode) {
+        return http >= 400 && http <= 599 && ACTIVITY_RESTRICTION_SUBCODE.equals(subcode);
+    }
+
+    static boolean restrictedIncident(String state, String subcode) {
+        return "ACCESS_DENIED".equals(state) && ACTIVITY_RESTRICTION_SUBCODE.equals(subcode);
+    }
+
     static String classify(int http, String code) {
+        return classify(http, code, null);
+    }
+
+    static String classify(int http, String code, String subcode) {
+        // Store under the existing ACCESS_DENIED constraint so all existing publish gates
+        // enforce the hold. The API exposes ACTIVITY_RESTRICTED as a distinct view state.
+        if (activityRestricted(http, subcode)) return "ACCESS_DENIED";
         if (http == 401 || "190".equals(code)) return "AUTH_INVALID";
         if (http == 403) return "ACCESS_DENIED";
         return null;
@@ -31,13 +48,16 @@ final class ThreadsAccountHealth {
         FOR UPDATE
         ON CONFLICT(account_id) DO UPDATE SET state=excluded.state,http_status=excluded.http_status,
             provider_code=excluded.provider_code,provider_subcode=excluded.provider_subcode,changed_at=clock_timestamp()
-        WHERE threads_account_health_alerts.state IS DISTINCT FROM excluded.state
-           OR threads_account_health_alerts.changed_at < CAST(? AS timestamptz)
+        WHERE NOT (threads_account_health_alerts.state='ACCESS_DENIED'
+                   AND threads_account_health_alerts.provider_subcode IS NOT DISTINCT FROM '2207051')
+          AND (threads_account_health_alerts.state IS DISTINCT FROM excluded.state
+               OR threads_account_health_alerts.changed_at < CAST(? AS timestamptz)
+               OR (excluded.state='ACCESS_DENIED' AND excluded.provider_subcode='2207051'))
         """;
 
     static void rejected(JdbcTemplate db, UUID account, OffsetDateTime connectedAt, String encryptedToken,
                          int http, String code, String subcode) {
-        String state = classify(http, code);
+        String state = classify(http, code, subcode);
         if (state == null || encryptedToken == null || encryptedToken.isBlank()) return;
         try {
             db.update(REJECT_SQL, state,http,numeric(code),numeric(subcode),account,connectedAt,encryptedToken,connectedAt);

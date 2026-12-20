@@ -42,6 +42,7 @@ public class ThreadsHealthRecoveryWorker implements SmartLifecycle {
           AND a.token_expires_at>now() AND a.external_account_id ~ '^[0-9]+$'
           AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
           AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
+          AND h.provider_subcode IS DISTINCT FROM '2207051'
           AND a.last_connected_at>h.changed_at
         ORDER BY h.changed_at,a.id
         """;
@@ -53,9 +54,12 @@ public class ThreadsHealthRecoveryWorker implements SmartLifecycle {
           AND a.token_expires_at>now() AND a.external_account_id ~ '^[0-9]+$'
           AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
           AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
+          AND h.provider_subcode IS DISTINCT FROM '2207051'
           AND a.last_connected_at>h.changed_at
         """;
 
+    // A quota GET or OAuth reauthorization is NOT proof an activity restriction was lifted.
+    // Never verify/recover a 2207051 hold here, including a race with a new alert.
     // Compare the exact connection and incident observed before the GET.
     // A later rejection, reconnect, deletion, or expired token must not be cleared.
     private static final String LOCK_CONNECTION = """
@@ -72,6 +76,7 @@ public class ThreadsHealthRecoveryWorker implements SmartLifecycle {
         SET state='RECOVERED',http_status=NULL,provider_code=NULL,provider_subcode=NULL,changed_at=clock_timestamp()
         FROM current_connection a WHERE h.account_id=a.id
           AND h.changed_at=? AND h.state=? AND a.last_connected_at>h.changed_at
+          AND h.provider_subcode IS DISTINCT FROM '2207051'
         """;
 
     // A rejected new grant is itself a new incident. Keep the account blocked until another
@@ -81,6 +86,7 @@ public class ThreadsHealthRecoveryWorker implements SmartLifecycle {
         SET state=?,http_status=?,provider_code=?,provider_subcode=?,changed_at=clock_timestamp()
         FROM current_connection a WHERE h.account_id=a.id
           AND h.changed_at=? AND h.state=? AND a.last_connected_at>h.changed_at
+          AND h.provider_subcode IS DISTINCT FROM '2207051'
         """;
 
     // A class rather than a record avoids an automatically generated token-bearing toString().
@@ -142,7 +148,7 @@ public class ThreadsHealthRecoveryWorker implements SmartLifecycle {
             if (Thread.currentThread().isInterrupted()) return;
             if (outcome == ThreadsPublishingService.HealthAccess.RATE_LIMITED) rateLimitedAt=now;
             if (outcome == ThreadsPublishingService.HealthAccess.AUTH_REJECTED) {
-                String state = ThreadsAccountHealth.classify(result.http(),result.code());
+                String state = ThreadsAccountHealth.classify(result.http(),result.code(),result.subcode());
                 if (state != null) db.update(REJECT_SQL,a.id,a.externalId,a.token,a.connectedAt,
                     state,result.http(),result.code(),result.subcode(),a.incidentAt,a.state);
             } else if (outcome == ThreadsPublishingService.HealthAccess.VERIFIED) {

@@ -45,6 +45,23 @@ class ThreadsHealthGatePostgresTest {
                 assertEquals(1,update(c,ThreadsHealthRecoveryWorker.RECOVER_SQL,target,"123","new",reconnect,incident,"AUTH_INVALID"));
                 assertFalse(blocked(c,target));
                 assertFalse(blocked(c,other));
+
+                // Upgrade an ordinary ACCESS_DENIED hold to an activity restriction even
+                // without a reconnect. The schema remains the existing V80 state constraint.
+                assertEquals(1,update(c,ThreadsAccountHealth.REJECT_SQL,"ACCESS_DENIED",403,"200","0",target,reconnect,"new",reconnect));
+                assertEquals(1,update(c,ThreadsAccountHealth.REJECT_SQL,"ACCESS_DENIED",400,"1","2207051",target,reconnect,"new",reconnect));
+                assertEquals(0,update(c,ThreadsAccountHealth.REJECT_SQL,"ACCESS_DENIED",400,"1","2207051",target,reconnect,"new",reconnect));
+                update(c,"UPDATE threads_account_health_alerts SET changed_at=? WHERE account_id=?",incident,target);
+                assertEquals(0,update(c,ThreadsAccountHealth.REJECT_SQL,"AUTH_INVALID",401,"190","0",target,reconnect,"new",reconnect));
+                assertEquals(0,update(c,ThreadsHealthRecoveryWorker.RECOVER_SQL,target,"123","new",reconnect,incident,"ACCESS_DENIED"));
+                assertEquals(0,update(c,ThreadsHealthRecoveryWorker.REJECT_SQL,target,"123","new",reconnect,
+                    "AUTH_INVALID",401,"190","0",incident,"ACCESS_DENIED"));
+                assertTrue(blocked(c,target));
+                assertFalse(blocked(c,other));
+                try (var st=c.prepareStatement(ThreadsHealthRecoveryWorker.CANDIDATES_SQL);
+                     var rows=st.executeQuery()) {
+                    assertFalse(rows.next(),"Restriction is not a recovery candidate even after OAuth");
+                }
             } finally { c.rollback(); }
         }
     }

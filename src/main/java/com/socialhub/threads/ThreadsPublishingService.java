@@ -72,6 +72,7 @@ public class ThreadsPublishingService {
         return ex instanceof java.net.http.HttpTimeoutException
                 || (ex instanceof ThreadsApiException api
                     && api.endpoint.endsWith("/threads")
+                    && !ThreadsAccountHealth.activityRestricted(api.httpStatus,api.subcode)
                     && (api.httpStatus == 500 || api.httpStatus == 502
                         || api.httpStatus == 503 || api.httpStatus == 504));
     }
@@ -421,7 +422,8 @@ public class ThreadsPublishingService {
 
     static HealthAccess healthAccess(int status, JsonNode body) {
         int code = body == null ? -1 : body.path("error").path("code").asInt(-1);
-        if (ThreadsAccountHealth.classify(status, Integer.toString(code)) != null)
+        if (ThreadsAccountHealth.classify(status, Integer.toString(code),
+            providerErrorNumber(body == null ? null : body.path("error").path("error_subcode"))) != null)
             return HealthAccess.AUTH_REJECTED;
         if (status == 429 || code == 4 || code == 17 || code == 32 || code == 613)
             return HealthAccess.RATE_LIMITED;
@@ -861,7 +863,7 @@ public class ThreadsPublishingService {
      * Fetch the canonical permalink from Meta using the published media ID.
      */
     static boolean permalinkAuthRejected(Exception error) {
-        return error instanceof ThreadsApiException api && ThreadsAccountHealth.classify(api.httpStatus,api.code)!=null;
+        return error instanceof ThreadsApiException api && ThreadsAccountHealth.classify(api.httpStatus,api.code,api.subcode)!=null;
     }
 
     private String fetchPermalinkWithRetry(HttpClient http, String postId, String token, UUID jobId) throws Exception {

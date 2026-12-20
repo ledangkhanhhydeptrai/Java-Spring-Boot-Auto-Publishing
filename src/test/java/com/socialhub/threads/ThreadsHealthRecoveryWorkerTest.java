@@ -92,5 +92,6 @@ class ThreadsHealthRecoveryWorkerTest {
         assertEquals(ThreadsPublishingService.HealthAccess.UNVERIFIED,ThreadsPublishingService.healthAccess(200,json.readTree("{}")));
         assertEquals(ThreadsPublishingService.HealthAccess.RATE_LIMITED,ThreadsPublishingService.healthAccess(429,null));
         assertEquals(ThreadsPublishingService.HealthAccess.RATE_LIMITED,ThreadsPublishingService.healthAccess(400,json.readTree("{\"error\":{\"code\":4}}")));
+        assertEquals(ThreadsPublishingService.HealthAccess.AUTH_REJECTED,ThreadsPublishingService.healthAccess(400,json.readTree("{\"error\":{\"code\":1,\"error_subcode\":2207051}}")));
     }
 }

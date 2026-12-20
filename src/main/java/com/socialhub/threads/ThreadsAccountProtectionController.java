@@ -59,12 +59,15 @@ public class ThreadsAccountProtectionController {
             var expiry = rs.getObject("token_expires_at", OffsetDateTime.class);
             var connected = rs.getObject("last_connected_at", OffsetDateTime.class);
             var changed = rs.getObject("incident_at", OffsetDateTime.class);
-            String state = classify(status, rs.getBoolean("has_token"), expiry, incident, changed, connected, now);
+            String subcode = numeric(rs.getString("provider_subcode"));
+            // Preserve the restriction even if the token expires or is reauthorized.
+            String state = classify(status, rs.getBoolean("has_token"), expiry, incident, subcode, changed, connected, now);
             return new Account(rs.getObject("workspace_id", UUID.class), rs.getString("workspace_name"),
                 rs.getObject("account_id", UUID.class), rs.getString("display_name"), rs.getString("brand_name"),
-                status, state, incident, rs.getObject("http_status", Integer.class),
+                status, state, ThreadsAccountHealth.restrictedIncident(incident, subcode) ? "ACTIVITY_RESTRICTED" : incident,
+                rs.getObject("http_status", Integer.class),
                 numeric(rs.getString("provider_code")),
-                numeric(rs.getString("provider_subcode")), changed, connected, expiry);
+                subcode, changed, connected, expiry);
         }, actor);
         return new Snapshot(now, List.copyOf(accounts));
     }
@@ -76,6 +79,12 @@ public class ThreadsAccountProtectionController {
     /** Mirrors the current local authorization gate; an absence of incidents is not a live Meta health check. */
     static String classify(String status, boolean hasToken, OffsetDateTime expiry, String incident,
                            OffsetDateTime changed, OffsetDateTime connected, OffsetDateTime now) {
+        return classify(status, hasToken, expiry, incident, null, changed, connected, now);
+    }
+
+    static String classify(String status, boolean hasToken, OffsetDateTime expiry, String incident, String subcode,
+                           OffsetDateTime changed, OffsetDateTime connected, OffsetDateTime now) {
+        if (ThreadsAccountHealth.restrictedIncident(incident, subcode)) return "ACTIVITY_RESTRICTED";
         if ("EXPIRED".equals(status)) return "TOKEN_EXPIRED";
         if (!"CONNECTED".equals(status)) return "NOT_CONNECTED";
         if (!hasToken) return "TOKEN_MISSING";
