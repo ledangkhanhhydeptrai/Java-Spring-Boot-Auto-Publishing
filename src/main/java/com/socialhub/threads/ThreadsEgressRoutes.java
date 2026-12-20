@@ -127,14 +127,18 @@ public class ThreadsEgressRoutes {
             return new Probe(false, null, "INTERRUPTED");
         } catch (Exception e) {
             Throwable cause = e.getCause();
+            Throwable detail = cause == null ? e : cause;
 
             log.warn(
-                    "Threads egress probe failed | route={}, exception={}, cause={}",
+                    "Threads egress probe failed | route={}, exception={}, cause={}, frames={}",
                     key,
                     e.getClass().getSimpleName(),
-                    cause == null
-                            ? "NONE"
-                            : cause.getClass().getSimpleName()
+                    detail.getClass().getSimpleName(),
+                    Arrays.toString(
+                            Arrays.stream(detail.getStackTrace())
+                                    .limit(8)
+                                    .toArray(StackTraceElement[]::new)
+                    )
             );
 
             return new Probe(false, null, "CONNECTION_FAILED");
