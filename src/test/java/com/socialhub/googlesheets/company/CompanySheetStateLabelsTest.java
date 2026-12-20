@@ -8,6 +8,9 @@ import java.util.UUID;
 class CompanySheetStateLabelsTest {
     @Test void knownAndUnknownStatesAreVietnamese() {
         assertEquals("Nội dung trùng — cần đối soát", CompanySheetStateLabels.label("REVIEW_DUPLICATE_CONTENT"));
+        assertEquals("Bài chưa đăng bị giữ — tài khoản đã xóa", CompanySheetStateLabels.label("REVIEW_ACCOUNT_DELETED_PENDING"));
+        assertEquals("Có bài từng được ghi nhận đã đăng — tài khoản đã xóa", CompanySheetStateLabels.label("SHEET_ACCOUNT_DELETED_PUBLISHED"));
+        assertEquals("Có bài đang giữ — cần kiểm tra lý do", CompanySheetStateLabels.label("REVIEW_HELD_CONTENT"));
         assertEquals("Chờ quét bảng tính", CompanySheetStateLabels.label("WAIT_SCAN"));
         assertEquals("Đang xử lý", CompanySheetStateLabels.label("REVIEW_PROCESSING"));
         assertEquals("Cần đối soát", CompanySheetStateLabels.label("REVIEW_NEEDS_REVIEW"));

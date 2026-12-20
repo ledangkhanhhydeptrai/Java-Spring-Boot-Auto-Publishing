@@ -342,7 +342,10 @@ public class CompanySheetDispatchService implements DisposableBean {
                              d.source_row_number,j.id LIMIT 2
                     """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,afterSkippedRow,threads);
                 if(rows.isEmpty()){
-                    boolean held=Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows WHERE source_id=? AND hold_reason IS NOT NULL)",Boolean.class,s.source()));
+                    // Holds remain excluded from publishing; distinguish their reasons for display only.
+                    Set<String> holdReasons=Set.copyOf(db.queryForList(
+                        "SELECT DISTINCT hold_reason FROM company_sheet_draft_rows WHERE source_id=? AND hold_reason IS NOT NULL",
+                        String.class,s.source()));
                     boolean deferred=threads && Boolean.TRUE.equals(db.queryForObject("""
                         SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows d
                           JOIN company_sheet_sources s ON s.id=d.source_id
@@ -361,7 +364,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                         """ + CompanySheetUnavailableAccount.HELD_JOB + """
                         ))
                         """,Boolean.class,s.source())));
-                    state(s,idleState(held,deferred,accountHeld,afterSkippedRow,onlyCompleted),
+                    state(s,idleState(holdReasons,deferred,accountHeld,afterSkippedRow,onlyCompleted),
                         (deferred||accountHeld)?120:30);return;
                 }
                 Work work=rows.getFirst();
@@ -541,8 +544,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                 AND """ + CompanySheetBrandAccounts.ALLOWED + """
 
                 AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
-                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
-                    AND (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at))
+                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
                 ORDER BY external_account_id,id)
             SELECT i.id FROM identities i
             CROSS JOIN LATERAL (
@@ -588,10 +590,16 @@ public class CompanySheetDispatchService implements DisposableBean {
     // Only called after runnable work has been exhausted. A proved published receipt
     // deferred for an unavailable account remains visible in the review counts, but
     // does not make the active source itself a missing-link review.
-    static String idleState(boolean held,boolean deferred,boolean accountHeld,int afterSkippedRow,boolean onlyCompleted){
-        if(held) return "REVIEW_DUPLICATE_CONTENT";
+    static String idleState(Set<String> holdReasons,boolean deferred,boolean accountHeld,int afterSkippedRow,boolean onlyCompleted){
+        if(holdReasons.contains("CROSS_SOURCE_DUPLICATE")) return "REVIEW_DUPLICATE_CONTENT";
+        // Unknown future hold reasons must remain visible for review, not be mistaken for duplicates.
+        if(holdReasons.stream().anyMatch(reason->!"ACCOUNT_DELETED_PUBLISHED".equals(reason)
+            && !"ACCOUNT_DELETED_PENDING".equals(reason))) return "REVIEW_HELD_CONTENT";
+        if(holdReasons.contains("ACCOUNT_DELETED_PENDING")) return "REVIEW_ACCOUNT_DELETED_PENDING";
         if(accountHeld) return "WAIT_ACCOUNT_OR_QUOTA";
         if(deferred) return "WAIT_NEW_CONTENT";
+        // Historical marker only. Progress still requires its independent written-receipt proof.
+        if(holdReasons.contains("ACCOUNT_DELETED_PUBLISHED")) return "SHEET_ACCOUNT_DELETED_PUBLISHED";
         return afterSkippedRow==0?"IDLE":onlyCompleted?"SHEET_CAUGHT_UP":"SHEET_COMPLETED_DRAFTS";
     }
     private void state(Source s,String value,int seconds){

@@ -35,6 +35,9 @@ final class CompanySheetStateLabels {
             case "AUTH_REQUIRED" -> "Cần cấp quyền lại";
             case "CHECK_REQUIRED" -> "Cần kiểm tra";
             case "REVIEW_DUPLICATE_CONTENT" -> "Nội dung trùng — cần đối soát";
+            case "REVIEW_ACCOUNT_DELETED_PENDING" -> "Bài chưa đăng bị giữ — tài khoản đã xóa";
+            case "SHEET_ACCOUNT_DELETED_PUBLISHED" -> "Có bài từng được ghi nhận đã đăng — tài khoản đã xóa";
+            case "REVIEW_HELD_CONTENT" -> "Có bài đang giữ — cần kiểm tra lý do";
             case "REVIEW_MISSING_LINK" -> "Cần đối soát liên kết bài đăng";
             case "MULTIPLE_JOBS_REVIEW" -> "Nhiều tác vụ đăng — cần đối soát";
             case "UNMANAGED_JOB_REVIEW" -> "Tác vụ ngoài luồng — cần đối soát";
