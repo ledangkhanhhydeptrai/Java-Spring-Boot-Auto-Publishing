@@ -40,7 +40,7 @@ class ThreadsHealthRecoveryWorkerTest {
     @Test void verifiedUpdatesOnlyMatchingIncidentAndCredential() throws Exception {
         candidate();
         when(publishing.verifyReauthorizedHealth(id,"12345","encrypted-test"))
-            .thenReturn(ThreadsPublishingService.HealthAccess.VERIFIED);
+            .thenReturn(new ThreadsPublishingService.HealthCheck(ThreadsPublishingService.HealthAccess.VERIFIED,200,null,null));
         worker.checkOne(0L);
         verify(db).update(ThreadsHealthRecoveryWorker.RECOVER_SQL,id,"12345","encrypted-test",connected,incident,"AUTH_INVALID");
         worker.checkOne(Duration.ofMinutes(1).toNanos());
@@ -50,7 +50,7 @@ class ThreadsHealthRecoveryWorkerTest {
     @Test void unverifiedNeverClearsAlert() throws Exception {
         candidate();
         when(publishing.verifyReauthorizedHealth(id,"12345","encrypted-test"))
-            .thenReturn(ThreadsPublishingService.HealthAccess.UNVERIFIED);
+            .thenReturn(ThreadsPublishingService.HealthCheck.unavailable());
         worker.checkOne(0L);
         verify(db,never()).update(eq(ThreadsHealthRecoveryWorker.RECOVER_SQL),any(Object[].class));
     }
@@ -58,10 +58,20 @@ class ThreadsHealthRecoveryWorkerTest {
     @Test void rateLimitStopsOtherChecksDuringBackoff() throws Exception {
         candidate();
         when(publishing.verifyReauthorizedHealth(id,"12345","encrypted-test"))
-            .thenReturn(ThreadsPublishingService.HealthAccess.RATE_LIMITED);
+            .thenReturn(new ThreadsPublishingService.HealthCheck(ThreadsPublishingService.HealthAccess.RATE_LIMITED,429,null,null));
         worker.checkOne(0L);
         worker.checkOne(Duration.ofMinutes(1).toNanos());
         verify(db,times(1)).queryForList(ThreadsHealthRecoveryWorker.CANDIDATES_SQL,UUID.class);
+        verify(db,never()).update(eq(ThreadsHealthRecoveryWorker.RECOVER_SQL),any(Object[].class));
+    }
+
+    @Test void rejectedNewCredentialCreatesNewIncidentWithoutClearingOldHold() throws Exception {
+        candidate();
+        when(publishing.verifyReauthorizedHealth(id,"12345","encrypted-test"))
+            .thenReturn(new ThreadsPublishingService.HealthCheck(ThreadsPublishingService.HealthAccess.AUTH_REJECTED,401,"190","0"));
+        worker.checkOne(0L);
+        verify(db).update(ThreadsHealthRecoveryWorker.REJECT_SQL,id,"12345","encrypted-test",connected,
+            "AUTH_INVALID",401,"190","0",incident,"AUTH_INVALID");
         verify(db,never()).update(eq(ThreadsHealthRecoveryWorker.RECOVER_SQL),any(Object[].class));
     }
 
@@ -76,7 +86,9 @@ class ThreadsHealthRecoveryWorkerTest {
         var full = json.readTree("{\"data\":[{\"quota_usage\":100,\"config\":{\"quota_total\":100,\"quota_duration\":86400}}]}");
         assertEquals(ThreadsPublishingService.HealthAccess.VERIFIED,ThreadsPublishingService.healthAccess(200,full));
         assertFalse(ThreadsPublishingService.companyQuotaHasRoom(full));
-        assertEquals(ThreadsPublishingService.HealthAccess.UNVERIFIED,ThreadsPublishingService.healthAccess(403,full));
+        assertEquals(ThreadsPublishingService.HealthAccess.AUTH_REJECTED,ThreadsPublishingService.healthAccess(403,full));
+        assertEquals(ThreadsPublishingService.HealthAccess.AUTH_REJECTED,ThreadsPublishingService.healthAccess(401,null));
+        assertEquals(ThreadsPublishingService.HealthAccess.AUTH_REJECTED,ThreadsPublishingService.healthAccess(400,json.readTree("{\"error\":{\"code\":190}}")));
         assertEquals(ThreadsPublishingService.HealthAccess.UNVERIFIED,ThreadsPublishingService.healthAccess(200,json.readTree("{}")));
         assertEquals(ThreadsPublishingService.HealthAccess.RATE_LIMITED,ThreadsPublishingService.healthAccess(429,null));
         assertEquals(ThreadsPublishingService.HealthAccess.RATE_LIMITED,ThreadsPublishingService.healthAccess(400,json.readTree("{\"error\":{\"code\":4}}")));

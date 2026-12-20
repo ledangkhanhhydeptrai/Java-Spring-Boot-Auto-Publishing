@@ -162,7 +162,7 @@ public class ThreadsSheetAutoService {
 
     public List<Target> accounts(UUID w) {
         access.admin(w);
-        return db.query("SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now() ORDER BY display_name,id", (r, n) -> new Target(r.getObject(1, UUID.class), r.getString(2)), w);
+        return db.query("SELECT a.id,a.display_name FROM social_accounts a WHERE a.workspace_id=? AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')) ORDER BY a.display_name,a.id", (r, n) -> new Target(r.getObject(1, UUID.class), r.getString(2)), w);
     }
 
     private boolean exists(String sql, Object... args) {
@@ -409,8 +409,10 @@ public class ThreadsSheetAutoService {
             ctx.setAuthentication(new UsernamePasswordAuthenticationToken(r.actor().toString(), null, List.of(new SimpleGrantedAuthority("ROLE_" + role))));
             SecurityContextHolder.setContext(ctx);
             access.admin(r.workspace());
-            if (accounts(r.workspace()).stream().noneMatch(a -> a.id().equals(r.account())))
-                throw conflict("Threads token hết hạn hoặc tài khoản ngắt kết nối.");
+            if (accounts(r.workspace()).stream().noneMatch(a -> a.id().equals(r.account()))) {
+                update(r,"PAUSED","Tài khoản Threads chưa được xác minh hoặc token không hợp lệ. Giữ nguyên job; kiểm tra tài khoản trước khi tiếp tục.");
+                return;
+            }
             if (otherActiveIdentity(r.workspace(),r.connection(),r.account())) {
                 update(r,"PAUSED","Tài khoản Threads thực tế đã có Auto Run khác hoạt động; giữ nguyên job.");
                 return;
@@ -643,6 +645,9 @@ public class ThreadsSheetAutoService {
                 LEFT JOIN threads_sheet_auto_jobs m ON m.run_id=r.id
                 WHERE r.workspace_id=? AND r.connection_id=? AND r.state IN ('QUEUED','PREPARING','RUNNING')
                   AND a.workspace_id=r.workspace_id AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
+                  AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
+                  AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                      AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
                 GROUP BY r.account_id ORDER BY r.account_id
                 """, (rs, n) -> new AccountLoad(rs.getObject(1, UUID.class), rs.getLong(2)), r.workspace(), r.connection());
         if (loads.stream().noneMatch(a -> a.account().equals(r.account())))

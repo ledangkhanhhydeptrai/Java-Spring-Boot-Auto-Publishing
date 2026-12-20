@@ -213,6 +213,9 @@ public class ThreadsPublishingService {
                       AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs sj WHERE sj.job_id=j.id)
                       AND NOT EXISTS (SELECT 1 FROM company_sheet_draft_rows cd WHERE cd.post_id=p.id)
                       AND a.platform='THREADS' AND a.status='CONNECTED'
+                      AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
+                      AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                          AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
                       AND a.workspace_id=p.workspace_id
                       AND p.status IN ('READY','SCHEDULED')
                       AND p.approval_status='APPROVED'
@@ -306,9 +309,9 @@ public class ThreadsPublishingService {
         if (!Boolean.TRUE.equals(db.queryForObject("""
             SELECT EXISTS(SELECT 1 FROM social_accounts WHERE id=? AND workspace_id=? AND platform='THREADS'
               AND status='CONNECTED' AND token_expires_at>now() AND external_account_id ~ '^[0-9]+$'
+              AND nullif(btrim(access_token_encrypted),'') IS NOT NULL
               AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=social_accounts.id
-                AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
-                AND (social_accounts.last_connected_at IS NULL OR h.changed_at>=social_accounts.last_connected_at)))
+                AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')))
             """,Boolean.class,accountId,workspace))) return false;
         try {
             SocialAccount a=accounts.findById(accountId).orElseThrow();
@@ -322,16 +325,15 @@ public class ThreadsPublishingService {
                 catch (Exception ignored) { /* Keep the original fail-closed behavior. */ }
                 log.warn("[COMPANY THREADS QUOTA] accountId={} reason=HTTP_ERROR http={} code={} subcode={}",
                     accountId, response.statusCode(),
-                    quotaDiagnosticNumber(error == null ? null : error.path("error").path("code")),
-                    quotaDiagnosticNumber(error == null ? null : error.path("error").path("error_subcode")));
-                ThreadsAccountHealth.rejected(db, accountId, response.statusCode(),
-                    quotaDiagnosticNumber(error == null ? null : error.path("error").path("code")),
-                    quotaDiagnosticNumber(error == null ? null : error.path("error").path("error_subcode")));
+                    providerErrorNumber(error == null ? null : error.path("error").path("code")),
+                    providerErrorNumber(error == null ? null : error.path("error").path("error_subcode")));
+                ThreadsAccountHealth.rejected(db, accountId, a.lastConnectedAt, a.accessTokenEncrypted, response.statusCode(),
+                    providerErrorNumber(error == null ? null : error.path("error").path("code")),
+                    providerErrorNumber(error == null ? null : error.path("error").path("error_subcode")));
                 return false;
             }
             JsonNode quota = json.readTree(response.body());
             boolean available = companyQuotaHasRoom(quota);
-            if (companyQuotaResponseValid(quota)) ThreadsAccountHealth.recovered(db, accountId);
             if (!available) {
                 JsonNode data = quota == null ? null : quota.path("data");
                 JsonNode entry = data != null && data.isArray() && data.size() == 1 ? data.get(0) : null;
@@ -353,7 +355,10 @@ public class ThreadsPublishingService {
         access.admin(workspace);
         return Boolean.TRUE.equals(db.queryForObject("""
             SELECT EXISTS(SELECT 1 FROM social_accounts WHERE id=? AND workspace_id=? AND platform='THREADS'
-                AND status='CONNECTED' AND token_expires_at>now())
+                AND status='CONNECTED' AND token_expires_at>now()
+                AND nullif(btrim(access_token_encrypted),'') IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=social_accounts.id
+                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')))
             """,Boolean.class,accountId,workspace)) && companyReplyPermission(accountId);
     }
 
@@ -376,35 +381,48 @@ public class ThreadsPublishingService {
         }
     }
 
+    private static String providerErrorNumber(JsonNode value) {
+        return value == null ? null : ThreadsAccountHealth.numeric(value.asText());
+    }
+
     private static String quotaDiagnosticNumber(JsonNode value) {
         return value != null && value.isIntegralNumber() && value.canConvertToLong()
             ? Long.toString(value.longValue()) : "MISSING_OR_INVALID";
     }
     // Read-only proof for a reauthorized account, independent of publishing/brand assignment.
     // This never creates a container, changes a job, or bypasses quota.
-    enum HealthAccess { VERIFIED, UNVERIFIED, RATE_LIMITED }
+    enum HealthAccess { VERIFIED, UNVERIFIED, RATE_LIMITED, AUTH_REJECTED }
+    record HealthCheck(HealthAccess outcome, int http, String code, String subcode) {
+        static HealthCheck unavailable() { return new HealthCheck(HealthAccess.UNVERIFIED, -1, null, null); }
+    }
 
-    HealthAccess verifyReauthorizedHealth(UUID accountId, String externalId, String encryptedToken) {
-        if (externalId == null || !externalId.matches("[0-9]+")) return HealthAccess.UNVERIFIED;
+    HealthCheck verifyReauthorizedHealth(UUID accountId, String externalId, String encryptedToken) {
+        if (externalId == null || !externalId.matches("[0-9]+")) return HealthCheck.unavailable();
         try {
             var request = HttpRequest.newBuilder(URI.create(GRAPH_BASE + externalId
                     + "/threads_publishing_limit?fields=quota_usage,config"))
                 .timeout(Duration.ofSeconds(20))
                 .header("Authorization", "Bearer " + decrypt(encryptedToken)).GET().build();
             var response = routes.forAccount(accountId).send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() == 429) return HealthAccess.RATE_LIMITED;
-            JsonNode body = json.readTree(response.body());
-            return healthAccess(response.statusCode(), body);
+            JsonNode body = null;
+            try { body = json.readTree(response.body()); }
+            catch (Exception ignored) { /* 401/403 still definitive without JSON. */ }
+            JsonNode error = body == null ? null : body.path("error");
+            return new HealthCheck(healthAccess(response.statusCode(), body), response.statusCode(),
+                providerErrorNumber(error == null ? null : error.path("code")),
+                providerErrorNumber(error == null ? null : error.path("error_subcode")));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return HealthAccess.UNVERIFIED;
+            return HealthCheck.unavailable();
         } catch (Exception e) {
-            return HealthAccess.UNVERIFIED;
+            return HealthCheck.unavailable();
         }
     }
 
     static HealthAccess healthAccess(int status, JsonNode body) {
         int code = body == null ? -1 : body.path("error").path("code").asInt(-1);
+        if (ThreadsAccountHealth.classify(status, Integer.toString(code)) != null)
+            return HealthAccess.AUTH_REJECTED;
         if (status == 429 || code == 4 || code == 17 || code == 32 || code == 613)
             return HealthAccess.RATE_LIMITED;
         if (status != 200 || body == null || body.hasNonNull("error"))
@@ -464,6 +482,9 @@ public class ThreadsPublishingService {
                     FROM posts p, social_accounts a
                     WHERE j.id=? AND j.post_id=p.id AND j.social_account_id=a.id
                       AND a.platform='THREADS' AND a.status='CONNECTED'
+                      AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
+                      AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                          AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
                       AND a.workspace_id=p.workspace_id
                       AND p.status IN ('READY','SCHEDULED')
                       AND p.approval_status='APPROVED'
@@ -561,10 +582,12 @@ public class ThreadsPublishingService {
 
         boolean requestStarted = false;
         boolean publishStarted = false;
+        SocialAccount attemptedAccount = null;
         try {
             if (claim.text() == null || claim.text().isBlank() || (claim.part()==null && claim.text().codePointCount(0, claim.text().length()) > 500))
                 throw new IllegalArgumentException("Threads text must contain 1-500 characters");
             SocialAccount account = accounts.findById(claim.accountId()).orElseThrow();
+            attemptedAccount = account;
             HttpClient http = routes.forAccount(claim.accountId());
             if (account.tokenExpiresAt == null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now()))
                 throw new IllegalStateException("Threads token expired; reconnect account");
@@ -664,28 +687,27 @@ public class ThreadsPublishingService {
                         """, claim.jobId());
             });
             log.info("[THREADS] Published | jobId={}, postId={}", claim.jobId(), postId);
-            ThreadsAccountHealth.recovered(db, claim.accountId());
 
             // GET only. Never reissue threads_publish to recover a permalink.
             String finalUrl = null;
             try {
                 String confirmedUrl = fetchPermalinkWithRetry(http, rootPostId, token, claim.jobId());
                 saveConfirmedPermalink(claim.jobId(), rootPostId, confirmedUrl);
-                if (company != null) ThreadsAccountHealth.permalinkRecovered(db,claim.accountId(),account.lastConnectedAt);
                 finalUrl = confirmedUrl; // Report a URL only after the DB transaction commits.
                 log.info("[THREADS] Permalink saved | jobId={}, postId={}, url={}", claim.jobId(), rootPostId, finalUrl);
             } catch (Exception linkEx) {
                 if (linkEx instanceof InterruptedException) Thread.currentThread().interrupt();
-                if (company != null && linkEx instanceof ThreadsApiException api)
-                    ThreadsAccountHealth.permalinkRejected(db,claim.accountId(),account.lastConnectedAt,
+                if (linkEx instanceof ThreadsApiException api)
+                    ThreadsAccountHealth.rejected(db,claim.accountId(),account.lastConnectedAt,account.accessTokenEncrypted,
                         api.httpStatus,api.code,api.subcode);
                 log.warn("[THREADS] Published but permalink could not be saved. " + "Do NOT republish; recover with GET /v1.0/{}?fields=id,permalink. " + "jobId={}, reason={}", rootPostId, claim.jobId(), linkEx.toString());
             }
             return new ThreadsPublishingController.Result(jobId, "PUBLISHED", rootPostId, finalUrl, finalUrl == null ? "Published to Threads; permalink pending reconciliation" : "Published to Threads");
         } catch (Exception ex) {
             if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
-            if (ex instanceof ThreadsApiException api) {
-                ThreadsAccountHealth.rejected(db, claim.accountId(), api.httpStatus, api.code, api.subcode);
+            if (attemptedAccount != null && ex instanceof ThreadsApiException api) {
+                ThreadsAccountHealth.rejected(db, claim.accountId(), attemptedAccount.lastConnectedAt,
+                    attemptedAccount.accessTokenEncrypted, api.httpStatus, api.code, api.subcode);
             }
             boolean safeFailure = isSafeSheetContainerFailure(sheetRunId != null, requestStarted, publishStarted, ex);
             boolean companySafe = company != null && !publishStarted && (
@@ -775,8 +797,7 @@ public class ThreadsPublishingService {
                 WHERE s.workspace_id=? AND j.id=? AND l.live_enabled AND s.desired_enabled AND dis.auto_enabled AND l.actor_user_id=?
                   AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
                   AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
-                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
-                    AND (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at))
+                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
                   AND j.status='PUBLISHED' AND j.published_at IS NOT NULL AND j.external_post_id ~ '^[0-9]+$'
                   AND nullif(btrim(j.published_url),'') IS NULL
                 """,(rs,n)->new Receipt(rs.getObject(1,UUID.class),rs.getString(2)),workspace,jobId,access.userId());
@@ -785,10 +806,9 @@ public class ThreadsPublishingService {
             if(account.tokenExpiresAt==null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now())) return false;
             try {
                 saveConfirmedPermalink(jobId,r.externalId(),fetchPermalinkWithRetry(routes.forAccount(r.account()), r.externalId(),decrypt(account.accessTokenEncrypted),jobId));
-                ThreadsAccountHealth.permalinkRecovered(db,r.account(),account.lastConnectedAt);
                 return true;
             } catch (ThreadsApiException api) {
-                ThreadsAccountHealth.permalinkRejected(db,r.account(),account.lastConnectedAt,api.httpStatus,api.code,api.subcode);
+                ThreadsAccountHealth.rejected(db,r.account(),account.lastConnectedAt,account.accessTokenEncrypted,api.httpStatus,api.code,api.subcode);
                 throw api;
             }
         } catch(Exception ex) {
@@ -810,14 +830,24 @@ public class ThreadsPublishingService {
                     JOIN social_accounts a ON a.id=r.account_id AND a.workspace_id=r.workspace_id
                     WHERE r.id=? AND r.workspace_id=? AND r.account_id=? AND j.id=?
                       AND r.state IN ('QUEUED','PREPARING','RUNNING') AND a.platform='THREADS' AND a.status='CONNECTED'
-                      AND a.token_expires_at>now() AND j.status='PUBLISHED' AND j.published_at IS NOT NULL
+                      AND a.token_expires_at>now()
+                      AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                          AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
+                      AND j.status='PUBLISHED' AND j.published_at IS NOT NULL
                       AND j.external_post_id ~ '^[0-9]+$' AND nullif(btrim(j.published_url),'') IS NULL
                     """, (rs, n) -> rs.getString(1), runId, workspaceId, accountId, jobId);
             if (ids.size() != 1) return false;
             SocialAccount account = accounts.findById(accountId).orElseThrow();
             if (account.tokenExpiresAt == null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now())) return false;
             String postId = ids.getFirst();
-            String url = fetchPermalinkWithRetry(routes.forAccount(accountId), postId, decrypt(account.accessTokenEncrypted), jobId);
+            String url;
+            try {
+                url = fetchPermalinkWithRetry(routes.forAccount(accountId), postId, decrypt(account.accessTokenEncrypted), jobId);
+            } catch (ThreadsApiException api) {
+                ThreadsAccountHealth.rejected(db,accountId,account.lastConnectedAt,account.accessTokenEncrypted,
+                    api.httpStatus,api.code,api.subcode);
+                throw api;
+            }
             saveConfirmedPermalink(jobId, postId, url);
             return true;
         } catch (Exception ex) {
@@ -845,8 +875,8 @@ public class ThreadsPublishingService {
                     try { error = json.readTree(response.body()).path("error"); }
                     catch (Exception ignored) { /* Never log a raw provider body or credential. */ }
                     throw new ThreadsApiException("permalink GET", response.statusCode(),
-                        quotaDiagnosticNumber(error == null ? null : error.path("code")),
-                        quotaDiagnosticNumber(error == null ? null : error.path("error_subcode")));
+                        providerErrorNumber(error == null ? null : error.path("code")),
+                        providerErrorNumber(error == null ? null : error.path("error_subcode")));
                 }
                 JsonNode body = json.readTree(response.body());
                 if (!postId.equals(body.path("id").asText(""))) {
@@ -994,17 +1024,15 @@ public class ThreadsPublishingService {
         requireApprovedForPublish(jobId, attempt);
         HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() / 100 != 2) {
-            String errorCode = "UNKNOWN", errorSubcode = "UNKNOWN", errorType = "UNKNOWN", errorMessage = "UNKNOWN";
+            String errorCode = "UNKNOWN", errorSubcode = "UNKNOWN";
             try {
                 JsonNode error = json.readTree(response.body()).path("error");
-                errorCode = error.path("code").asText("UNKNOWN");
-                errorSubcode = error.path("error_subcode").asText("UNKNOWN");
-                errorType = error.path("type").asText("UNKNOWN");
-                errorMessage = error.path("message").asText("UNKNOWN");
+                errorCode = providerErrorNumber(error.path("code"));
+                errorSubcode = providerErrorNumber(error.path("error_subcode"));
             } catch (Exception parseError) {
                 log.warn("[THREADS] Unable to parse API error response");
             }
-            log.error("[THREADS] API failed. endpoint={}, status={}, code={}, subcode={}, type={}, message={}", endpoint, response.statusCode(), errorCode, errorSubcode, errorType, errorMessage);
+            log.error("[THREADS] API failed. endpoint={}, status={}, code={}, subcode={}", endpoint, response.statusCode(), ThreadsAccountHealth.numeric(errorCode), ThreadsAccountHealth.numeric(errorSubcode));
             throw new ThreadsApiException(endpoint, response.statusCode(), errorCode, errorSubcode);
         }
         log.info("[THREADS] Request successful. endpoint={}, status={}", endpoint, response.statusCode());
@@ -1022,6 +1050,9 @@ public class ThreadsPublishingService {
                       AND j.locked_until > NOW() + INTERVAL '65 seconds'
                       AND p.status IN ('READY', 'SCHEDULED') AND p.approval_status = 'APPROVED'
                       AND a.platform = 'THREADS' AND a.status = 'CONNECTED'
+                      AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
+                      AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                          AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
                       AND a.workspace_id = p.workspace_id
                 )
                 """, Boolean.class, jobId, attempt);
@@ -1067,6 +1098,13 @@ public class ThreadsPublishingService {
         var account = accounts.findById(accountId).orElseThrow(() -> new ApiException(HttpStatus.CONFLICT, "Không tìm thấy tài khoản Threads"));
         if (account.tokenExpiresAt == null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now()) || account.externalAccountId == null || !account.externalAccountId.matches("[0-9]+"))
             throw new ApiException(HttpStatus.CONFLICT, "Tài khoản Threads cần kiểm tra kết nối/token.");
+        if (!Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM social_accounts a WHERE a.id=? AND a.workspace_id=?
+                  AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
+                  AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                      AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')))
+                """, Boolean.class, accountId, workspaceId)))
+            throw new ApiException(HttpStatus.CONFLICT, "Tài khoản cần cấp quyền và xác minh lại trước khi đối soát API.");
         // Only query official own-posts endpoint; never follow arbitrary paging URLs.
         var posts = new java.util.LinkedHashMap<String, RemotePost>();
         boolean more = false;
@@ -1081,6 +1119,12 @@ public class ThreadsPublishingService {
                         .header("Authorization", "Bearer " + token).GET().build();
                 var response = routes.forAccount(accountId).send(req, HttpResponse.BodyHandlers.ofString());
                 if (response.statusCode() != 200) {
+                    JsonNode error = null;
+                    try { error = json.readTree(response.body()).path("error"); }
+                    catch (Exception ignored) { /* Only numeric diagnostics. */ }
+                    ThreadsAccountHealth.rejected(db,accountId,account.lastConnectedAt,account.accessTokenEncrypted,
+                        response.statusCode(),providerErrorNumber(error == null ? null : error.path("code")),
+                        providerErrorNumber(error == null ? null : error.path("error_subcode")));
                     warning = "Meta trả HTTP " + response.statusCode() + "; dừng đọc, không suy ra bài chưa đăng.";
                     break;
                 }
@@ -1181,6 +1225,14 @@ public class ThreadsPublishingService {
     private void awaitContainerReady(HttpClient http, String creationId, String token, UUID jobId, int maxChecks) throws Exception {
         final long intervalMillis = 2000L;
         for (int check = 1; check <= maxChecks; check++) {
+            if (!Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id
+                      WHERE j.id=? AND j.status='PROCESSING' AND a.platform='THREADS' AND a.status='CONNECTED'
+                        AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
+                        AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                            AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')))
+                    """, Boolean.class, jobId)))
+                throw new IllegalStateException("Threads account access requires verification; no further container polling");
             JsonNode response = getContainerStatus(http, creationId, token);
             String state = response.path("status").asText("UNKNOWN");
             log.info("[THREADS] Container readiness | jobId={}, check={}/{}, state={}", jobId, check, maxChecks, state);
@@ -1207,8 +1259,14 @@ public class ThreadsPublishingService {
         String url = GRAPH_BASE + enc(creationId) + "?fields=id,status,error_message";
         HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + token).GET().build();
         HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() / 100 != 2)
-            throw new IllegalStateException("Threads container status check failed: HTTP " + response.statusCode());
+        if (response.statusCode() / 100 != 2) {
+            JsonNode error = null;
+            try { error = json.readTree(response.body()).path("error"); }
+            catch (Exception ignored) { /* No raw provider body in diagnostics. */ }
+            throw new ThreadsApiException("container status GET", response.statusCode(),
+                providerErrorNumber(error == null ? null : error.path("code")),
+                providerErrorNumber(error == null ? null : error.path("error_subcode")));
+        }
         JsonNode result = json.readTree(response.body());
         log.info("[THREADS] Container status | creationId={}, status={}, error={}", creationId, result.path("status").asText("UNKNOWN"), result.path("error_message").asText(""));
         return result;

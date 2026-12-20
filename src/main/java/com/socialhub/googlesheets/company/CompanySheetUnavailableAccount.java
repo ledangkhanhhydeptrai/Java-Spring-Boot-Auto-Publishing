@@ -9,8 +9,7 @@ final class CompanySheetUnavailableAccount {
         (a.status IS DISTINCT FROM 'CONNECTED' OR a.token_expires_at IS NULL
           OR a.token_expires_at<=now() OR nullif(btrim(a.access_token_encrypted),'') IS NULL
           OR EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
-             AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
-             AND (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at)))
+             AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')))
         """;
 
     static final String HELD_JOB = """

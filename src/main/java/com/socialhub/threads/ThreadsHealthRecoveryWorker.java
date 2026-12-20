@@ -58,14 +58,29 @@ public class ThreadsHealthRecoveryWorker implements SmartLifecycle {
 
     // Compare the exact connection and incident observed before the GET.
     // A later rejection, reconnect, deletion, or expired token must not be cleared.
-    static final String RECOVER_SQL = """
+    private static final String LOCK_CONNECTION = """
+        WITH current_connection AS MATERIALIZED (
+            SELECT id,last_connected_at FROM social_accounts WHERE id=?
+              AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now()
+              AND external_account_id=? AND access_token_encrypted=? AND last_connected_at=?
+            FOR UPDATE
+        )
+        """;
+
+    static final String RECOVER_SQL = LOCK_CONNECTION + """
         UPDATE threads_account_health_alerts h
-        SET state='RECOVERED',http_status=NULL,provider_code=NULL,provider_subcode=NULL,changed_at=now()
-        FROM social_accounts a WHERE h.account_id=a.id AND a.id=?
-          AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
-          AND a.external_account_id=? AND a.access_token_encrypted=?
-          AND a.last_connected_at=? AND h.changed_at=? AND h.state=?
-          AND a.last_connected_at>h.changed_at
+        SET state='RECOVERED',http_status=NULL,provider_code=NULL,provider_subcode=NULL,changed_at=clock_timestamp()
+        FROM current_connection a WHERE h.account_id=a.id
+          AND h.changed_at=? AND h.state=? AND a.last_connected_at>h.changed_at
+        """;
+
+    // A rejected new grant is itself a new incident. Keep the account blocked until another
+    // explicit reauthorization, instead of polling a rejected token every 15 minutes.
+    static final String REJECT_SQL = LOCK_CONNECTION + """
+        UPDATE threads_account_health_alerts h
+        SET state=?,http_status=?,provider_code=?,provider_subcode=?,changed_at=clock_timestamp()
+        FROM current_connection a WHERE h.account_id=a.id
+          AND h.changed_at=? AND h.state=? AND a.last_connected_at>h.changed_at
         """;
 
     // A class rather than a record avoids an automatically generated token-bearing toString().
@@ -122,10 +137,15 @@ public class ThreadsHealthRecoveryWorker implements SmartLifecycle {
                 rs.getObject("changed_at",OffsetDateTime.class),rs.getString("state")),id);
             if (rows.size()!=1) return;
             Snapshot a = rows.getFirst();
-            var outcome = publishing.verifyReauthorizedHealth(a.id,a.externalId,a.token);
+            var result = publishing.verifyReauthorizedHealth(a.id,a.externalId,a.token);
+            var outcome = result.outcome();
             if (Thread.currentThread().isInterrupted()) return;
             if (outcome == ThreadsPublishingService.HealthAccess.RATE_LIMITED) rateLimitedAt=now;
-            if (outcome == ThreadsPublishingService.HealthAccess.VERIFIED) {
+            if (outcome == ThreadsPublishingService.HealthAccess.AUTH_REJECTED) {
+                String state = ThreadsAccountHealth.classify(result.http(),result.code());
+                if (state != null) db.update(REJECT_SQL,a.id,a.externalId,a.token,a.connectedAt,
+                    state,result.http(),result.code(),result.subcode(),a.incidentAt,a.state);
+            } else if (outcome == ThreadsPublishingService.HealthAccess.VERIFIED) {
                 int changed = db.update(RECOVER_SQL,a.id,a.externalId,a.token,a.connectedAt,a.incidentAt,a.state);
                 if (changed == 1) log.info("[THREADS HEALTH] reauthorization verified accountId={}",a.id);
             }

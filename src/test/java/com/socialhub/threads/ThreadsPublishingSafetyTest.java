@@ -175,6 +175,12 @@ class ThreadsPublishingSafetyTest {
         );
 
         verifyNoInteractions(accounts);
+        verify(db).query(argThat(sql -> sql.contains("UPDATE publishing_jobs j")
+                        && sql.contains("threads_account_health_alerts")
+                        && sql.contains("AUTH_INVALID")
+                        && sql.contains("ACCESS_DENIED")
+                        && !sql.contains("h.changed_at>=a.last_connected_at")),
+                any(RowMapper.class), eq(jobId));
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

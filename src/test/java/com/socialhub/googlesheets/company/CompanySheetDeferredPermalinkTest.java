@@ -53,7 +53,6 @@ class CompanySheetDeferredPermalinkTest {
                     "INSERT INTO company_sheet_receipt_writeback VALUES ('j','s',250)",
                     "INSERT INTO company_sheet_threads_parts VALUES ('j','PENDING')",
                     "UPDATE threads_account_health_alerts SET state='RECOVERED'",
-                    "UPDATE social_accounts SET last_connected_at=now()+interval '1 second'",
                     "UPDATE social_accounts SET workspace_id='other'",
                     "UPDATE company_sheet_sources SET target_platform='FACEBOOK_PAGE'"
                 }) {
@@ -64,6 +63,13 @@ class CompanySheetDeferredPermalinkTest {
                     connection.releaseSavepoint(save);
                 }
                 assertTrue(deferred(connection,250));
+                var reconnect = connection.setSavepoint();
+                execute(connection,"UPDATE social_accounts SET last_connected_at=now()+interval '1 second'");
+                assertTrue(deferred(connection,250),"OAuth alone must not clear the alert");
+                execute(connection,"UPDATE threads_account_health_alerts SET state='RECOVERED'");
+                assertFalse(deferred(connection,250),"Only verified recovery clears the hold");
+                connection.rollback(reconnect);
+                connection.releaseSavepoint(reconnect);
                 // No incident is needed when the persisted connection itself is unavailable.
                 execute(connection,"UPDATE threads_account_health_alerts SET state='RECOVERED'",
                     "UPDATE social_accounts SET status='DISCONNECTED'");

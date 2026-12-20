@@ -27,13 +27,13 @@ public class ThreadsAccountHealthAlertController {
             WITH scoped AS (
                 SELECT w.id AS workspace_id,w.name AS workspace_name,a.id AS account_id,a.display_name,
                     CASE WHEN nullif(btrim(a.access_token_encrypted),'') IS NULL THEN 'TOKEN_MISSING'
-                         WHEN a.token_expires_at<=now() THEN 'TOKEN_EXPIRED'
+                         WHEN (a.token_expires_at IS NULL OR a.token_expires_at<=now()) THEN 'TOKEN_EXPIRED'
                          ELSE h.state END AS state,
-                    CASE WHEN nullif(btrim(a.access_token_encrypted),'') IS NULL OR a.token_expires_at<=now()
+                    CASE WHEN nullif(btrim(a.access_token_encrypted),'') IS NULL OR a.token_expires_at IS NULL OR a.token_expires_at<=now()
                          THEN NULL ELSE h.http_status END AS http_status,
                     h.provider_code,h.provider_subcode,
                     CASE WHEN nullif(btrim(a.access_token_encrypted),'') IS NULL THEN a.last_connected_at
-                         WHEN a.token_expires_at<=now() THEN a.token_expires_at ELSE h.changed_at END AS changed_at
+                         WHEN (a.token_expires_at IS NULL OR a.token_expires_at<=now()) THEN a.token_expires_at ELSE h.changed_at END AS changed_at
                 FROM workspace_members m JOIN workspaces w ON w.id=m.workspace_id
                 JOIN social_accounts a ON a.workspace_id=w.id
                 LEFT JOIN threads_account_health_alerts h ON h.account_id=a.id

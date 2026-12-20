@@ -114,8 +114,7 @@ public class CompanySheetDispatchGuard {
               AND j.post_id=p.id AND a.workspace_id=s.workspace_id AND a.platform=s.target_platform AND a.status='CONNECTED'
               AND ((a.platform='THREADS' AND a.token_expires_at>now()
                 AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
-                  AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')
-                  AND (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at))) OR (a.platform='FACEBOOK_PAGE'
+                  AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))) OR (a.platform='FACEBOOK_PAGE'
                 AND j.facebook_connection_id IS NOT NULL AND EXISTS(SELECT 1 FROM facebook_page_connections fc
                    WHERE fc.id=j.facebook_connection_id AND fc.social_account_id=a.id AND fc.status='CONNECTED'
                    AND nullif(btrim(fc.access_token_encrypted),'') IS NOT NULL AND (fc.token_expires_at IS NULL OR fc.token_expires_at>now())

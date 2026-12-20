@@ -80,8 +80,7 @@ public class CompanySheetBrandAccountsController {
                   coalesce(a.status='CONNECTED' AND a.token_expires_at>now()
                     AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL AND a.external_account_id ~ '^[0-9]+$'
                     AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
-                      AND h.state IN ('AUTH_INVALID','ACCESS_DENIED') AND
-                      (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at)),false),
+                      AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')),false),
                   ba.brand_name
                 FROM social_accounts a LEFT JOIN company_sheet_brand_accounts ba
                   ON ba.workspace_id=a.workspace_id AND ba.external_account_id=a.external_account_id
@@ -249,8 +248,7 @@ public class CompanySheetBrandAccountsController {
                                 OR (a.status='CONNECTED' AND a.token_expires_at>now()
                                   AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
                                   AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
-                                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED') AND
-                                    (a.last_connected_at IS NULL OR h.changed_at>=a.last_connected_at))))
+                                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))))
                               AND NOT EXISTS(SELECT 1 FROM company_sheet_brand_accounts b WHERE b.workspace_id=a.workspace_id
                                   AND b.external_account_id=a.external_account_id AND b.brand_name<>?)
                             FOR UPDATE OF a
