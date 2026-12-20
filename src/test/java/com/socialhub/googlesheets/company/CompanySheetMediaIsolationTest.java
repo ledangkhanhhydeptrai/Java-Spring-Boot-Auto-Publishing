@@ -177,6 +177,17 @@ class CompanySheetMediaIsolationTest {
         assertTrue(batch.uploadRetry());
         verify(drive,never()).restoreCompanyMedia(w,request(LATER),"THREADS");
     }
+    @Test void videoNormalizationInProgressDoesNotBindOrSkipApproval() {
+        when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(result("VIDEO",null));
+        when(drive.convertCompanyMedia(eq(w),any(DriveMediaCenterService.Request.class),eq("THREADS")))
+                .thenThrow(new com.socialhub.media.service.implement.ThreadsVideoNormalizer.Pending());
+        var batch=service.prepareMediaBatch(w,source,claim,List.of(
+                row(26,new CompanySheetRows.Media("O",BAD,"VIDEO")),row(27,media("P",LATER))),true,"THREADS");
+        assertTrue(batch.readyRows().isEmpty());
+        assertEquals(27,batch.resumeRow());
+        assertTrue(batch.uploadRetry());
+        verifyNoInteractions(importer);
+    }
     @Test void generic503AndAuthorizationErrorsRemainFailClosed() {
         when(drive.restoreCompanyMedia(w,request(GOOD),"THREADS")).thenReturn(mapped("IMAGE"));
         when(drive.restoreCompanyMedia(w,request(BAD),"THREADS")).thenReturn(result("IMAGE",null));

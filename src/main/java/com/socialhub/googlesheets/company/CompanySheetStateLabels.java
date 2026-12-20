@@ -67,6 +67,8 @@ final class CompanySheetStateLabels {
             case "DRAFT" -> "Bản nháp";
             case "READY" -> "Sẵn sàng";
             case "SCANNING" -> "Đang quét bảng tính";
+            case "WAIT_VIDEO_NORMALIZATION" -> "Đang chuẩn hóa video H.264 — chưa gửi bài đăng";
+            case "VIDEO_MAPPING_INVALID" -> "Cần kiểm tra ánh xạ video Cloudinary";
             case "WAIT_MEDIA" -> "Đang chuẩn bị ảnh/video — chờ lượt tiếp theo";
             case "CONFIRM_DRAFT" -> "Đang xác nhận bản nháp";
             case "WAIT_MEDIA_INVALID" -> "Có dòng media không hợp lệ — các dòng hợp lệ vẫn được xử lý";

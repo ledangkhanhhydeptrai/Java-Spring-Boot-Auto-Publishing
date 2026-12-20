@@ -41,6 +41,8 @@ public class CompanySheetDispatchService implements DisposableBean {
     private final int cap;
     @org.springframework.beans.factory.annotation.Autowired
     private CompanySheetTimeBackfill timeBackfill;
+    @org.springframework.beans.factory.annotation.Autowired
+    private CompanySheetThreadsVideoDrafts videoDrafts;
     private final AtomicBoolean busy=new AtomicBoolean();
     private final CompanySheetScalePilot scalePilot;
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
@@ -472,16 +474,18 @@ public class CompanySheetDispatchService implements DisposableBean {
                     && !publisher.companyLongTextPermission(s.workspace(),a)){
                     state(s,"THREADS_REPLY_PERMISSION_REQUIRED",120);return;
                 }
+                var videoPlan=threads?videoDrafts.prepare(draft,media):null;
                 UUID job=Objects.requireNonNull(tx.execute(st->{
                     var locked=guard.draft(s.source(),work.row(),true);
                     if(!locked.equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
                     if(threads) CompanySheetBrandAccounts.requireAccount(db,s.source(),a);
+                    String jobMedia=threads?videoDrafts.apply(locked,videoPlan):media;
                     // Create the READY/APPROVED Post with the existing approval history service.
                     if(db.update("UPDATE posts SET status='READY' WHERE id=? AND workspace_id=? AND status='DRAFT' AND approval_status='NOT_SUBMITTED'",draft.post(),s.workspace())!=1)
                         throw CompanySheetDispatchGuard.conflict("POST_CHANGED");
                     approvals.submit(draft.post());approvals.approve(draft.post());
                     UUID id=("THREADS".equals(s.platform())?jobs.createCompanyThreads(draft.post(),a,OffsetDateTime.now()):jobs.createCompanyFanpage(draft.post(),a,OffsetDateTime.now())).id();
-                    if(db.update("INSERT INTO company_sheet_dispatch_jobs(job_id,source_id,source_row_number,media_snapshot) VALUES(?,?,?,?)",id,s.source(),work.row(),media)!=1)
+                    if(db.update("INSERT INTO company_sheet_dispatch_jobs(job_id,source_id,source_row_number,media_snapshot) VALUES(?,?,?,?)",id,s.source(),work.row(),jobMedia)!=1)
                         throw CompanySheetDispatchGuard.conflict("MAPPING_FAILED");
                     return id;
                 }));

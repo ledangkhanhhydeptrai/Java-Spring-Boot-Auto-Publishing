@@ -4,6 +4,8 @@ import com.socialhub.common.ApiException;
 import com.socialhub.maintenance.MaintenanceGate;
 import com.socialhub.media.service.implement.CloudinaryImageUrl;
 import com.socialhub.media.service.implement.CloudinaryStorageService;
+import com.socialhub.media.service.implement.ThreadsVideoNormalizer;
+import com.socialhub.media.service.implement.ThreadsVideoProfile;
 import com.socialhub.security.AccessService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -55,6 +57,7 @@ public class DriveMediaCenterService {
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
     private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry;
     private final WorkspaceGoogleIdentityService identities;
+    private final ThreadsVideoNormalizer videoNormalizer;
     // Per-workspace exclusion, with bounded concurrency across workspaces in this JVM.
     private final DriveMediaAdmission admission=new DriveMediaAdmission(3,2);
     private DriveMediaAdmission.Lease admit(UUID workspace,boolean upload) {
@@ -79,7 +82,7 @@ public class DriveMediaCenterService {
     private DriveMediaPlan.Limits companyLimits(String platform) {
         return CompanyMediaSizePolicy.resolve(platform,facebookGraphVersion,companyTransferVideoMb,limits());
     }
-    public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db,DriveRootRegistry registry,WorkspaceGoogleIdentityService identities){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;this.registry=registry;this.identities=identities;}
+    public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db,DriveRootRegistry registry,WorkspaceGoogleIdentityService identities,ThreadsVideoNormalizer videoNormalizer){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;this.registry=registry;this.identities=identities;this.videoNormalizer=videoNormalizer;}
     private GoogleDriveMediaClient client(UUID workspace){
         return identities.workspaceIdentityEnabled(workspace)?drive.withWorkspaceToken(()->identities.workspaceDriveToken(workspace)):drive;
     }
@@ -503,12 +506,16 @@ public class DriveMediaCenterService {
     private static boolean optimizeImage(DriveMediaPlan.Asset a, boolean companyThreads) {
         return companyThreads && "IMAGE".equals(a.type()) && a.size()>CompanyMediaSizePolicy.THREADS_IMAGE_MAX;
     }
+    private static boolean optimizeVideo(DriveMediaPlan.Asset a, boolean companyThreads) {
+        return companyThreads && "VIDEO".equals(a.type()) && a.driveId()!=null;
+    }
     private static String mediaKey(UUID workspace,DriveMediaPlan.Asset a,boolean companyThreads) {
         String key=DriveMediaPlan.assetKey(workspace,a);
+        if(optimizeVideo(a,companyThreads)) return ThreadsVideoProfile.variantKey(key);
         return optimizeImage(a,companyThreads)?"drive_v2_"+DriveMediaPlan.sha256(key+"|threads-cloud-opt-v2"):key;
     }
     private String lookupMapping(UUID workspace,DriveMediaPlan.Asset a,boolean companyThreads){
-        return DrivePersistentMapping.lookup(mappingStore(),workspace,mediaKey(workspace,a,companyThreads),()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a,optimizeImage(a,companyThreads));},u->validAssetUrl(a,u));
+        return DrivePersistentMapping.lookup(mappingStore(),workspace,mediaKey(workspace,a,companyThreads),()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a,optimizeImage(a,companyThreads));},u->validCompanyAssetUrl(workspace,a,u,companyThreads));
     }
     private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert) {
         return toItem(workspace,a,convert,false);
@@ -522,18 +529,18 @@ public class DriveMediaCenterService {
             if(persistentMappingEnabled) {
                 var resolved=DrivePersistentMapping.resolve(mappingStore(),workspace,key,()->{verifyAssetGrant(workspace,a);client(workspace).verifyRevision(a,optimizeImage(a,companyThreads));},()->{
                     return uploadAsset(workspace,a,key,companyThreads);
-                },u->validAssetUrl(a,u));
+                },u->validCompanyAssetUrl(workspace,a,u,companyThreads));
                 return new Item(a.driveId(),a.name(),a.type(),a.size(),a.version(),resolved.url(),resolved.reused()?"REUSED_CACHE":"READY");
             }
             client(workspace).verifyRevision(a,optimizeImage(a,companyThreads));
             url=cache.get(key);
             if(url!=null) {
-                if(!validAssetUrl(a,url)) throw new IllegalStateException("Invalid cached media delivery URL");
+                if(!validCompanyAssetUrl(workspace,a,url,companyThreads)) throw new IllegalStateException("Invalid cached media delivery URL");
                 status="REUSED_CACHE";
             }
             else {
                 url=uploadAsset(workspace,a,key,companyThreads);
-                if(!validAssetUrl(a,url)) throw new IllegalStateException("Cloudinary returned invalid delivery URL");
+                if(!validCompanyAssetUrl(workspace,a,url,companyThreads)) throw new IllegalStateException("Cloudinary returned invalid delivery URL");
                 cache.put(key,url); status="READY";
             }
         }
@@ -579,6 +586,27 @@ public class DriveMediaCenterService {
     }
     private final java.util.concurrent.Semaphore imageOptimizationSlot=new java.util.concurrent.Semaphore(1);
     private String uploadAsset(UUID workspace, DriveMediaPlan.Asset asset, String key, boolean companyThreads) {
+        if(optimizeVideo(asset,companyThreads)) {
+            // Keep the workspace/revision-scoped original receipt. Future calls while the
+            // async derivative is processing must not download/upload the original again.
+            String originalKey=DriveMediaPlan.assetKey(workspace,asset);
+            String original;
+            if(persistentMappingEnabled) {
+                original=DrivePersistentMapping.resolve(mappingStore(),workspace,originalKey,
+                        ()->{verifyAssetGrant(workspace,asset);client(workspace).verifyRevision(asset);},
+                        ()->uploadAsset(workspace,asset,originalKey,false),u->validAssetUrl(asset,u)).url();
+            } else {
+                original=cache.get(originalKey);
+                if(original==null) {
+                    original=uploadAsset(workspace,asset,originalKey,false);
+                    verifyAssetGrant(workspace,asset);
+                    client(workspace).verifyRevision(asset);
+                    if(!validAssetUrl(asset,original)) throw new IllegalStateException("Invalid media delivery URL");
+                    cache.put(originalKey,original);
+                }
+            }
+            return videoNormalizer.ready(originalKey,original);
+        }
         if(optimizeImage(asset,companyThreads)) {
             if(!imageOptimizationSlot.tryAcquire()) throw new MediaUploadPending();
             try {
@@ -609,6 +637,11 @@ public class DriveMediaCenterService {
             if(Thread.currentThread().isInterrupted()) throw error;
             throw new MediaUploadPending();
         }
+    }
+    private boolean validCompanyAssetUrl(UUID workspace,DriveMediaPlan.Asset asset,String url,boolean companyThreads) {
+        return optimizeVideo(asset,companyThreads)
+                ? videoNormalizer.matchesVariant(DriveMediaPlan.assetKey(workspace,asset),url)
+                : validAssetUrl(asset,url);
     }
     private static boolean validAssetUrl(DriveMediaPlan.Asset asset, String url) {
         if (DriveImageFormats.normalize(asset.mime())) return CloudinaryImageUrl.isJpegDeliveryUrl(url);

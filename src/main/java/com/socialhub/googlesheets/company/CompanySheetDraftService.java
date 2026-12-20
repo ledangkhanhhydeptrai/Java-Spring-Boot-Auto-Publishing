@@ -425,6 +425,13 @@ public class CompanySheetDraftService {
                                 source,row.rowNumber(),media.column(),stage,ex.status.value(),pending.reason());
                         return batch.uploadFailed(row.rowNumber());
                     }
+                    if(incremental && "THREADS".equals(platform)
+                            && ex instanceof com.socialhub.media.service.implement.ThreadsVideoNormalizer.Pending
+                            && !Thread.currentThread().isInterrupted()) {
+                        org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                                "Company Sheet video normalization pending source={} row={} column={}",source,row.rowNumber(),media.column());
+                        return batch.uploadFailed(row.rowNumber());
+                    }
                     if(incremental && "CONVERT".equals(stage) && ex instanceof DriveMediaCenterService.MediaUploadPending) {
                         // Stop provider work for this slice on the first upload error. The row is
                         // left unbound and revisited on the next full cycle. Later rows get a turn.
