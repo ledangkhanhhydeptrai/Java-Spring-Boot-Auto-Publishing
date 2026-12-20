@@ -29,6 +29,17 @@ class ThreadsAccountHealthTest {
         assertFalse(ThreadsPublishingService.shouldRetryCarouselParent(rejected,true,false,1));
         assertTrue(ThreadsPublishingService.permalinkAuthRejected(rejected));
     }
+    @Test void onlyProvenNonPublishRestrictionCanLeaveReview() {
+        var rejection=new ThreadsPublishingService.ThreadsApiException("/v1.0/123/threads",400,"1","2207051");
+        assertTrue(ThreadsPublishingService.restrictionBeforePublish(true,false,rejection));
+        assertFalse(ThreadsPublishingService.restrictionBeforePublish(true,true,rejection));
+        assertFalse(ThreadsPublishingService.restrictionBeforePublish(false,false,rejection));
+        assertFalse(ThreadsPublishingService.restrictionBeforePublish(true,false,
+            new ThreadsPublishingService.ThreadsApiException("/v1.0/123/threads",400,"1","0")));
+        assertFalse(ThreadsPublishingService.restrictionBeforePublish(true,false,
+            new java.net.http.HttpTimeoutException("timeout")));
+        assertFalse(ThreadsPublishingService.shouldRetryCarouselParent(rejection,true,false,1));
+    }
     @Test void activityRestrictionUsesExistingConnectionScopedStorage() {
         JdbcTemplate db=mock(JdbcTemplate.class);
         UUID id=UUID.randomUUID();

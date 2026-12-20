@@ -77,6 +77,13 @@ public class ThreadsPublishingService {
                         || api.httpStatus == 503 || api.httpStatus == 504));
     }
 
+    // A definite activity restriction before the final publish request is a failed
+    // attempt, not an ambiguous publication. Never use this as retry authorization.
+    static boolean restrictionBeforePublish(boolean requestStarted, boolean publishStarted, Exception ex) {
+        return requestStarted && !publishStarted && ex instanceof ThreadsApiException api
+                && ThreadsAccountHealth.activityRestricted(api.httpStatus, api.subcode);
+    }
+
     static boolean isSafeSheetContainerFailure(boolean sheetRun, boolean requestStarted,
                                                boolean publishStarted, Exception ex) {
         return sheetRun && requestStarted && !publishStarted
@@ -737,17 +744,24 @@ public class ThreadsPublishingService {
                 });
                 return new ThreadsPublishingController.Result(jobId,jobStatus,null,null,message);
             }
-            boolean companyRetry = CompanyThreadsRetryPolicy.canRetry(company != null, publishStarted, companySafe, claim.attempt());
+            // Multipart work above retains its dedicated review handling, since earlier
+            // parts may be visible. Only classify this exact non-multipart attempt.
+            boolean restrictedBeforePublish = restrictionBeforePublish(requestStarted, publishStarted, ex);
+            boolean companyRetry = !restrictedBeforePublish
+                    && CompanyThreadsRetryPolicy.canRetry(company != null, publishStarted, companySafe, claim.attempt());
             log.error("[THREADS] Publishing failed. jobId={}, attempt={}, requestStarted={}, publishStarted={}",
                     claim.jobId(), claim.attempt(), requestStarted, publishStarted, ex);
-            String message = companyRetry ? CompanyThreadsRetryPolicy.PROOF
+            String message = restrictedBeforePublish
+                    ? "Threads activity restricted (2207051); this attempt ended before publish request; keep account held."
+                    : companyRetry ? CompanyThreadsRetryPolicy.PROOF
                     : companySafe ? "Company Threads pre-publish attempts exhausted; no publish request submitted."
                     : safeFailure
                     ? SAFE_CONTAINER_FAILURE + "Container preparation timed out or returned HTTP 5xx; no publish request submitted. No automatic job retry."
                     : requestStarted ? "Threads result uncertain. Review Backend logs and Threads before any retry."
                     : "Threads validation failed before sending request";
-            String jobStatus = companyRetry ? "PENDING" : requestStarted && !safeFailure && !companySafe ? "NEEDS_REVIEW" : "FAILED";
-            String attemptStatus = requestStarted && !safeFailure && !companySafe ? "UNKNOWN" : "FAILED";
+            boolean uncertain = requestStarted && !safeFailure && !companySafe && !restrictedBeforePublish;
+            String jobStatus = companyRetry ? "PENDING" : uncertain ? "NEEDS_REVIEW" : "FAILED";
+            String attemptStatus = uncertain ? "UNKNOWN" : "FAILED";
             tx.executeWithoutResult(s -> {
                 int changed = db.update("""
                         UPDATE publishing_jobs SET status=?,last_error=?,locked_until=NULL,
