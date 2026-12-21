@@ -14,7 +14,6 @@ import java.util.UUID;
 
 @Service
 public class InstagramPilotService {
-    private static final String PURPOSE = "instagram-pilot";
     private static final String SOURCE_SQL = """
         SELECT p.id,p.content,pm.public_url,pm.media_type
         FROM posts p JOIN post_media pm ON pm.post_id=p.id
@@ -59,7 +58,7 @@ public class InstagramPilotService {
             SELECT id FROM instagram_accounts WHERE workspace_id=? AND external_id=? FOR UPDATE
             """, UUID.class, ws, auth.externalId());
         if (id == null) throw new IllegalStateException("Account unavailable");
-        String cipher = new DriveTokenCipher(settings.tokenKey).seal(auth.token(), ws, id, PURPOSE);
+        String cipher = new DriveTokenCipher(settings.tokenKey).seal(auth.token(), ws, id, settings.credentialPurpose());
         db.update("""
             UPDATE instagram_accounts SET username=?,token_cipher=?,expires_at=now()+make_interval(secs=>?),
               state=CASE WHEN state='HOLD' THEN 'HOLD' ELSE 'CONNECTED' END,updated_at=now()
@@ -100,7 +99,7 @@ public class InstagramPilotService {
             WHERE workspace_id=? AND id=? AND state='CONNECTED' AND expires_at>now()
                 AND token_cipher IS NOT NULL
             """, (rs,n) -> new Credentials(rs.getObject("id", UUID.class), rs.getString("external_id"),
-                    new DriveTokenCipher(settings.tokenKey).open(rs.getString("token_cipher"),ws,account,PURPOSE)), ws, account)
+                    new DriveTokenCipher(settings.tokenKey).open(rs.getString("token_cipher"),ws,account,settings.credentialPurpose())), ws, account)
                 .stream().findFirst().orElseThrow(() -> conflict("Tài khoản Instagram không sẵn sàng"));
     }
 

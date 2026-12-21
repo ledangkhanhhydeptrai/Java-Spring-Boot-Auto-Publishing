@@ -14,6 +14,7 @@ final class InstagramSettings {
     @Value("${app.instagram.publish-enabled:false}") boolean publishEnabled;
     @Value("${app.instagram.app-id:}") String appId;
     @Value("${app.instagram.app-secret:}") String appSecret;
+    @Value("${app.instagram.login-config-id:}") String loginConfigId = "";
     @Value("${app.instagram.redirect-uri:}") String redirectUri;
     @Value("${app.instagram.frontend-return-url:}") String frontendReturnUrl;
     @Value("${app.instagram.state-secret:}") String stateSecret;
@@ -26,6 +27,7 @@ final class InstagramSettings {
             URI redirect = URI.create(redirectUri);
             URI frontend = URI.create(frontendReturnUrl);
             return enabled && appId.matches("[0-9]+") && !appSecret.isBlank()
+                    && (!unified() || loginConfigId.matches("[0-9]{1,64}"))
                     && stateSecret.length() >= 32 && Base64.getDecoder().decode(tokenKey).length == 32
                     && https(redirect) && https(frontend)
                     && redirect.getPath().equals("/api/instagram/oauth/callback")
@@ -36,6 +38,13 @@ final class InstagramSettings {
         } catch (RuntimeException ex) {
             return false;
         }
+    }
+
+    boolean unified() { return !loginConfigId.isBlank(); }
+
+    // Prevent a credential from one login mode/app/config being sent to a different Graph API.
+    String credentialPurpose() {
+        return unified() ? "instagram-unified:" + appId + ":" + loginConfigId : "instagram-pilot";
     }
 
     static boolean https(URI uri) {

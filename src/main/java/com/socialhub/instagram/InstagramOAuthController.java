@@ -17,7 +17,6 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.Map;
 import java.util.UUID;
 
 @RestController
@@ -50,10 +49,7 @@ public final class InstagramOAuthController {
         String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(payload.getBytes(StandardCharsets.UTF_8));
         String state = encoded + "." + sign(encoded);
         cookie(response, state, 600);
-        String url = "https://www.instagram.com/oauth/authorize?" + InstagramGraph.form(Map.of(
-                "client_id", settings.appId, "redirect_uri", settings.redirectUri, "response_type", "code",
-                "scope", InstagramGraph.SCOPE, "state", state, "force_authentication", "1"));
-        return redirect(url);
+        return redirect(graph.loginUrl(state));
     }
 
     @GetMapping("/callback")
@@ -85,6 +81,8 @@ public final class InstagramOAuthController {
             access.admin(workspace);
             service.saveAccount(workspace, result);
             return back(workspace, "connected");
+        } catch (InstagramGraph.AccountSelectionRequired ex) {
+            return back(workspace, "select_one_account");
         } catch (RuntimeException ex) {
             // Do not expose authorization code, token, upstream payload or secrets.
             return back(workspace, "connection_failed");
@@ -95,7 +93,7 @@ public final class InstagramOAuthController {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(settings.stateSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal(payload.getBytes(StandardCharsets.UTF_8)));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal((settings.credentialPurpose() + "\n" + payload).getBytes(StandardCharsets.UTF_8)));
         } catch (Exception ex) { throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "OAuth state unavailable"); }
     }
     private static boolean equal(String a, String b) {
