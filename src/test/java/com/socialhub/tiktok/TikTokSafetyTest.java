@@ -1,0 +1,80 @@
+package com.socialhub.tiktok;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import com.socialhub.media.drive.DriveTokenCipher;
+import java.util.Base64;
+import java.util.UUID;
+
+public final class TikTokSafetyTest {
+    private static int checks;
+    private static void check(boolean valid,String message) {
+        if(!valid) throw new AssertionError(message);
+        checks++;
+    }
+    private static void rejects(Runnable action,String message) {
+        try { action.run(); } catch(RuntimeException ex) { checks++; return; }
+        throw new AssertionError(message);
+    }
+    @Test
+    void safetyChecks() throws Exception {
+        ObjectMapper json=new ObjectMapper();
+        TikTokSettings config=new TikTokSettings();
+        config.enabled=false; config.uploadEnabled=false;
+        config.clientKey="sandbox_demo"; config.clientSecret="test-only";
+        config.tokenKey=Base64.getEncoder().encodeToString(new byte[32]); // synthetic test key only
+        config.redirectUri="https://example.test/api/tiktok/oauth/callback";
+        config.frontendReturnUrl="https://example.test/tiktok";
+        check(!config.configured(),"Must default disabled");
+        config.enabled=true;
+        check(config.configured(),"Valid configuration");
+        rejects(()->config.require(true),"Must gate uploads independently");
+        config.frontendReturnUrl="https://evil.test/tiktok";
+        check(!config.configured(),"Reject cross-origin return URL");
+        config.frontendReturnUrl="https://example.test/tiktok";
+        TikTokApi api=new TikTokApi(config,json);
+        String state="x".repeat(43);
+        check(TikTokOAuthController.validState(state,state),"Valid state");
+        check(!TikTokOAuthController.validState(state,"y".repeat(43)),"Reject mismatched state");
+        check(!TikTokOAuthController.validState(null,state),"Reject missing state");
+        String auth=api.loginUrl(state);
+        check(auth.startsWith("https://www.tiktok.com/v2/auth/authorize/?"),"Correct OAuth URL");
+        check(auth.contains("user.info.basic%2Cvideo.upload") && !auth.contains("video.publish"),"Draft scopes only");
+        var document=json.readTree("""
+            {"open_id":"demo","access_token":"secret-access","refresh_token":"secret-refresh",
+              "scope":"user.info.basic,video.upload","expires_in":7200,"refresh_expires_in":86400}
+            """);
+        var tokens=TikTokApi.tokens(document);
+        check("demo".equals(tokens.openId()),"Identity parsed");
+        check(!tokens.toString().contains("secret-"),"Credentials redacted");
+        var partial=json.readTree("""
+            {"open_id":"demo","access_token":"a","refresh_token":"b","scope":"user.info.basic",
+              "expires_in":7200,"refresh_expires_in":86400}
+            """);
+        rejects(()->TikTokApi.tokens(partial),"Reject missing upload grant");
+        var invalid=json.readTree("{\"expires_in\":-1}");
+        rejects(()->TikTokApi.lifetime(invalid,"expires_in"),"Reject invalid expiry");
+        check("open-upload.tiktokapis.com".equals(TikTokApi.uploadUri("https://open-upload.tiktokapis.com/video/?x=y").getHost()),"Allow provider upload host");
+        rejects(()->TikTokApi.uploadUri("https://open-upload.tiktokapis.com.evil.test/v"),"Reject impostor upload host");
+        rejects(()->TikTokApi.uploadUri("http://open-upload.tiktokapis.com/v"),"Reject insecure upload");
+        rejects(()->TikTokApi.uploadUri("https://open-upload.tiktokapis.com@evil.test/v"),"Reject URL credentials");
+        check("INBOX".equals(TikTokApi.localState("SEND_TO_USER_INBOX")),"Inbox must not equal posted");
+        check("PUBLISHED".equals(TikTokApi.localState("PUBLISH_COMPLETE")),"Post complete recorded");
+        check("NEEDS_REVIEW".equals(TikTokApi.localState("NEW_UNKNOWN_STATUS")),"Unknown status fails closed");
+        check(!new TikTokApi.ProviderError(500,"unknown_error").definiteInitFailure(),"Unknown init cannot be replayed");
+        check(new TikTokApi.ProviderError(403,"spam_risk_user_banned_from_posting").postingHold(),"Account restriction holds");
+        byte[] mp4={0,0,0,12,'f','t','y','p','i','s','o','m'};
+        check(TikTokDraftService.validMp4(mp4),"MP4 header accepted");
+        check(!TikTokDraftService.validMp4(new byte[12]),"Wrong MP4 header rejected");
+        check(TikTokDraftService.sha256(mp4).length()==64,"Digest");
+        check("a.mp4".equals(TikTokDraftService.safeName("C:\\folder\\a.mp4")),"Only filename stored");
+        var cipher=new DriveTokenCipher(config.tokenKey);
+        UUID ws=UUID.randomUUID(), account=UUID.randomUUID();
+        String encrypted=cipher.seal("test-value",ws,account,config.purpose("access"));
+        check("test-value".equals(cipher.open(encrypted,ws,account,config.purpose("access"))),"Token roundtrip");
+        rejects(()->cipher.open(encrypted,UUID.randomUUID(),account,config.purpose("access")),"Cipher workspace binding");
+        rejects(()->cipher.open(encrypted,ws,account,config.purpose("refresh")),"Cipher purpose binding");
+        rejects(()->cipher.open(encrypted,ws,UUID.randomUUID(),config.purpose("access")),"Cipher account binding");
+        System.out.println("TikTok safety smoke PASS: "+checks+" checks; no live provider calls");
+    }
+}

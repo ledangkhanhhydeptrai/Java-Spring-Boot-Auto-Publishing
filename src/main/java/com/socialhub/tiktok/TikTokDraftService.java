@@ -1,0 +1,321 @@
+package com.socialhub.tiktok;
+
+import com.socialhub.media.drive.DriveTokenCipher;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import com.socialhub.common.ApiException;
+import org.springframework.web.multipart.MultipartFile;
+
+import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.OffsetDateTime;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.UUID;
+
+@Service
+public class TikTokDraftService {
+    public record Account(UUID id,String displayName,String state,OffsetDateTime expiresAt,String detail) {}
+    public record Job(UUID id,UUID accountId,String account,String fileName,long fileSize,String state,
+                      boolean canCheck,String detail,OffsetDateTime updatedAt) {}
+    public record Snapshot(boolean configured,boolean uploadEnabled,long maxBytes,List<Account> accounts,List<Job> jobs) {}
+    private record StoredAccount(UUID id,String openId,String state,String accessCipher,String refreshCipher,
+                                 OffsetDateTime accessExpires,OffsetDateTime refreshExpires) {
+        @Override public String toString() { return "StoredAccount[redacted]"; }
+    }
+    private record StoredJob(Job view,String publishId) {}
+    private record Reservation(UUID id,String token) {
+        @Override public String toString() { return "Reservation[redacted]"; }
+    }
+
+    private final JdbcTemplate db;
+    private final TikTokSettings settings;
+    private final TikTokApi api;
+    private final TransactionTemplate tx;
+    TikTokDraftService(JdbcTemplate db,TikTokSettings settings,TikTokApi api,PlatformTransactionManager manager) {
+        this.db=db; this.settings=settings; this.api=api; this.tx=new TransactionTemplate(manager);
+    }
+
+    void saveAccount(UUID ws,TikTokApi.Tokens tokens,TikTokApi.Profile profile) {
+        settings.require(false);
+        if (!tokens.openId().equals(profile.openId())) throw conflict("Sai tài khoản TikTok");
+        tx.executeWithoutResult(status -> {
+            db.update("""
+                INSERT INTO tiktok_accounts(workspace_id,client_key,open_id,display_name,state)
+                VALUES (?,?,?,?,'DISCONNECTED') ON CONFLICT(client_key,open_id) DO NOTHING
+                """,ws,settings.clientKey,tokens.openId(),profile.displayName());
+            List<UUID> ids=db.queryForList("""
+                SELECT id FROM tiktok_accounts WHERE workspace_id=? AND client_key=? AND open_id=? FOR UPDATE
+                """,UUID.class,ws,settings.clientKey,tokens.openId());
+            if (ids.isEmpty()) throw conflict("Tài khoản đã liên kết workspace khác");
+            UUID id=ids.get(0);
+            expireInflight(ws,id);
+            ensureNotSending(ws,id);
+            boolean restricted=Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM tiktok_accounts WHERE workspace_id=? AND id=?
+                    AND posting_restricted=true)
+                """,Boolean.class,ws,id));
+            writeTokens(ws,id,tokens);
+            if (restricted) hold(ws,id,"spam_risk_user_banned_from_posting");
+            db.update("UPDATE tiktok_accounts SET display_name=? WHERE workspace_id=? AND id=?",profile.displayName(),ws,id);
+        });
+    }
+
+    public Snapshot snapshot(UUID ws) {
+        if (!settings.configured()) return new Snapshot(false,false,TikTokSettings.MAX_BYTES,List.of(),List.of());
+        List<Account> accounts=db.query("""
+            SELECT id,display_name,CASE WHEN state='CONNECTED' AND refresh_expires_at<=now()
+                THEN 'EXPIRED' ELSE state END AS state,access_expires_at,detail
+            FROM tiktok_accounts WHERE workspace_id=? AND client_key=? ORDER BY display_name
+            """,(rs,n)->new Account(rs.getObject("id",UUID.class),rs.getString("display_name"),
+                rs.getString("state"),rs.getObject("access_expires_at",OffsetDateTime.class),rs.getString("detail")),ws,settings.clientKey);
+        return new Snapshot(true,settings.uploadEnabled,TikTokSettings.MAX_BYTES,accounts,
+            jobs(ws,null).stream().map(StoredJob::view).toList());
+    }
+
+    /**
+     * The reservation is committed before any draft-init request. Neither network errors
+     * nor a UI timeout trigger another upload. A digest is unique for that account.
+     */
+    public Job upload(UUID ws,UUID account,MultipartFile file,boolean consent) {
+        settings.require(true);
+        if (!consent) throw new ApiException(HttpStatus.BAD_REQUEST,"Cần xác nhận gửi bản nháp");
+        byte[] bytes=readVideo(file);
+        String name=safeName(file.getOriginalFilename());
+        String digest=sha256(bytes);
+        Reservation reservation=tx.execute(status -> {
+            StoredAccount row=lockedAccount(ws,account);
+            expireInflight(ws,account);
+            ensureNotSending(ws,account);
+            if (Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM tiktok_draft_jobs WHERE account_id=? AND state='NEEDS_REVIEW')
+                """,Boolean.class,account))) throw conflict("Có lượt gửi chưa đối soát; không gửi bản nháp mới");
+            if (Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM tiktok_draft_jobs WHERE account_id=? AND file_sha256=?)
+                """,Boolean.class,account,digest))) throw conflict("Video này đã có lịch sử gửi; kiểm tra trạng thái cũ");
+            Long count=db.queryForObject("""
+                SELECT count(*) FROM tiktok_draft_jobs WHERE account_id=? AND created_at>now()-interval '24 hours'
+                """,Long.class,account);
+            if (count==null || count>=5) throw conflict("Đã đạt giới hạn thử nghiệm 5 lượt gửi trong 24 giờ");
+            String token=usableToken(ws,row);
+            if (token==null) return null; // commits HOLD if token refresh failed
+            UUID job=UUID.randomUUID();
+            db.update("""
+                INSERT INTO tiktok_draft_jobs(id,workspace_id,account_id,file_name,file_sha256,file_size,state)
+                VALUES (?,?,?,?,?,?,'INITIALIZING')
+                """,job,ws,account,name,digest,bytes.length);
+            return new Reservation(job,token);
+        });
+        if (reservation==null) throw conflict("Kết nối TikTok không sẵn sàng; kiểm tra hoặc kết nối lại");
+        UUID job=reservation.id();
+        try {
+            TikTokApi.Init init=api.initialize(reservation.token(),bytes.length);
+            // Commit the remote receipt before sending bytes. Do not store the signed upload URL.
+            if (db.update("""
+                UPDATE tiktok_draft_jobs SET state='UPLOADING',publish_id=?,updated_at=now()
+                WHERE workspace_id=? AND id=? AND state='INITIALIZING'
+                """,init.publishId(),ws,job)!=1) throw new IllegalStateException("Receipt not committed");
+            api.upload(TikTokApi.uploadUri(init.uploadUrl()),bytes);
+            transition(ws,job,"UPLOADING","PROCESSING",null);
+        } catch (TikTokApi.ProviderError ex) {
+            if (ex.postingHold()) hold(ws,account,ex.code);
+            String current=one(ws,job).view().state();
+            if ("INITIALIZING".equals(current) && ex.definiteInitFailure())
+                transition(ws,job,current,"FAILED",ex.getMessage());
+            else if ("INITIALIZING".equals(current)||"UPLOADING".equals(current))
+                transition(ws,job,current,"NEEDS_REVIEW",ex.getMessage());
+        } catch (RuntimeException ex) {
+            // No raw exception, signed URL or token reaches the user or database.
+            String current=one(ws,job).view().state();
+            if ("INITIALIZING".equals(current)||"UPLOADING".equals(current))
+                transition(ws,job,current,"NEEDS_REVIEW","Chưa xác nhận kết quả gửi; không tự gửi lại");
+        }
+        return one(ws,job).view();
+    }
+
+    public Job check(UUID ws,UUID jobId) {
+        settings.require(false);
+        StoredJob stored=one(ws,jobId);
+        return tx.execute(status -> {
+            StoredAccount account=lockedAccount(ws,stored.view().accountId());
+            expireInflight(ws,account.id());
+            ensureNotSending(ws,account.id());
+            StoredJob current=one(ws,jobId);
+            if (!current.view().canCheck()) return current.view();
+            // Read-only provider operation limited to one status query per account per 3 seconds.
+            if (Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM tiktok_draft_jobs WHERE account_id=?
+                    AND last_checked_at>now()-interval '3 seconds')
+                """,Boolean.class,account.id()))) throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,"Chờ vài giây trước khi kiểm tra lại");
+            String token=usableToken(ws,account);
+            if (token==null) return current.view();
+            db.update("UPDATE tiktok_draft_jobs SET last_checked_at=now() WHERE workspace_id=? AND id=?",ws,jobId);
+            try {
+                TikTokApi.Status remote=api.status(token,current.publishId());
+                String next=TikTokApi.localState(remote.state());
+                String detail="FAILED".equals(next) ? remote.reason() :
+                    "NEEDS_REVIEW".equals(next) ? "Trạng thái TikTok chưa nhận diện; không gửi lại" : null;
+                // A late processing response must not regress an already delivered inbox draft.
+                if ("INBOX".equals(current.view().state()) && "PROCESSING".equals(next)) next="INBOX";
+                transition(ws,jobId,current.view().state(),next,detail);
+                if ("FAILED".equals(next) && ("auth_removed".equals(remote.reason()) ||
+                        "spam_risk_user_banned_from_posting".equals(remote.reason()))) hold(ws,account.id(),remote.reason());
+            } catch (TikTokApi.ProviderError ex) {
+                if (ex.postingHold()) hold(ws,account.id(),ex.code);
+                setDetail(ws,jobId,ex.getMessage()+"; không gửi lại");
+            } catch (RuntimeException ex) {
+                setDetail(ws,jobId,"Chưa đọc được trạng thái TikTok; không gửi lại");
+            }
+            return one(ws,jobId).view();
+        });
+    }
+
+    public Account disconnect(UUID ws,UUID accountId) {
+        settings.require(false);
+        return tx.execute(status -> {
+            StoredAccount row=lockedAccount(ws,accountId);
+            expireInflight(ws,accountId);
+            ensureNotSending(ws,accountId);
+            String detail=null;
+            if (!"DISCONNECTED".equals(row.state())) {
+                try {
+                    String token=usableToken(ws,row);
+                    if (token==null) {
+                        if (row.accessCipher()==null) throw new IllegalStateException();
+                        token=cipher().open(row.accessCipher(),ws,row.id(),settings.purpose("access"));
+                    }
+                    api.revoke(token);
+                } catch (RuntimeException ex) {
+                    // Local access must end even if remote revocation cannot be verified.
+                    detail="Đã xóa token tại SocialHub; hãy gỡ quyền ứng dụng trong TikTok";
+                }
+                db.update("""
+                    UPDATE tiktok_accounts SET state='DISCONNECTED',access_cipher=NULL,refresh_cipher=NULL,
+                      access_expires_at=NULL,refresh_expires_at=NULL,detail=?,updated_at=now()
+                    WHERE workspace_id=? AND id=?
+                    """,detail,ws,accountId);
+            }
+            return snapshot(ws).accounts().stream().filter(a->a.id().equals(accountId)).findFirst()
+                .orElseThrow(()->conflict("Không tìm thấy tài khoản"));
+        });
+    }
+
+    private StoredAccount lockedAccount(UUID ws,UUID id) {
+        return db.query("""
+            SELECT id,open_id,state,access_cipher,refresh_cipher,access_expires_at,refresh_expires_at
+            FROM tiktok_accounts WHERE workspace_id=? AND id=? AND client_key=? FOR UPDATE
+            """,(rs,n)->new StoredAccount(rs.getObject("id",UUID.class),rs.getString("open_id"),rs.getString("state"),
+                rs.getString("access_cipher"),rs.getString("refresh_cipher"),
+                rs.getObject("access_expires_at",OffsetDateTime.class),rs.getObject("refresh_expires_at",OffsetDateTime.class)),
+            ws,id,settings.clientKey).stream().findFirst().orElseThrow(()->conflict("Không tìm thấy tài khoản TikTok trong workspace"));
+    }
+
+    // Caller holds the account row lock; refresh-token rotation is persisted atomically.
+    private String usableToken(UUID ws,StoredAccount row) {
+        if (!"CONNECTED".equals(row.state())) return null;
+        try {
+            OffsetDateTime now=OffsetDateTime.now();
+            if (row.refreshExpires()==null || !row.refreshExpires().isAfter(now)) {
+                hold(ws,row.id(),"refresh_expired"); return null;
+            }
+            if (row.accessExpires()!=null && row.accessExpires().isAfter(now.plusMinutes(2)))
+                return cipher().open(row.accessCipher(),ws,row.id(),settings.purpose("access"));
+            String refresh=cipher().open(row.refreshCipher(),ws,row.id(),settings.purpose("refresh"));
+            TikTokApi.Tokens next=api.refresh(refresh);
+            if (!row.openId().equals(next.openId())) throw new IllegalStateException("TikTok identity mismatch");
+            writeTokens(ws,row.id(),next);
+            return next.access();
+        } catch (RuntimeException ex) {
+            hold(ws,row.id(),"refresh_or_credential_failed"); return null;
+        }
+    }
+    private DriveTokenCipher cipher() { return new DriveTokenCipher(settings.tokenKey); }
+    private void writeTokens(UUID ws,UUID id,TikTokApi.Tokens tokens) {
+        db.update("""
+            UPDATE tiktok_accounts SET access_cipher=?,refresh_cipher=?,access_expires_at=now()+make_interval(secs=>?),
+                refresh_expires_at=now()+make_interval(secs=>?),state='CONNECTED',detail=NULL,updated_at=now()
+            WHERE workspace_id=? AND id=? AND client_key=?
+            """,cipher().seal(tokens.access(),ws,id,settings.purpose("access")),
+            cipher().seal(tokens.refresh(),ws,id,settings.purpose("refresh")),
+            tokens.expires(),tokens.refreshExpires(),ws,id,settings.clientKey);
+    }
+    private void hold(UUID ws,UUID account,String detail) {
+        db.update("""
+            UPDATE tiktok_accounts SET state='HOLD',detail=?,posting_restricted=(posting_restricted OR ?='spam_risk_user_banned_from_posting'),updated_at=now()
+            WHERE workspace_id=? AND id=? AND state='CONNECTED' AND client_key=?
+            """,TikTokApi.safeCode(detail),TikTokApi.safeCode(detail),ws,account,settings.clientKey);
+    }
+    private void expireInflight(UUID ws,UUID account) {
+        db.update("""
+            UPDATE tiktok_draft_jobs SET state='NEEDS_REVIEW',detail='Lượt gửi bị gián đoạn; không gửi lại',updated_at=now()
+            WHERE workspace_id=? AND account_id=? AND state IN ('INITIALIZING','UPLOADING')
+              AND updated_at<now()-interval '10 minutes'
+            """,ws,account);
+    }
+    private void ensureNotSending(UUID ws,UUID account) {
+        if (Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM tiktok_draft_jobs WHERE workspace_id=? AND account_id=?
+                 AND state IN ('INITIALIZING','UPLOADING'))
+            """,Boolean.class,ws,account))) throw conflict("Tài khoản đang gửi một video; vui lòng chờ");
+    }
+    private List<StoredJob> jobs(UUID ws,UUID id) {
+        String sql="""
+            SELECT j.id,j.account_id,a.display_name,j.file_name,j.file_size,j.publish_id,j.detail,j.updated_at,
+                CASE WHEN j.state IN ('INITIALIZING','UPLOADING') AND j.updated_at<now()-interval '10 minutes'
+                  THEN 'NEEDS_REVIEW' ELSE j.state END AS state
+            FROM tiktok_draft_jobs j JOIN tiktok_accounts a ON a.id=j.account_id AND a.workspace_id=j.workspace_id
+            WHERE j.workspace_id=? AND a.client_key=?
+            """;
+        Object[] args=id==null ? new Object[]{ws,settings.clientKey} : new Object[]{ws,settings.clientKey,id};
+        return db.query(sql+(id==null?" ORDER BY j.created_at DESC LIMIT 100":" AND j.id=?"),(rs,n)->{
+            String state=rs.getString("state"), receipt=rs.getString("publish_id");
+            return new StoredJob(new Job(rs.getObject("id",UUID.class),rs.getObject("account_id",UUID.class),
+                rs.getString("display_name"),rs.getString("file_name"),rs.getLong("file_size"),state,
+                receipt!=null && List.of("PROCESSING","INBOX","NEEDS_REVIEW").contains(state),
+                rs.getString("detail"),rs.getObject("updated_at",OffsetDateTime.class)),receipt);
+        },args);
+    }
+    private StoredJob one(UUID ws,UUID job) {
+        return jobs(ws,job).stream().findFirst().orElseThrow(()->conflict("Không tìm thấy lượt gửi TikTok"));
+    }
+    private void transition(UUID ws,UUID job,String from,String to,String detail) {
+        db.update("""
+            UPDATE tiktok_draft_jobs SET state=?,detail=?,updated_at=now()
+            WHERE workspace_id=? AND id=? AND state=?
+            """,to,detail,ws,job,from);
+    }
+    private void setDetail(UUID ws,UUID job,String detail) {
+        db.update("UPDATE tiktok_draft_jobs SET detail=?,updated_at=now() WHERE workspace_id=? AND id=?",detail,ws,job);
+    }
+
+    static byte[] readVideo(MultipartFile file) {
+        if (file==null || file.getSize()<12 || file.getSize()>TikTokSettings.MAX_BYTES)
+            throw new ApiException(HttpStatus.BAD_REQUEST,"Chọn MP4 tối đa 20 MiB");
+        try {
+            byte[] content=file.getBytes();
+            if (!validMp4(content)) throw new ApiException(HttpStatus.BAD_REQUEST,"File không phải MP4 hợp lệ");
+            return content;
+        } catch (IOException ex) { throw new ApiException(HttpStatus.BAD_REQUEST,"Không đọc được video"); }
+    }
+    static boolean validMp4(byte[] bytes) {
+        return bytes.length>=12 && bytes.length<=TikTokSettings.MAX_BYTES
+            && bytes[4]=='f' && bytes[5]=='t' && bytes[6]=='y' && bytes[7]=='p';
+    }
+    static String safeName(String name) {
+        if(name==null || name.isBlank()) return "video.mp4";
+        String result=name.replace('\\','/'); result=result.substring(result.lastIndexOf('/')+1)
+            .replaceAll("[\\p{Cntrl}]","").strip();
+        return result.isEmpty() ? "video.mp4" : result.substring(0,Math.min(255,result.length()));
+    }
+    static String sha256(byte[] bytes) {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
+        catch (NoSuchAlgorithmException ex) { throw new IllegalStateException("SHA-256 unavailable"); }
+    }
+    private static ApiException conflict(String message) {
+        return new ApiException(HttpStatus.CONFLICT,message);
+    }
+}
