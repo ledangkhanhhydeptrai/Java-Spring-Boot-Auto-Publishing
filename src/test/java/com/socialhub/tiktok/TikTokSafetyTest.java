@@ -77,6 +77,25 @@ public final class TikTokSafetyTest {
         check("PROCESSING".equals(TikTokDraftService.checkedState(job,new TikTokApi.Status("PROCESSING_UPLOAD","unknown_error",32L))),"All bytes received allows processing");
         check("INBOX".equals(TikTokDraftService.checkedState(job,new TikTokApi.Status("SEND_TO_USER_INBOX","unknown_error",null))),"Provider inbox confirms receipt");
         check("FAILED".equals(TikTokDraftService.checkedState(job,new TikTokApi.Status("FAILED","file_format_check_failed",0L))),"Provider confirmed failure preserved");
+        check(!TikTokDraftService.canCloseExpired(job,partialUpload,true),"First observation alone does not close");
+        var zeroReviewed=new TikTokDraftService.Job(job.id(),job.accountId(),"test","test.mp4",32,"NEEDS_REVIEW",true,
+            TikTokDraftService.checkedDetail(job,partialUpload,"NEEDS_REVIEW"),null);
+        check(TikTokDraftService.canCloseExpired(zeroReviewed,partialUpload,true),"Old twice-confirmed zero-byte review can close locally");
+        check(!TikTokDraftService.canCloseExpired(zeroReviewed,partialUpload,false),"Young upload not closed");
+        check(!TikTokDraftService.canCloseExpired(zeroReviewed,new TikTokApi.Status("PROCESSING_UPLOAD","unknown_error",null),true),"Missing bytes never closes");
+        check(!TikTokDraftService.canCloseExpired(zeroReviewed,new TikTokApi.Status("PROCESSING_UPLOAD","unknown_error",1L),true),"Even one byte prevents closure");
+        check(!TikTokDraftService.canCloseExpired(zeroReviewed,new TikTokApi.Status("PROCESSING_DOWNLOAD","unknown_error",0L),true),"Wrong transport never closes");
+        check(!TikTokDraftService.canCloseExpired(zeroReviewed,new TikTokApi.Status("FAILED","internal",0L),true),"Provider failure remains provider failure");
+        var closed=new TikTokDraftService.Job(job.id(),job.accountId(),"test","test.mp4",32,"FAILED",true,TikTokDraftService.localExpiryDetail(32),null);
+        check(TikTokDraftService.locallyClosed(closed.state(),closed.detail()),"Local failure identifiable");
+        check(TikTokDraftService.canCloseExpired(closed,partialUpload,true),"Rechecking zero preserves local closure");
+        check("INBOX".equals(TikTokDraftService.checkedState(closed,new TikTokApi.Status("SEND_TO_USER_INBOX","unknown_error",null))),"Late delivery reconciled");
+        check("NEEDS_REVIEW".equals(TikTokDraftService.checkedState(closed,new TikTokApi.Status("PROCESSING_UPLOAD","unknown_error",1L))),"Late partial data restores review");
+        var active=new TikTokDraftService.Job(job.id(),job.accountId(),"test","test.mp4",32,"UPLOADING",false,null,null);
+        check(!TikTokDraftService.canCloseExpired(active,partialUpload,true),"Active upload never closed");
+        var delivered=new TikTokDraftService.Job(job.id(),job.accountId(),"test","test.mp4",32,"INBOX",true,null,null);
+        check(!TikTokDraftService.canCloseExpired(delivered,partialUpload,true),"Delivered inbox never closed");
+        check(TikTokDraftService.localExpiryDetail(20971520L).length()<=300,"Detail fits existing column");
         check("INBOX".equals(TikTokApi.localState("SEND_TO_USER_INBOX")),"Inbox must not equal posted");
         check("PUBLISHED".equals(TikTokApi.localState("PUBLISH_COMPLETE")),"Post complete recorded");
         check("NEEDS_REVIEW".equals(TikTokApi.localState("NEW_UNKNOWN_STATUS")),"Unknown status fails closed");

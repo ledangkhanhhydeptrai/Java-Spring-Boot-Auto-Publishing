@@ -22,6 +22,8 @@ import java.util.UUID;
 @Service
 public class TikTokDraftService {
     private static final Logger LOG=LoggerFactory.getLogger(TikTokDraftService.class);
+    // Distinguish a locally closed send from a provider-confirmed FAILED state.
+    private static final String LOCAL_EXPIRED="LOCAL_UPLOAD_EXPIRED_UNSENT: ";
     public record Account(UUID id,String displayName,String state,OffsetDateTime expiresAt,String detail) {}
     public record Job(UUID id,UUID accountId,String account,String fileName,long fileSize,String state,
                       boolean canCheck,String detail,OffsetDateTime updatedAt) {}
@@ -30,7 +32,7 @@ public class TikTokDraftService {
                                  OffsetDateTime accessExpires,OffsetDateTime refreshExpires) {
         @Override public String toString() { return "StoredAccount[redacted]"; }
     }
-    private record StoredJob(Job view,String publishId) {}
+    private record StoredJob(Job view,String publishId,boolean expiryAgeReached) {}
     private record Reservation(UUID id,String token) {
         @Override public String toString() { return "Reservation[redacted]"; }
     }
@@ -168,21 +170,48 @@ public class TikTokDraftService {
             db.update("UPDATE tiktok_draft_jobs SET last_checked_at=now() WHERE workspace_id=? AND id=?",ws,jobId);
             try {
                 TikTokApi.Status remote=api.status(token,current.publishId());
-                String next=checkedState(current.view(),remote);
-                String detail=checkedDetail(current.view(),remote,next);
+                boolean locallyExpired=canCloseExpired(current.view(),remote,current.expiryAgeReached());
+                String next=locallyExpired ? "FAILED" : checkedState(current.view(),remote);
+                String detail=locallyExpired ? localExpiryDetail(current.view().fileSize()) : checkedDetail(current.view(),remote,next);
+                if (locallyExpired && !locallyClosed(current.view().state(),current.view().detail()))
+                    LOG.info("[TIKTOK STATUS] jobId={} resolution=LOCAL_UPLOAD_EXPIRED_UNSENT providerState=PROCESSING_UPLOAD uploadedBytes=0",jobId);
                 LOG.info("[TIKTOK STATUS] jobId={} providerState={} uploadedBytes={} expectedBytes={} localState={}",
                     jobId,TikTokApi.safeCode(remote.state()),remote.uploadedBytes(),current.view().fileSize(),next);
                 transition(ws,jobId,current.view().state(),next,detail);
-                if ("FAILED".equals(next) && ("auth_removed".equals(remote.reason()) ||
+                if ("FAILED".equals(next) && !locallyExpired && ("auth_removed".equals(remote.reason()) ||
                         "spam_risk_user_banned_from_posting".equals(remote.reason()))) hold(ws,account.id(),remote.reason());
             } catch (TikTokApi.ProviderError ex) {
                 if (ex.postingHold()) hold(ws,account.id(),ex.code);
-                setDetail(ws,jobId,ex.getMessage()+"; không gửi lại");
+                if (locallyClosed(current.view().state(),current.view().detail()))
+                    LOG.warn("[TIKTOK STATUS] jobId={} localClosurePreserved=true http={} code={}",jobId,ex.status,ex.code);
+                else setDetail(ws,jobId,ex.getMessage()+"; không gửi lại");
             } catch (RuntimeException ex) {
-                setDetail(ws,jobId,"Chưa đọc được trạng thái TikTok; không gửi lại");
+                if (locallyClosed(current.view().state(),current.view().detail()))
+                    LOG.warn("[TIKTOK STATUS] jobId={} localClosurePreserved=true code=status_unavailable",jobId);
+                else setDetail(ws,jobId,"Chưa đọc được trạng thái TikTok; không gửi lại");
             }
             return one(ws,jobId).view();
         });
+    }
+
+    static boolean locallyClosed(String state,String detail) {
+        return "FAILED".equals(state) && detail!=null && detail.startsWith(LOCAL_EXPIRED);
+    }
+    static boolean canCloseExpired(Job current,TikTokApi.Status remote,boolean expiryAgeReached) {
+        // TikTok's signed FILE_UPLOAD URL is issued for one hour. Require a
+        // two-hour local job age, no active sender (checked under the account lock),
+        // a fresh successful status response and two explicit zero-byte observations.
+        // The manual status check, never a worker, may close the local send.
+        boolean previousZero="NEEDS_REVIEW".equals(current.state())
+            && current.detail()!=null && current.detail().startsWith("PROCESSING_UPLOAD: 0 / "+current.fileSize()+" byte;");
+        return expiryAgeReached && current.canCheck()
+            && (previousZero || locallyClosed(current.state(),current.detail()))
+            && "PROCESSING_UPLOAD".equals(remote.state())
+            && remote.uploadedBytes()!=null && remote.uploadedBytes().longValue()==0;
+    }
+    static String localExpiryDetail(long size) {
+        return LOCAL_EXPIRED+"TikTok vẫn PROCESSING_UPLOAD, 0 / "+size+
+            " byte; lượt gửi cũ hết hạn tại SocialHub, chưa có FAILED từ TikTok. Không gửi lại video này.";
     }
 
     static String checkedState(Job current,TikTokApi.Status remote) {
@@ -301,6 +330,7 @@ public class TikTokDraftService {
     private List<StoredJob> jobs(UUID ws,UUID id) {
         String sql="""
             SELECT j.id,j.account_id,a.display_name,j.file_name,j.file_size,j.publish_id,j.detail,j.updated_at,
+                (j.created_at <= now()-interval '2 hours') AS expiry_age_reached,
                 CASE WHEN j.state IN ('INITIALIZING','UPLOADING') AND j.updated_at<now()-interval '10 minutes'
                   THEN 'NEEDS_REVIEW' ELSE j.state END AS state
             FROM tiktok_draft_jobs j JOIN tiktok_accounts a ON a.id=j.account_id AND a.workspace_id=j.workspace_id
@@ -308,11 +338,11 @@ public class TikTokDraftService {
             """;
         Object[] args=id==null ? new Object[]{ws,settings.clientKey} : new Object[]{ws,settings.clientKey,id};
         return db.query(sql+(id==null?" ORDER BY j.created_at DESC LIMIT 100":" AND j.id=?"),(rs,n)->{
-            String state=rs.getString("state"), receipt=rs.getString("publish_id");
+            String state=rs.getString("state"), receipt=rs.getString("publish_id"), detail=rs.getString("detail");
             return new StoredJob(new Job(rs.getObject("id",UUID.class),rs.getObject("account_id",UUID.class),
                 rs.getString("display_name"),rs.getString("file_name"),rs.getLong("file_size"),state,
-                receipt!=null && List.of("PROCESSING","INBOX","NEEDS_REVIEW").contains(state),
-                rs.getString("detail"),rs.getObject("updated_at",OffsetDateTime.class)),receipt);
+                receipt!=null && (List.of("PROCESSING","INBOX","NEEDS_REVIEW").contains(state) || locallyClosed(state,detail)),
+                detail,rs.getObject("updated_at",OffsetDateTime.class)),receipt,rs.getBoolean("expiry_age_reached"));
         },args);
     }
     private StoredJob one(UUID ws,UUID job) {
