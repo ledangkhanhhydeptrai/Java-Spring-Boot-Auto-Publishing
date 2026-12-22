@@ -2,6 +2,8 @@ package com.socialhub.tiktok;
 
 import com.socialhub.media.drive.DriveTokenCipher;
 import org.springframework.http.HttpStatus;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -19,6 +21,7 @@ import java.util.UUID;
 
 @Service
 public class TikTokDraftService {
+    private static final Logger LOG=LoggerFactory.getLogger(TikTokDraftService.class);
     public record Account(UUID id,String displayName,String state,OffsetDateTime expiresAt,String detail) {}
     public record Job(UUID id,UUID accountId,String account,String fileName,long fileSize,String state,
                       boolean canCheck,String detail,OffsetDateTime updatedAt) {}
@@ -112,16 +115,22 @@ public class TikTokDraftService {
         });
         if (reservation==null) throw conflict("Kết nối TikTok không sẵn sàng; kiểm tra hoặc kết nối lại");
         UUID job=reservation.id();
+        String phase="INIT";
         try {
             TikTokApi.Init init=api.initialize(reservation.token(),bytes.length);
+            phase="PERSIST_RECEIPT";
             // Commit the remote receipt before sending bytes. Do not store the signed upload URL.
             if (db.update("""
                 UPDATE tiktok_draft_jobs SET state='UPLOADING',publish_id=?,updated_at=now()
                 WHERE workspace_id=? AND id=? AND state='INITIALIZING'
                 """,init.publishId(),ws,job)!=1) throw new IllegalStateException("Receipt not committed");
+            phase="PUT";
             api.upload(TikTokApi.uploadUri(init.uploadUrl()),bytes);
+            LOG.info("[TIKTOK UPLOAD] jobId={} phase=PUT_ACCEPTED bytes={}",job,bytes.length);
+            phase="STORE_ACCEPTED";
             transition(ws,job,"UPLOADING","PROCESSING",null);
         } catch (TikTokApi.ProviderError ex) {
+            LOG.warn("[TIKTOK UPLOAD] jobId={} phase={} http={} code={}",job,phase,ex.status,ex.code);
             if (ex.postingHold()) hold(ws,account,ex.code);
             String current=one(ws,job).view().state();
             if ("INITIALIZING".equals(current) && ex.definiteInitFailure())
@@ -129,10 +138,13 @@ public class TikTokDraftService {
             else if ("INITIALIZING".equals(current)||"UPLOADING".equals(current))
                 transition(ws,job,current,"NEEDS_REVIEW",ex.getMessage());
         } catch (RuntimeException ex) {
-            // No raw exception, signed URL or token reaches the user or database.
+            // No raw exception, signed URL or token reaches the log, user or database.
+            String code=ex instanceof TikTokApi.UploadFailure failure ? failure.code : "unexpected_local_failure";
+            LOG.warn("[TIKTOK UPLOAD] jobId={} phase={} code={}",job,phase,code);
             String current=one(ws,job).view().state();
             if ("INITIALIZING".equals(current)||"UPLOADING".equals(current))
-                transition(ws,job,current,"NEEDS_REVIEW","Chưa xác nhận kết quả gửi; không tự gửi lại");
+                transition(ws,job,current,"NEEDS_REVIEW",
+                    "Chưa xác nhận kết quả gửi ("+phase+": "+code+"); không tự gửi lại");
         }
         return one(ws,job).view();
     }
@@ -156,11 +168,10 @@ public class TikTokDraftService {
             db.update("UPDATE tiktok_draft_jobs SET last_checked_at=now() WHERE workspace_id=? AND id=?",ws,jobId);
             try {
                 TikTokApi.Status remote=api.status(token,current.publishId());
-                String next=TikTokApi.localState(remote.state());
-                String detail="FAILED".equals(next) ? remote.reason() :
-                    "NEEDS_REVIEW".equals(next) ? "Trạng thái TikTok chưa nhận diện; không gửi lại" : null;
-                // A late processing response must not regress an already delivered inbox draft.
-                if ("INBOX".equals(current.view().state()) && "PROCESSING".equals(next)) next="INBOX";
+                String next=checkedState(current.view(),remote);
+                String detail=checkedDetail(current.view(),remote,next);
+                LOG.info("[TIKTOK STATUS] jobId={} providerState={} uploadedBytes={} expectedBytes={} localState={}",
+                    jobId,TikTokApi.safeCode(remote.state()),remote.uploadedBytes(),current.view().fileSize(),next);
                 transition(ws,jobId,current.view().state(),next,detail);
                 if ("FAILED".equals(next) && ("auth_removed".equals(remote.reason()) ||
                         "spam_risk_user_banned_from_posting".equals(remote.reason()))) hold(ws,account.id(),remote.reason());
@@ -172,6 +183,31 @@ public class TikTokDraftService {
             }
             return one(ws,jobId).view();
         });
+    }
+
+    static String checkedState(Job current,TikTokApi.Status remote) {
+        String next=TikTokApi.localState(remote.state());
+        if ("INBOX".equals(current.state()) && "PROCESSING".equals(next)) return "INBOX";
+        if ("PROCESSING".equals(next)) {
+            // FILE_UPLOAD is the only supported transfer mode. Incomplete or unreported
+            // bytes are not proof of delivery; keep the account's review guard in effect.
+            Long received=remote.uploadedBytes();
+            if (!"PROCESSING_UPLOAD".equals(remote.state()) || received==null ||
+                    received.longValue()!=current.fileSize()) return "NEEDS_REVIEW";
+        }
+        return next;
+    }
+    static String checkedDetail(Job current,TikTokApi.Status remote,String next) {
+        if ("FAILED".equals(next)) return remote.reason();
+        if ("INBOX".equals(next) || "PUBLISHED".equals(next)) return null;
+        if ("PROCESSING_UPLOAD".equals(remote.state())) {
+            Long received=remote.uploadedBytes();
+            String amount=received==null || received.longValue()>current.fileSize()
+                ? "chưa xác nhận" : Long.toString(received);
+            return "PROCESSING_UPLOAD: "+amount+" / "+current.fileSize()+" byte; "
+                + ("NEEDS_REVIEW".equals(next) ? "chưa đủ bằng chứng; không gửi lại" : "chờ TikTok xử lý");
+        }
+        return "Trạng thái TikTok chưa nhận diện hoặc không đúng chế độ truyền; không gửi lại";
     }
 
     public Account disconnect(UUID ws,UUID accountId) {

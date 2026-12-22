@@ -5,11 +5,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.UnknownHostException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import javax.net.ssl.SSLException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
@@ -36,7 +40,14 @@ final class TikTokApi {
     record Init(String publishId, String uploadUrl) {
         @Override public String toString() { return "Init[redacted]"; }
     }
-    record Status(String state, String reason) {}
+    record Status(String state, String reason, Long uploadedBytes) {}
+    static final class UploadFailure extends RuntimeException {
+        final String code;
+        UploadFailure(String code) {
+            super("TikTok upload: " + safeCode(code));
+            this.code = safeCode(code);
+        }
+    }
     static final class ProviderError extends RuntimeException {
         final int status;
         final String code;
@@ -99,23 +110,56 @@ final class TikTokApi {
         return new Init(required(reply,"publish_id",64),reply.path("upload_url").asText(""));
     }
     static URI uploadUri(String value) {
-        URI uri = URI.create(value);
+        final URI uri;
+        try { uri = URI.create(value); }
+        catch (RuntimeException ex) { throw new UploadFailure("invalid_upload_uri"); }
         if (!TikTokSettings.https(uri) || !"open-upload.tiktokapis.com".equalsIgnoreCase(uri.getHost()))
-            throw new IllegalStateException("Invalid TikTok upload endpoint");
+            throw new UploadFailure("unapproved_upload_endpoint");
         return uri;
     }
-    void upload(URI uri, byte[] bytes) {
+    static HttpRequest uploadRequest(URI uri, byte[] bytes) {
         uploadUri(uri.toString());
-        HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(75))
+        // The media transfer guide specifies a binary PUT with Content-Length.
+        // BodyPublishers.ofByteArray supplies that length; do not set restricted headers.
+        return HttpRequest.newBuilder(uri).version(HttpClient.Version.HTTP_1_1)
+            .timeout(Duration.ofSeconds(75))
             .header("Content-Type","video/mp4")
             .header("Content-Range","bytes 0-"+(bytes.length-1)+"/"+bytes.length)
             .PUT(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
-        HttpResponse<String> reply = send(request);
+    }
+    void upload(URI uri, byte[] bytes) {
+        HttpRequest request = uploadRequest(uri,bytes);
+        final HttpResponse<Void> reply;
+        try {
+            reply = http.send(request,HttpResponse.BodyHandlers.discarding());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new UploadFailure("upload_interrupted");
+        } catch (IOException ex) {
+            throw new UploadFailure(uploadTransportCode(ex));
+        }
         if (reply.statusCode()!=201) throw new ProviderError(reply.statusCode(),"upload_not_confirmed");
+    }
+    static String uploadTransportCode(IOException ex) {
+        // Inspect causes, never log exception messages: they may include signed URLs.
+        Throwable cause=ex;
+        for (int i=0; cause!=null && i<8; i++,cause=cause.getCause()) {
+            if (cause instanceof UnknownHostException || cause instanceof java.nio.channels.UnresolvedAddressException)
+                return "upload_dns_failure";
+            if (cause instanceof SSLException) return "upload_tls_failure";
+            if (cause instanceof HttpTimeoutException) return "upload_timeout";
+        }
+        if (ex instanceof ConnectException) return "upload_connect_failure";
+        return "upload_io_failure";
     }
     Status status(String token,String publishId) {
         JsonNode node=api("/v2/post/publish/status/fetch/",token,Map.of("publish_id",publishId));
-        return new Status(required(node,"status",64),safeCode(node.path("fail_reason").asText("")));
+        return new Status(required(node,"status",64),safeCode(node.path("fail_reason").asText("")),uploadedBytes(node));
+    }
+    static Long uploadedBytes(JsonNode node) {
+        JsonNode value=node.path("uploaded_bytes");
+        return value.isIntegralNumber() && value.canConvertToLong() && value.longValue()>=0
+            ? value.longValue() : null;
     }
     static String localState(String provider) {
         return switch (provider) {
