@@ -3,6 +3,8 @@ package com.socialhub.tiktok;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Component;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.ConnectException;
@@ -19,11 +21,13 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 @Component
 final class TikTokApi {
+    private static final Logger LOG=LoggerFactory.getLogger(TikTokApi.class);
     static final String SCOPE = "user.info.basic,video.upload";
     private static final String BASE = "https://open.tiktokapis.com";
     private final TikTokSettings settings;
@@ -112,10 +116,35 @@ final class TikTokApi {
     static URI uploadUri(String value) {
         final URI uri;
         try { uri = URI.create(value); }
-        catch (RuntimeException ex) { throw new UploadFailure("invalid_upload_uri"); }
-        if (!TikTokSettings.https(uri) || !"open-upload.tiktokapis.com".equalsIgnoreCase(uri.getHost()))
+        catch (RuntimeException ex) {
+            LOG.warn("[TIKTOK UPLOAD] endpointValidation=invalid_uri");
+            throw new UploadFailure("invalid_upload_uri");
+        }
+        if (!approvedUploadUri(uri)) {
+            // Never log the full URI, its path, query, userinfo or any signature.
+            LOG.warn("[TIKTOK UPLOAD] endpointValidation=rejected endpointHost={} endpointPort={} https={} userInfoPresent={} fragmentPresent={}",
+                safeUploadHost(uri.getHost()),uri.getPort(),"https".equalsIgnoreCase(uri.getScheme()),
+                uri.getRawUserInfo()!=null,uri.getRawFragment()!=null);
             throw new UploadFailure("unapproved_upload_endpoint");
+        }
         return uri;
+    }
+    static String safeUploadHost(String host) {
+        if (host==null || host.length()>253 ||
+                !host.matches("[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:[.][a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*"))
+            return "invalid";
+        return host.toLowerCase(Locale.ROOT);
+    }
+    static boolean approvedUploadUri(URI uri) {
+        // The only source of this URL is the authenticated TikTok init response.
+        // Preserve its signed URL verbatim; allow provider DNS subdomains and HTTPS only.
+        String host=safeUploadHost(uri.getHost());
+        return "https".equalsIgnoreCase(uri.getScheme())
+            && host.endsWith(".tiktokapis.com")
+            && (uri.getPort()==-1 || uri.getPort()==443)
+            && uri.getRawUserInfo()==null && uri.getRawFragment()==null
+            && (host.equalsIgnoreCase(uri.getRawAuthority()) ||
+                (host+":443").equalsIgnoreCase(uri.getRawAuthority()));
     }
     static HttpRequest uploadRequest(URI uri, byte[] bytes) {
         uploadUri(uri.toString());
@@ -129,6 +158,8 @@ final class TikTokApi {
     }
     void upload(URI uri, byte[] bytes) {
         HttpRequest request = uploadRequest(uri,bytes);
+        LOG.info("[TIKTOK UPLOAD] endpointValidation=accepted endpointHost={} endpointPort={}",
+            safeUploadHost(uri.getHost()),uri.getPort());
         final HttpResponse<Void> reply;
         try {
             reply = http.send(request,HttpResponse.BodyHandlers.discarding());

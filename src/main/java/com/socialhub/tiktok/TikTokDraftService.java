@@ -24,6 +24,7 @@ public class TikTokDraftService {
     private static final Logger LOG=LoggerFactory.getLogger(TikTokDraftService.class);
     // Distinguish a locally closed send from a provider-confirmed FAILED state.
     private static final String LOCAL_EXPIRED="LOCAL_UPLOAD_EXPIRED_UNSENT: ";
+    private static final String LOCAL_PRECHECK="LOCAL_UPLOAD_PRECHECK_REJECTED: ";
     public record Account(UUID id,String displayName,String state,OffsetDateTime expiresAt,String detail) {}
     public record Job(UUID id,UUID accountId,String account,String fileName,long fileSize,String state,
                       boolean canCheck,String detail,OffsetDateTime updatedAt) {}
@@ -170,24 +171,30 @@ public class TikTokDraftService {
             db.update("UPDATE tiktok_draft_jobs SET last_checked_at=now() WHERE workspace_id=? AND id=?",ws,jobId);
             try {
                 TikTokApi.Status remote=api.status(token,current.publishId());
-                boolean locallyExpired=canCloseExpired(current.view(),remote,current.expiryAgeReached());
-                String next=locallyExpired ? "FAILED" : checkedState(current.view(),remote);
-                String detail=locallyExpired ? localExpiryDetail(current.view().fileSize()) : checkedDetail(current.view(),remote,next);
-                if (locallyExpired && !locallyClosed(current.view().state(),current.view().detail()))
-                    LOG.info("[TIKTOK STATUS] jobId={} resolution=LOCAL_UPLOAD_EXPIRED_UNSENT providerState=PROCESSING_UPLOAD uploadedBytes=0",jobId);
+                boolean precheckRejected=canClosePrecheck(current.view(),remote);
+                boolean locallyExpired=!precheckRejected && canCloseExpired(current.view(),remote,current.expiryAgeReached());
+                boolean localClosed=precheckRejected || locallyExpired;
+                String next=localClosed ? "FAILED" : checkedState(current.view(),remote);
+                String detail=precheckRejected ? localPrecheckDetail(current.view().fileSize())
+                    : locallyExpired ? localExpiryDetail(current.view().fileSize()) : checkedDetail(current.view(),remote,next);
+                if (hasPrecheckProof(current.view()) && "PROCESSING_UPLOAD".equals(remote.state())
+                        && remote.uploadedBytes()==null) detail=current.view().detail();
+                if (localClosed && !locallyClosed(current.view().state(),current.view().detail()))
+                    LOG.info("[TIKTOK STATUS] jobId={} resolution={} providerState=PROCESSING_UPLOAD uploadedBytes=0",
+                        jobId,precheckRejected ? "LOCAL_UPLOAD_PRECHECK_REJECTED" : "LOCAL_UPLOAD_EXPIRED_UNSENT");
                 LOG.info("[TIKTOK STATUS] jobId={} providerState={} uploadedBytes={} expectedBytes={} localState={}",
                     jobId,TikTokApi.safeCode(remote.state()),remote.uploadedBytes(),current.view().fileSize(),next);
                 transition(ws,jobId,current.view().state(),next,detail);
-                if ("FAILED".equals(next) && !locallyExpired && ("auth_removed".equals(remote.reason()) ||
+                if ("FAILED".equals(next) && !localClosed && ("auth_removed".equals(remote.reason()) ||
                         "spam_risk_user_banned_from_posting".equals(remote.reason()))) hold(ws,account.id(),remote.reason());
             } catch (TikTokApi.ProviderError ex) {
                 if (ex.postingHold()) hold(ws,account.id(),ex.code);
-                if (locallyClosed(current.view().state(),current.view().detail()))
-                    LOG.warn("[TIKTOK STATUS] jobId={} localClosurePreserved=true http={} code={}",jobId,ex.status,ex.code);
+                if (locallyClosed(current.view().state(),current.view().detail()) || hasPrecheckProof(current.view()))
+                    LOG.warn("[TIKTOK STATUS] jobId={} localEvidencePreserved=true http={} code={}",jobId,ex.status,ex.code);
                 else setDetail(ws,jobId,ex.getMessage()+"; không gửi lại");
             } catch (RuntimeException ex) {
-                if (locallyClosed(current.view().state(),current.view().detail()))
-                    LOG.warn("[TIKTOK STATUS] jobId={} localClosurePreserved=true code=status_unavailable",jobId);
+                if (locallyClosed(current.view().state(),current.view().detail()) || hasPrecheckProof(current.view()))
+                    LOG.warn("[TIKTOK STATUS] jobId={} localEvidencePreserved=true code=status_unavailable",jobId);
                 else setDetail(ws,jobId,"Chưa đọc được trạng thái TikTok; không gửi lại");
             }
             return one(ws,jobId).view();
@@ -195,7 +202,28 @@ public class TikTokDraftService {
     }
 
     static boolean locallyClosed(String state,String detail) {
-        return "FAILED".equals(state) && detail!=null && detail.startsWith(LOCAL_EXPIRED);
+        return "FAILED".equals(state) && detail!=null
+            && (detail.startsWith(LOCAL_EXPIRED) || detail.startsWith(LOCAL_PRECHECK));
+    }
+    static boolean hasPrecheckProof(Job current) {
+        // These exact legacy messages are generated only when local URI validation
+        // rejects a signed endpoint before HttpClient.send; never match timeout/HTTP errors.
+        return "NEEDS_REVIEW".equals(current.state()) &&
+            ("Chưa xác nhận kết quả gửi (PUT: unapproved_upload_endpoint); không tự gửi lại".equals(current.detail())
+            || "Chưa xác nhận kết quả gửi (PUT: invalid_upload_uri); không tự gửi lại".equals(current.detail()));
+    }
+    static boolean canClosePrecheck(Job current,TikTokApi.Status remote) {
+        boolean alreadyClosed="FAILED".equals(current.state()) && current.detail()!=null
+            && current.detail().startsWith(LOCAL_PRECHECK);
+        // The caller holds the account lock, excludes active senders and has fetched
+        // a fresh status for the stored receipt. Still not a provider FAILED result.
+        return current.canCheck() && (hasPrecheckProof(current) || alreadyClosed)
+            && "PROCESSING_UPLOAD".equals(remote.state())
+            && remote.uploadedBytes()!=null && remote.uploadedBytes().longValue()==0;
+    }
+    static String localPrecheckDetail(long size) {
+        return LOCAL_PRECHECK+"Backend đã chặn URL trước PUT; TikTok vẫn PROCESSING_UPLOAD, 0 / "+size+
+            " byte. Đóng lượt gửi cục bộ, chưa có FAILED từ TikTok. Không gửi lại video này.";
     }
     static boolean canCloseExpired(Job current,TikTokApi.Status remote,boolean expiryAgeReached) {
         // TikTok's signed FILE_UPLOAD URL is issued for one hour. Require a
@@ -205,7 +233,7 @@ public class TikTokDraftService {
         boolean previousZero="NEEDS_REVIEW".equals(current.state())
             && current.detail()!=null && current.detail().startsWith("PROCESSING_UPLOAD: 0 / "+current.fileSize()+" byte;");
         return expiryAgeReached && current.canCheck()
-            && (previousZero || locallyClosed(current.state(),current.detail()))
+            && (previousZero || ("FAILED".equals(current.state()) && current.detail()!=null && current.detail().startsWith(LOCAL_EXPIRED)))
             && "PROCESSING_UPLOAD".equals(remote.state())
             && remote.uploadedBytes()!=null && remote.uploadedBytes().longValue()==0;
     }

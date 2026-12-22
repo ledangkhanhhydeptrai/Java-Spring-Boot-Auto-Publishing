@@ -58,6 +58,23 @@ public final class TikTokSafetyTest {
         rejects(()->TikTokApi.uploadUri("https://open-upload.tiktokapis.com.evil.test/v"),"Reject impostor upload host");
         rejects(()->TikTokApi.uploadUri("http://open-upload.tiktokapis.com/v"),"Reject insecure upload");
         rejects(()->TikTokApi.uploadUri("https://open-upload.tiktokapis.com@evil.test/v"),"Reject URL credentials");
+        check(TikTokApi.approvedUploadUri(java.net.URI.create("https://upload.us.tiktokapis.com/video/?x=y")),"Allow regional provider subdomain");
+        check(TikTokApi.approvedUploadUri(java.net.URI.create("https://open-upload.tiktokapis.com:443/video/?x=y")),"Allow explicit standard HTTPS port");
+        check(TikTokApi.approvedUploadUri(java.net.URI.create("https://OPEN-UPLOAD.TIKTOKAPIS.COM/video/")),"Case-insensitive DNS");
+        rejects(()->TikTokApi.uploadUri("https://eviltiktokapis.com/video/"),"Reject suffix lookalike");
+        rejects(()->TikTokApi.uploadUri("https://tiktokapis.com/video/"),"Reject bare apex");
+        rejects(()->TikTokApi.uploadUri("https://open-upload.tiktokapis.com:444/video/"),"Reject nonstandard port");
+        rejects(()->TikTokApi.uploadUri("https://open-upload.tiktokapis.com:/video/"),"Reject ambiguous authority");
+        rejects(()->TikTokApi.uploadUri("https://user:password@open-upload.tiktokapis.com/video/"),"Reject userinfo on valid host");
+        rejects(()->TikTokApi.uploadUri("https://open-upload.tiktokapis.com/video/#fragment"),"Reject fragment");
+        rejects(()->TikTokApi.uploadUri("https://127.0.0.1/video/"),"Reject IP");
+        rejects(()->TikTokApi.uploadUri("https://localhost/video/"),"Reject localhost");
+        rejects(()->TikTokApi.uploadUri("https://open-upload.tiktokapis.com./video/"),"Reject noncanonical trailing dot");
+        rejects(()->TikTokApi.uploadUri("https://open-upload.tiktokapis.com%40evil.test/video/"),"Reject encoded authority");
+        check("invalid".equals(TikTokApi.safeUploadHost("bad\nhost")),"Unsafe log host replaced");
+        check("upload_id=x%2Fy&upload_token=a%2Bb%3D".equals(TikTokApi.uploadRequest(
+            java.net.URI.create("https://upload.us.tiktokapis.com:443/video/?upload_id=x%2Fy&upload_token=a%2Bb%3D"),
+            new byte[32]).uri().getRawQuery()),"Signed raw query preserved");
         var request=TikTokApi.uploadRequest(java.net.URI.create("https://open-upload.tiktokapis.com/video/?x=y"),new byte[32]);
         check(request.version().orElseThrow()==java.net.http.HttpClient.Version.HTTP_1_1,"Upload uses HTTP/1.1");
         check("PUT".equals(request.method()),"Upload uses PUT");
@@ -96,6 +113,28 @@ public final class TikTokSafetyTest {
         var delivered=new TikTokDraftService.Job(job.id(),job.accountId(),"test","test.mp4",32,"INBOX",true,null,null);
         check(!TikTokDraftService.canCloseExpired(delivered,partialUpload,true),"Delivered inbox never closed");
         check(TikTokDraftService.localExpiryDetail(20971520L).length()<=300,"Detail fits existing column");
+        var precheck=new TikTokDraftService.Job(job.id(),job.accountId(),"test","test.mp4",32,"NEEDS_REVIEW",true,
+            "Chưa xác nhận kết quả gửi (PUT: unapproved_upload_endpoint); không tự gửi lại",null);
+        check(TikTokDraftService.canClosePrecheck(precheck,partialUpload),"Proven pre-send rejection and fresh zero close locally");
+        check(!TikTokDraftService.canClosePrecheck(precheck,new TikTokApi.Status("PROCESSING_UPLOAD","unknown_error",null)),"No byte count is not proof");
+        check(!TikTokDraftService.canClosePrecheck(precheck,new TikTokApi.Status("PROCESSING_UPLOAD","unknown_error",1L)),"Positive bytes prevent closure");
+        check(!TikTokDraftService.canClosePrecheck(precheck,new TikTokApi.Status("PROCESSING_DOWNLOAD","unknown_error",0L)),"Wrong provider state prevents closure");
+        check(!TikTokDraftService.canClosePrecheck(precheck,new TikTokApi.Status("FAILED","internal",0L)),"Remote failure must remain provider failure");
+        check(!TikTokDraftService.canClosePrecheck(job,partialUpload),"Generic unknown result cannot close");
+        var timeout=new TikTokDraftService.Job(job.id(),job.accountId(),"test","test.mp4",32,"NEEDS_REVIEW",true,
+            "Chưa xác nhận kết quả gửi (PUT: upload_timeout); không tự gửi lại",null);
+        check(!TikTokDraftService.canClosePrecheck(timeout,partialUpload),"Transport timeout remains uncertain");
+        check(!TikTokDraftService.canClosePrecheck(active,partialUpload),"Active sender cannot close");
+        var noReceipt=new TikTokDraftService.Job(job.id(),job.accountId(),"test","test.mp4",32,"NEEDS_REVIEW",false,precheck.detail(),null);
+        check(!TikTokDraftService.canClosePrecheck(noReceipt,partialUpload),"No receipt cannot close");
+        var precheckClosed=new TikTokDraftService.Job(job.id(),job.accountId(),"test","test.mp4",32,"FAILED",true,
+            TikTokDraftService.localPrecheckDetail(32),null);
+        check(TikTokDraftService.locallyClosed(precheckClosed.state(),precheckClosed.detail()),"Precheck closure remains recheckable");
+        check(TikTokDraftService.canClosePrecheck(precheckClosed,partialUpload),"Fresh zero preserves precheck closure without expiry wait");
+        check(!TikTokDraftService.canCloseExpired(precheckClosed,partialUpload,true),"Do not confuse local closure markers");
+        check(!TikTokDraftService.canClosePrecheck(precheckClosed,new TikTokApi.Status("PROCESSING_UPLOAD","unknown_error",1L)),"Late bytes must reconcile");
+        check("INBOX".equals(TikTokDraftService.checkedState(precheckClosed,new TikTokApi.Status("SEND_TO_USER_INBOX","unknown_error",null))),"Late inbox reconciles");
+        check(TikTokDraftService.localPrecheckDetail(20971520L).length()<=300,"Local precheck detail fits existing column");
         check("INBOX".equals(TikTokApi.localState("SEND_TO_USER_INBOX")),"Inbox must not equal posted");
         check("PUBLISHED".equals(TikTokApi.localState("PUBLISH_COMPLETE")),"Post complete recorded");
         check("NEEDS_REVIEW".equals(TikTokApi.localState("NEW_UNKNOWN_STATUS")),"Unknown status fails closed");
