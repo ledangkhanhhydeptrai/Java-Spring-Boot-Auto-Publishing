@@ -40,11 +40,12 @@ public class CompanySheetAuditService {
         while (gidMatch.find()) if (!gid.equals(gidMatch.group(1))) throw bad("URL chứa nhiều gid khác nhau");
         int start = request.startRow() == null ? 2 : request.startRow();
         if (start < 2) throw bad("startRow phải từ 2 trở lên");
-        String tab = sheets.tabNameForGid(workspace, url, gid);
+        var tabGrid = sheets.tabGridForGid(workspace, url, gid);
+        String tab = tabGrid.tabName();
         // Current preview contract accepts quoted tab names without apostrophes/newlines.
         if (tab == null || tab.isBlank() || tab.length() > 80 || tab.contains("'") || tab.contains("\r") || tab.contains("\n"))
             throw bad("Tên tab chưa được hỗ trợ bởi Google Sheets reader hiện tại");
-        var bounds = sheets.gridBounds(workspace, url, tab, gid);
+        var bounds = tabGrid.bounds();
         if (bounds.columnCount() < CompanySheetRows.COLUMN_COUNT) throw bad("Sheet phải có đủ A:Y");
         String prefix = "'" + tab + "'!";
         var header = sheets.preview(workspace, new GoogleSheetsDto.PreviewRequest(url, prefix + "A1:Y1"));

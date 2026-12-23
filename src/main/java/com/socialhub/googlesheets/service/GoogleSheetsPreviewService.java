@@ -17,11 +17,14 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import com.socialhub.googlesheets.service.GoogleSheetsReadGuard.Operation;
+import com.socialhub.googlesheets.service.GoogleSheetsReadGuard.Quota;
 
 @Service
 public class GoogleSheetsPreviewService {
@@ -45,10 +48,13 @@ public class GoogleSheetsPreviewService {
             .build();
     private final ObjectMapper mapper;
     private final WorkspaceGoogleIdentityService identities;
+    private final GoogleSheetsReadGuard readGuard;
 
-    public GoogleSheetsPreviewService(ObjectMapper mapper, WorkspaceGoogleIdentityService identities) {
+    public GoogleSheetsPreviewService(ObjectMapper mapper, WorkspaceGoogleIdentityService identities,
+                                      GoogleSheetsReadGuard readGuard) {
         this.mapper = mapper;
         this.identities = identities;
+        this.readGuard = readGuard;
     }
 
     public GoogleSheetsDto.Preview preview(UUID workspace, GoogleSheetsDto.PreviewRequest request) {
@@ -63,22 +69,20 @@ public class GoogleSheetsPreviewService {
     /** Internal company mapping reader. Intentionally excludes column D (credentials).
      * One complete A:C snapshot; a truncated response must never authorize an account. */
     public List<List<String>> companyAccountSettings(UUID workspace, String url) {
-        return companyValues(workspace,url,"'Cài đặt'!A:C",3);
+        return companyValues(workspace,url,"'Cài đặt'!A:C",3,Operation.ACCOUNT_SETTINGS);
     }
     /** Approval-only snapshot to avoid traversing thousands of unused grid rows. */
     public List<List<String>> companyApprovalColumn(UUID workspace,String url,String tab) {
         if(tab==null || tab.isBlank() || tab.length()>80 || tab.contains("'") || tab.contains("\r") || tab.contains("\n"))
             throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid company tab");
-        return companyValues(workspace,url,"'"+tab+"'!G:G",1);
+        return companyValues(workspace,url,"'"+tab+"'!G:G",1,Operation.APPROVAL_COLUMN);
     }
-    private List<List<String>> companyValues(UUID workspace,String url,String range,int columns) {
+    private List<List<String>> companyValues(UUID workspace,String url,String range,int columns,Operation operation) {
         String id=spreadsheetId(url);
         String endpoint="https://sheets.googleapis.com/v4/spreadsheets/"+id+"/values/"
                 +encode(range)+"?valueRenderOption=FORMATTED_VALUE&majorDimension=ROWS";
         try {
-            var request=HttpRequest.newBuilder(URI.create(endpoint)).timeout(Duration.ofSeconds(30))
-                    .header("Authorization","Bearer "+readToken(workspace)).header("Accept","application/json").GET().build();
-            var response=http.send(request,info->boundedCompanyBody(8*1024*1024));
+            var response=sendRead(workspace,endpoint,info->boundedCompanyBody(8*1024*1024),operation);
             {
                 if(response.statusCode()==401 || response.statusCode()==403)
                     throw new ApiException(HttpStatus.FORBIDDEN,"Không có quyền đọc tab Cài đặt");
@@ -153,18 +157,12 @@ public class GoogleSheetsPreviewService {
                             : "Direct import scan supports at most 500 rows and columns A..M per request");
         }
 
-        String token = readToken(workspace);
-
         String endpoint = "https://sheets.googleapis.com/v4/spreadsheets/"
                 + spreadsheetId + "/values/" + encode(range)
                 + "?valueRenderOption=FORMATTED_VALUE&majorDimension=ROWS";
         try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(endpoint))
-                    .timeout(Duration.ofSeconds(30))
-                    .header("Authorization", "Bearer " + token)
-                    .header("Accept", "application/json")
-                    .GET().build();
-            HttpResponse<String> response = http.send(req, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = sendRead(workspace, endpoint,
+                    HttpResponse.BodyHandlers.ofString(), Operation.VALUES);
             if (response.statusCode() == 403) {
                 throw new ApiException(HttpStatus.FORBIDDEN,
                         "Google Sheets denied access; share this Sheet with the Service Account as Viewer and enable Sheets API");
@@ -178,8 +176,7 @@ public class GoogleSheetsPreviewService {
                         "Invalid Google Sheets range/tab; verify the tab name and A1 notation");
             }
             if (response.statusCode() == 429 || response.statusCode() >= 500) {
-                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
-                        "Google Sheets API temporarily unavailable or rate limited");
+                throw upstreamUnavailable(response.statusCode());
             }
             if (response.statusCode() != 200) {
                 throw new ApiException(HttpStatus.BAD_GATEWAY,
@@ -209,13 +206,7 @@ public class GoogleSheetsPreviewService {
      * Resolve the exact URL gid, never the first tab by default. Read-only metadata request.
      */
     public String tabNameForGid(UUID workspace, String url, String gid) {
-        if (gid == null || !gid.matches("[0-9]{1,10}")) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
-        }
-        long numeric = Long.parseLong(gid);
-        if (numeric > Integer.MAX_VALUE || !Long.toString(numeric).equals(gid)) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
-        }
+        long numeric = checkedGid(gid);
         return exactTab(readMetadata(workspace, url), numeric);
     }
 
@@ -228,6 +219,27 @@ public class GoogleSheetsPreviewService {
     }
 
     public record GridBounds(int rowCount, int columnCount) {}
+    public record TabGrid(String tabName, GridBounds bounds) {}
+
+    /** One fresh API snapshot for both the exact gid and grid bounds; no authorization cache. */
+    public TabGrid tabGridForGid(UUID workspace, String url, String gid) {
+        long numeric = checkedGid(gid);
+        return tabGrid(readMetadata(workspace, url), numeric);
+    }
+
+    static TabGrid tabGrid(JsonNode metadata, long gid) {
+        String tab = exactTab(metadata, gid);
+        return new TabGrid(tab, boundsFromMetadata(metadata, tab));
+    }
+
+    private static long checkedGid(String gid) {
+        if (gid == null || !gid.matches("[0-9]{1,10}"))
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
+        long numeric = Long.parseLong(gid);
+        if (numeric > Integer.MAX_VALUE || !Long.toString(numeric).equals(gid))
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Gid của tab Google Sheets không hợp lệ.");
+        return numeric;
+    }
 
     /** Read actual grid dimensions so direct import can scan sparse rows safely. */
     public GridBounds gridBounds(UUID workspace, String url, String tab, String gid) {
@@ -240,6 +252,10 @@ public class GoogleSheetsPreviewService {
                     || !tab.equals(exactTab(metadata, numeric)))
                 throw new ApiException(HttpStatus.BAD_REQUEST, "URL gid and selected tab differ");
         }
+        return boundsFromMetadata(metadata, tab);
+    }
+
+    private static GridBounds boundsFromMetadata(JsonNode metadata, String tab) {
         GridBounds found = null;
         for (JsonNode sheet : metadata.path("sheets")) {
             JsonNode props = sheet.path("properties");
@@ -259,17 +275,13 @@ public class GoogleSheetsPreviewService {
         String endpoint = "https://sheets.googleapis.com/v4/spreadsheets/" + id
                 + "?fields=" + encode("properties(title),sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)))");
         try {
-            var req = HttpRequest.newBuilder(URI.create(endpoint))
-                    .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + readToken(workspace))
-                    .header("Accept", "application/json").GET().build();
-            var response = http.send(req, HttpResponse.BodyHandlers.ofString());
+            var response = sendRead(workspace, endpoint, HttpResponse.BodyHandlers.ofString(), Operation.METADATA);
             if (response.statusCode() == 403) throw new ApiException(HttpStatus.FORBIDDEN,
                     "Google từ chối quyền đọc Sheet; kiểm tra quyền Service Account.");
             if (response.statusCode() == 404)
                 throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy Google Sheets.");
             if (response.statusCode() == 429 || response.statusCode() >= 500)
-                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
-                        "Google Sheets tạm thời không khả dụng hoặc giới hạn API.");
+                throw upstreamUnavailable(response.statusCode());
             if (response.statusCode() != 200)
                 throw new ApiException(HttpStatus.BAD_GATEWAY, "Không đọc được metadata Google Sheets.");
             return mapper.readTree(response.body());
@@ -279,6 +291,52 @@ public class GoogleSheetsPreviewService {
         } catch (IOException ex) {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "Không đọc được metadata Google Sheets.");
         }
+    }
+
+    /** Every physical preview GET consumes a permit; no publisher POST is retried here. */
+    private <T> HttpResponse<T> sendRead(UUID workspace, String endpoint, HttpResponse.BodyHandler<T> handler,
+                                         Operation operation) throws IOException, InterruptedException {
+        var scope = new GoogleSheetsReadGuard.Scope(workspace, identities.workspaceIdentityEnabled(workspace));
+        readGuard.check(scope, operation);
+        HttpRequest request = HttpRequest.newBuilder(URI.create(endpoint))
+                .timeout(Duration.ofSeconds(30))
+                .header("Authorization", "Bearer " + readToken(workspace))
+                .header("Accept", "application/json")
+                .GET().build();
+        readGuard.admit(scope, operation);
+        HttpResponse<T> response = http.send(request, handler);
+        int status = response.statusCode();
+        Quota quota = status == 429 ? quotaKind(mapper, response.body()) : Quota.UNKNOWN;
+        long retryAfter = status == 429 ? GoogleSheetsReadGuard.retryAfterMillis(
+                response.headers().firstValue("Retry-After").orElse(null), Instant.now()) : 0;
+        readGuard.observe(scope, operation, status, quota, retryAfter);
+        return response;
+    }
+
+    /** Trust only a structured, explicit quota-limit name. Never log provider body. */
+    static Quota quotaKind(ObjectMapper mapper, Object body) {
+        try {
+            JsonNode root;
+            if (body instanceof String text && text.length() <= 16_384) root = mapper.readTree(text);
+            else if (body instanceof byte[] bytes && bytes.length <= 16_384) root = mapper.readTree(bytes);
+            else return Quota.UNKNOWN;
+            if (root == null) return Quota.UNKNOWN;
+            boolean user = false, project = false;
+            for (JsonNode detail : root.path("error").path("details")) {
+                String limit = detail.path("metadata").path("quota_limit").asText("")
+                        .toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]", "");
+                if (limit.contains("peruser")) user = true;
+                else if (limit.contains("perproject")) project = true;
+            }
+            return user ? Quota.USER : project ? Quota.PROJECT : Quota.UNKNOWN;
+        } catch (IOException | RuntimeException ignored) { return Quota.UNKNOWN; }
+    }
+
+    private static ApiException upstreamUnavailable(int status) {
+        return new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
+                status == 429
+                        ? "Google Sheets API vượt hạn mức đọc (HTTP 429); hệ thống đang chờ trước khi thử lại."
+                        : "Google Sheets API tạm thời không khả dụng (HTTP " + status + ").");
     }
 
     static String exactTab(JsonNode response, long gid) {
