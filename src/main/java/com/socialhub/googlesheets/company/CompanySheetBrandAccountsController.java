@@ -26,7 +26,7 @@ public class CompanySheetBrandAccountsController {
         this.mapping = mapping;
     }
 
-    public record Account(UUID id, String name, boolean connectionReady, String assignedBrand) {
+    public record Account(UUID id, String name, boolean connectionReady, String assignedBrand, List<String> assignedBrands) {
     }
 
     public record Current(String brand, boolean isolationActive, boolean poolMode, boolean allPaused,
@@ -81,11 +81,15 @@ public class CompanySheetBrandAccountsController {
                     AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL AND a.external_account_id ~ '^[0-9]+$'
                     AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
                       AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')),false),
-                  ba.brand_name
-                FROM social_accounts a LEFT JOIN company_sheet_brand_accounts ba
-                  ON ba.workspace_id=a.workspace_id AND ba.external_account_id=a.external_account_id
+                  CASE WHEN ? = ANY(ba.brands) THEN ? ELSE NULL END,
+                  ba.brands
+                FROM social_accounts a CROSS JOIN LATERAL (
+                  SELECT ARRAY(SELECT b.brand_name::text FROM company_sheet_brand_accounts b
+                    WHERE b.workspace_id=a.workspace_id AND b.external_account_id=a.external_account_id
+                    ORDER BY b.brand_name) AS brands
+                ) ba
                 WHERE a.workspace_id=? AND a.platform='THREADS' ORDER BY a.display_name,a.id
-                """, (r, n) -> new Account(r.getObject(1, UUID.class), r.getString(2), r.getBoolean(3), r.getString(4)), w);
+                """, (r, n) -> new Account(r.getObject(1, UUID.class), r.getString(2), r.getBoolean(3), r.getString(4), List.of((String[]) r.getArray(5).getArray())), name, name, w);
         return new Current(name, CompanySheetBrandAccounts.configured(db, source),
                 mapping.accountSource(w) == CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL,
                 paused(w, null), paused(w, name), List.copyOf(accounts), List.copyOf(reserved(w, name)));
@@ -166,12 +170,10 @@ public class CompanySheetBrandAccountsController {
             Account account = accounts.get(id);
 
             if (account == null
-                    || !account.connectionReady()
-                    || (account.assignedBrand() != null
-                    && !name.equals(account.assignedBrand()))) {
+                    || !account.connectionReady()) {
 
                 throw conflict(
-                        "Tài khoản không khả dụng hoặc đã thuộc Brand khác"
+                        "Tài khoản không khả dụng"
                 );
             }
 
@@ -206,6 +208,13 @@ public class CompanySheetBrandAccountsController {
                 List.copyOf(eligible.subList(0, request.count())),
                 eligibleCount
         );
+    }
+
+    static boolean pendingConflicts(boolean configured, String brand, Set<String> selected,
+                                    String jobBrand, String identity) {
+        // First activation changes the whole workspace from unrestricted to explicit assignments.
+        // Later saves only change the selected brand; other brands retain their own assignments.
+        return brand.equals(jobBrand) ? !selected.contains(identity) : !configured;
     }
 
     @PutMapping
@@ -249,12 +258,10 @@ public class CompanySheetBrandAccountsController {
                                   AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
                                   AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
                                     AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))))
-                              AND NOT EXISTS(SELECT 1 FROM company_sheet_brand_accounts b WHERE b.workspace_id=a.workspace_id
-                                  AND b.external_account_id=a.external_account_id AND b.brand_name<>?)
                             FOR UPDATE OF a
-                            """, (r, n) -> r.getString(1), id, w, name, name);
+                            """, (r, n) -> r.getString(1), id, w, name);
                     if (identities.size() != 1 || !selected.add(identities.getFirst()))
-                        throw conflict("Tài khoản không khả dụng hoặc đã thuộc Brand khác");
+                        throw conflict("Tài khoản không khả dụng");
                 }
                 // Pending and ambiguous jobs remain bound to their original account. Never rewrite them here.
                 var pending = db.query("""
@@ -265,7 +272,7 @@ public class CompanySheetBrandAccountsController {
                           AND j.status IN ('PENDING','PROCESSING','RETRY','NEEDS_REVIEW')
                         """, (r, n) -> Map.entry(r.getString(1), r.getString(2)), w);
                 for (var job : pending) {
-                    if (name.equals(job.getKey()) != selected.contains(job.getValue()))
+                    if (pendingConflicts(isolationActive, name, selected, job.getKey(), job.getValue()))
                         throw conflict("Có job chưa hoàn tất xung đột nhóm tài khoản; đối soát hoặc hoàn tất trước");
                 }
                 db.update("DELETE FROM company_sheet_brand_accounts WHERE workspace_id=? AND brand_name=?", w, name);

@@ -3,7 +3,7 @@ package com.socialhub.googlesheets.company;
 import org.springframework.jdbc.core.JdbcTemplate;
 import java.util.UUID;
 
-/** Exclusive assignments in the Company Sheet Threads workflow only. */
+/** Explicit shareable assignments in the Company Sheet Threads workflow only. */
 final class CompanySheetBrandAccounts {
     private CompanySheetBrandAccounts() {}
     // Account alias must expose workspace_id and external_account_id. Source is checked in the same workspace.

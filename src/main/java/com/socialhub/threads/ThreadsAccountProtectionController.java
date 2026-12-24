@@ -41,8 +41,11 @@ public class ThreadsAccountProtectionController {
         JOIN workspaces w ON w.id=m.workspace_id
         JOIN social_accounts a ON a.workspace_id=w.id AND a.platform='THREADS'
         LEFT JOIN threads_account_health_alerts h ON h.account_id=a.id
-        LEFT JOIN company_sheet_brand_accounts b ON b.workspace_id=a.workspace_id
-            AND b.external_account_id=a.external_account_id
+        LEFT JOIN LATERAL (
+            SELECT string_agg(ba.brand_name, ', ' ORDER BY ba.brand_name) AS brand_name
+            FROM company_sheet_brand_accounts ba WHERE ba.workspace_id=a.workspace_id
+                AND ba.external_account_id=a.external_account_id
+        ) b ON true
         WHERE m.user_id=? AND m.role IN ('OWNER','ADMIN')
         ORDER BY w.name, w.id, a.display_name, a.id
         """;
