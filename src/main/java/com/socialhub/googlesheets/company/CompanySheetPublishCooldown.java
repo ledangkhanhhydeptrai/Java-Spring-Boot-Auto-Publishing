@@ -1,4 +1,3 @@
-
 package com.socialhub.googlesheets.company;
 
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -156,43 +155,33 @@ final class CompanySheetPublishCooldown {
                     ) AS published_today
                 FROM windows a
             ),
-            candidate AS (
-                SELECT
-                    st.*,
-                    GREATEST(
-                        st.checked_at,
-                        COALESCE(
-                            st.cooldown_due,
-                            st.checked_at
-                        ),
-                        COALESCE(
-                            st.window_start,
-                            st.checked_at
-                        )
-                    ) AS earliest_due
+            slots AS (
+                SELECT st.*,
+                    EXTRACT(EPOCH FROM (st.window_end - st.window_start))
+                        / NULLIF(st.daily_limit, 0) AS slot_seconds,
+                    (SELECT max(r.published_at) FROM receipts r
+                     WHERE r.published_at >= st.checked_at - INTERVAL '1 day') AS last_receipt
                 FROM stats st
+            ),
+            candidate AS (
+                SELECT sl.*,
+                    GREATEST(sl.window_start,
+                        CASE WHEN sl.last_receipt >= sl.window_start THEN
+                            sl.window_start + make_interval(secs => (
+                                (FLOOR(EXTRACT(EPOCH FROM (sl.last_receipt - sl.window_start))
+                                    / NULLIF(sl.slot_seconds, 0)) + 1) * sl.slot_seconds
+                            )::double precision)
+                        END,
+                        sl.last_receipt + INTERVAL '10 minutes') AS earliest_due
+                FROM slots sl
             )
             SELECT CASE
-                WHEN daily_limit IS NULL
-                  OR start_time IS NULL
-                  OR end_time IS NULL
-                THEN cooldown_due
-            
-                WHEN published_today >= daily_limit
-                THEN GREATEST(
-                    tomorrow_start,
-                    COALESCE(cooldown_due, tomorrow_start)
-                )
-            
-                WHEN earliest_due > window_end
-                THEN GREATEST(
-                    tomorrow_start,
-                    COALESCE(cooldown_due, tomorrow_start)
-                )
-            
-                WHEN earliest_due > checked_at
-                THEN earliest_due
-            
+                WHEN daily_limit IS NULL OR start_time IS NULL OR end_time IS NULL
+                    THEN cooldown_due
+                WHEN published_today >= daily_limit OR checked_at >= window_end
+                    OR earliest_due >= window_end
+                    THEN GREATEST(tomorrow_start, last_receipt + INTERVAL '10 minutes')
+                WHEN earliest_due > checked_at THEN earliest_due
                 ELSE NULL
             END
             FROM candidate
