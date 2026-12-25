@@ -25,12 +25,15 @@ public class CompanySheetProgressService {
                          long pending, long processing, long published,
                          long failed, long review, String targetPlatform, boolean dispatchIntegrated,
                          boolean writebackIntegrated,
-                         CompanySheetApprovalSnapshot.Summary sheetCounts) {
+                         CompanySheetApprovalSnapshot.Summary sheetCounts, long cancelled,
+                         List<RowIssue> reviewRows, List<Integer> cancelledRows) {
     }
 
     public record Account(UUID accountId, String displayName, String status, long jobs, long pending,
-                          long processing, long published, long failed, long review, String platform) {
+                          long processing, long published, long failed, long review, String platform, long cancelled) {
     }
+
+    public record RowIssue(int sheetRow, String reason) {}
 
     public record GroupAccount(String accountId, String displayName, String status, long tasks, long pending,
                                long processing, long published, long failed, long review) {
@@ -38,6 +41,33 @@ public class CompanySheetProgressService {
 
     public record Report(OffsetDateTime snapshotAt, List<Source> sources, List<Account> accounts,
                          boolean dispatchIntegrated, boolean writebackIntegrated, List<GroupAccount> groupAccounts) {
+    }
+
+    private static List<RowIssue> reviewRows(java.sql.Array rows) throws java.sql.SQLException {
+        if (rows == null) return List.of();
+        try {
+            List<RowIssue> result = new ArrayList<>();
+            for (Object value : (Object[]) rows.getArray()) {
+                String[] parts = value.toString().split(":", 2);
+                result.add(new RowIssue(Integer.parseInt(parts[0]), parts[1]));
+            }
+            return List.copyOf(result);
+        } finally {
+            rows.free();
+        }
+    }
+
+    private static List<Integer> cancelledRows(java.sql.Array rows) throws java.sql.SQLException {
+        if (rows == null) return List.of();
+        try {
+            List<Integer> result = new ArrayList<>();
+            for (Object value : (Object[]) rows.getArray()) {
+                result.add(((Number) value).intValue());
+            }
+            return List.copyOf(result);
+        } finally {
+            rows.free();
+        }
     }
 
     private static boolean integrated(String platform) {
@@ -102,7 +132,18 @@ public class CompanySheetProgressService {
                                 WHEN jobs.processing_n=1 THEN 'PROCESSING'
                                 WHEN jobs.pending_n=1 THEN 'PENDING'
                                 WHEN jobs.failed_n=1 THEN 'FAILED'
-                                ELSE 'REVIEW' END AS state
+                                WHEN jobs.cancelled_n=1 THEN 'CANCELLED'
+                                ELSE 'REVIEW' END AS state,
+                                CASE
+                                    WHEN p.id IS NULL THEN 'POST_MISSING'
+                                    WHEN d.hold_reason IS NOT NULL THEN d.hold_reason
+                                    WHEN s.target_platform='FACEBOOK_GROUP' THEN CASE
+                                        WHEN gt.n<>1 OR gt.target_n<>1 OR jobs.n<>0 THEN 'GROUP_JOB_MISMATCH'
+                                        ELSE 'GROUP_' || coalesce(gt.job_status,'UNKNOWN') END
+                                    WHEN jobs.n=0 AND wb.state='WRITTEN' THEN 'HISTORICAL_RECEIPT_UNVERIFIED'
+                                    WHEN jobs.n<>1 OR jobs.target_n<>1 THEN 'JOB_COUNT_OR_PLATFORM_MISMATCH'
+                                    ELSE 'JOB_' || coalesce(jobs.job_status,'UNKNOWN')
+                                END AS reason
                             FROM company_sheet_sources s
                             JOIN company_sheet_draft_rows d ON d.source_id=s.id
                             LEFT JOIN posts p ON p.id=d.post_id AND p.workspace_id=s.workspace_id
@@ -116,7 +157,11 @@ public class CompanySheetProgressService {
                                       AND nullif(btrim(j.published_url),'') IS NOT NULL) published_n,
                                     count(*) FILTER (WHERE j.status='PROCESSING') processing_n,
                                     count(*) FILTER (WHERE j.status IN ('PENDING','RETRY')) pending_n,
-                                    count(*) FILTER (WHERE j.status='FAILED') failed_n
+                                    count(*) FILTER (WHERE j.status='FAILED') failed_n,
+                                    min(j.status) job_status,
+                                    count(*) FILTER (WHERE (
+                        """ + CompanySheetSafeCancellation.PREDICATE + """
+                                    )) cancelled_n
                                 FROM publishing_jobs j LEFT JOIN social_accounts a ON a.id=j.social_account_id
                                 WHERE j.post_id=p.id
                              ) jobs ON true
@@ -126,7 +171,7 @@ public class CompanySheetProgressService {
                                     count(*) FILTER(WHERE t.status='PUBLISHED' AND t.published_at IS NOT NULL AND nullif(btrim(t.published_url),'') IS NOT NULL AND i.state='PUBLISHED' AND i.result_code='PROVIDER_CONFIRMED') published_n,
                                     count(*) FILTER(WHERE t.status='PROCESSING') processing_n,
                                     count(*) FILTER(WHERE t.status IN ('PENDING','READY')) pending_n,
-                                    count(*) FILTER(WHERE t.status='FAILED') failed_n
+                                    count(*) FILTER(WHERE t.status='FAILED') failed_n, min(t.status) job_status
                                 FROM group_publishing_tasks t
                                 LEFT JOIN company_sheet_group_tasks m ON m.task_id=t.id AND m.source_id=s.id AND m.source_row_number=d.source_row_number
                                 LEFT JOIN group_dispatch_inbox i ON i.task_id=t.id
@@ -142,7 +187,12 @@ public class CompanySheetProgressService {
                                 count(*) FILTER (WHERE state='PROCESSING') processing,
                                 count(*) FILTER (WHERE state='PUBLISHED') published,
                                 count(*) FILTER (WHERE state='FAILED') failed,
-                                count(*) FILTER (WHERE state='REVIEW') review
+                                count(*) FILTER (WHERE state='REVIEW') review,
+                                count(*) FILTER (WHERE state='CANCELLED') cancelled,
+                                (array_agg(source_row_number::text || ':' || reason ORDER BY source_row_number)
+                                    FILTER (WHERE state='REVIEW'))[1:100] review_rows,
+                                (array_agg(source_row_number ORDER BY source_row_number)
+                                    FILTER (WHERE state='CANCELLED'))[1:100] cancelled_rows
                             FROM row_state GROUP BY source_id
                         )
                         SELECT s.id,s.brand_name,s.tab_gid,s.priority,s.desired_enabled,
@@ -155,7 +205,8 @@ public class CompanySheetProgressService {
                                  ELSE dis.last_state END,
                             coalesce(dis.next_row,2),dis.last_scan_at,
                             coalesce(t.total,0),coalesce(t.drafts,0),coalesce(t.pending,0),
-                            coalesce(t.processing,0),coalesce(t.published,0),coalesce(t.failed,0),coalesce(t.review,0),s.target_platform,t.candidates,t.imported_row_numbers
+                            coalesce(t.processing,0),coalesce(t.published,0),coalesce(t.failed,0),coalesce(t.review,0),s.target_platform,t.candidates,t.imported_row_numbers,
+                            coalesce(t.cancelled,0),t.review_rows,t.cancelled_rows
                         FROM company_sheet_sources s
                         LEFT JOIN totals t ON t.source_id=s.id
                         LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
@@ -172,7 +223,8 @@ public class CompanySheetProgressService {
                     }
                     return new Source(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), rs.getInt(4),
                             rs.getBoolean(5), rs.getBoolean(6), rs.getString(7), rs.getInt(8), rs.getObject(9, OffsetDateTime.class),
-                            rs.getLong(10), rs.getLong(11) - observed.completed(), observed.completed(), observed.timeReviewRows(), rs.getLong(12), rs.getLong(13), rs.getLong(14), rs.getLong(15), rs.getLong(16), rs.getString(17), integrated(rs.getString(17)), integrated(rs.getString(17)), sheetCounts);
+                            rs.getLong(10), rs.getLong(11) - observed.completed(), observed.completed(), observed.timeReviewRows(), rs.getLong(12), rs.getLong(13), rs.getLong(14), rs.getLong(15), rs.getLong(16), rs.getString(17), integrated(rs.getString(17)), integrated(rs.getString(17)), sheetCounts, rs.getLong(20),
+                            reviewRows(rs.getArray(21)), cancelledRows(rs.getArray(22)));
                 },
                 workspace, filter, filter, workspace, filter, filter);
         var accounts = db.query("""
@@ -183,7 +235,10 @@ public class CompanySheetProgressService {
                            AND nullif(btrim(j.published_url),'') IS NOT NULL THEN 'PUBLISHED'
                         WHEN j.status IN ('PENDING','RETRY') THEN 'PENDING'
                         WHEN j.status='PROCESSING' THEN 'PROCESSING'
-                        WHEN j.status='FAILED' THEN 'FAILED' ELSE 'REVIEW' END AS state
+                        WHEN j.status='FAILED' THEN 'FAILED'
+                        WHEN (
+                """ + CompanySheetSafeCancellation.PREDICATE + """
+                        ) THEN 'CANCELLED' ELSE 'REVIEW' END AS state
                     FROM company_sheet_sources s
                     JOIN company_sheet_draft_rows d ON d.source_id=s.id
                     JOIN posts p ON p.id=d.post_id AND p.workspace_id=s.workspace_id
@@ -194,14 +249,15 @@ public class CompanySheetProgressService {
                 SELECT a.id,a.display_name,a.status,count(j.social_account_id),
                      count(*) FILTER (WHERE j.state='PENDING'),count(*) FILTER (WHERE j.state='PROCESSING'),
                      count(*) FILTER (WHERE j.state='PUBLISHED'),count(*) FILTER (WHERE j.state='FAILED'),
-                     count(*) FILTER (WHERE j.state='REVIEW'),a.platform
+                     count(*) FILTER (WHERE j.state='REVIEW'),a.platform,
+                     count(*) FILTER (WHERE j.state='CANCELLED')
                 FROM social_accounts a LEFT JOIN jobs j ON j.social_account_id=a.id
                 WHERE a.workspace_id=? AND a.platform IN ('THREADS','FACEBOOK_PAGE')
                 GROUP BY a.id,a.display_name,a.status,a.platform
                 HAVING CAST(? AS text) IS NULL OR count(j.social_account_id)>0
                 ORDER BY a.display_name,a.id
                 """, (rs, n) -> new Account(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3),
-                rs.getLong(4), rs.getLong(5), rs.getLong(6), rs.getLong(7), rs.getLong(8), rs.getLong(9), rs.getString(10)), workspace, filter, filter, workspace, filter);
+                rs.getLong(4), rs.getLong(5), rs.getLong(6), rs.getLong(7), rs.getLong(8), rs.getLong(9), rs.getString(10), rs.getLong(11)), workspace, filter, filter, workspace, filter);
         var groupAccounts = db.query("""
                 WITH scoped AS (
                     SELECT b.account_id,CASE

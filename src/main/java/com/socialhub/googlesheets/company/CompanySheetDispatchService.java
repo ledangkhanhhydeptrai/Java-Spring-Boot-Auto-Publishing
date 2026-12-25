@@ -94,7 +94,9 @@ public class CompanySheetDispatchService implements DisposableBean {
                      WHEN dis.auto_enabled AND dis.actor_user_id=l.actor_user_id
                         AND (dis.last_scan_at IS NOT NULL OR dis.last_state='WAIT_SCAN' OR dis.lease_until>now())
                         AND dis.consecutive_errors=0 AND NOT dis.last_scan_limit_reached
-                        AND NOT EXISTS(SELECT 1 FROM company_sheet_draft_rows d WHERE d.source_id=s.id AND NOT EXISTS(
+                        AND NOT EXISTS(SELECT 1 FROM company_sheet_draft_rows d WHERE d.source_id=s.id AND NOT (
+                            """ + CompanySheetSafeCancellation.ROW_PREDICATE + """
+                            ) AND NOT EXISTS(
                             SELECT 1 FROM company_sheet_dispatch_jobs m JOIN publishing_jobs j ON j.id=m.job_id AND j.post_id=d.post_id
                             JOIN company_sheet_receipt_writeback wb ON wb.job_id=j.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
                             WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND j.status='PUBLISHED' AND wb.state='WRITTEN')
@@ -270,7 +272,9 @@ public class CompanySheetDispatchService implements DisposableBean {
                         JOIN company_sheet_dispatch_status l ON l.source_id=s.id AND l.live_enabled AND l.actor_user_id=dis.actor_user_id
                         WHERE ((s.target_platform='THREADS' AND ?) OR (s.target_platform='FACEBOOK_PAGE' AND ?) OR (s.target_platform='FACEBOOK_GROUP' AND ?)) AND s.desired_enabled AND dis.auto_enabled AND (
                             dis.last_cycle_at IS NULL OR dis.last_scan_limit_reached OR dis.consecutive_errors>0 OR EXISTS(
-                                SELECT 1 FROM company_sheet_draft_rows d WHERE d.source_id=s.id AND NOT EXISTS(
+                                SELECT 1 FROM company_sheet_draft_rows d WHERE d.source_id=s.id AND NOT (
+                            """ + CompanySheetSafeCancellation.ROW_PREDICATE + """
+                            ) AND NOT EXISTS(
                                     SELECT 1 FROM company_sheet_dispatch_jobs m JOIN publishing_jobs j ON j.id=m.job_id AND j.post_id=d.post_id
                                     JOIN company_sheet_receipt_writeback wb ON wb.job_id=j.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
                                     WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND j.status='PUBLISHED'
@@ -335,7 +339,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     LEFT JOIN company_sheet_receipt_writeback wb ON wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number AND wb.job_id=j.id
                     WHERE d.source_id=? AND d.hold_reason IS NULL AND NOT coalesce(j.status='PUBLISHED' AND wb.state='WRITTEN' AND m.job_id=j.id,false)
                     AND NOT coalesce((
-                    """ + CompanySheetDeferredPermalink.PREDICATE + " OR (" + CompanySheetUnavailableAccount.HELD_JOB + """
+                    """ + CompanySheetDeferredPermalink.PREDICATE + " OR (" + CompanySheetUnavailableAccount.HELD_JOB + ") OR (" + CompanySheetSafeCancellation.PREDICATE + """
                     )),false)
                     AND (NOT ? OR j.id IS NOT NULL OR d.post_id IS NULL OR d.source_row_number>?)
                     ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
