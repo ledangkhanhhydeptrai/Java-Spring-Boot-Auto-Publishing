@@ -212,12 +212,13 @@ public final class ThreadsRestrictionRecoveryService {
         }
 
         UUID actor = access.userId();
-        String recoveryPostId = evidence.strip();
+        String suppliedEvidence = evidence.strip();
+        boolean numericEvidence = suppliedEvidence.matches("[0-9]{1,32}");
 
-        if (!recoveryPostId.matches("[0-9]{1,32}")) {
+        if (!numericEvidence && ThreadsPublishingService.recoveryLinkKey(suppliedEvidence) == null) {
             throw new ApiException(
                     HttpStatus.BAD_REQUEST,
-                    "Cần cung cấp ID bài đăng Threads hợp lệ."
+                    "Cần cung cấp link hoặc ID bài đăng Threads hợp lệ."
             );
         }
         var rows = db.query("""
@@ -286,13 +287,14 @@ public final class ThreadsRestrictionRecoveryService {
                             + "Tài khoản vẫn bị giữ."
             );
         }
-        boolean postVerified = publishing.verifyRecoveryPost(
-                accountId,
-                snapshot.externalId,
-                snapshot.encryptedToken,
-                recoveryPostId,
-                snapshot.incidentAt
-        );
+        // The own-posts endpoint proves account membership for link evidence.
+        // Numeric evidence retains the existing direct owner verification.
+        final String recoveryPostId = numericEvidence ? suppliedEvidence
+                : publishing.resolveRecoveryPostLink(accountId, snapshot.externalId,
+                        snapshot.encryptedToken, suppliedEvidence, snapshot.incidentAt);
+        boolean postVerified = recoveryPostId != null && (!numericEvidence
+                || publishing.verifyRecoveryPost(accountId, snapshot.externalId,
+                        snapshot.encryptedToken, recoveryPostId, snapshot.incidentAt));
 
         if (!postVerified) {
             throw conflict(

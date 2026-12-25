@@ -412,6 +412,103 @@ public class ThreadsPublishingService {
     // This never creates a container, changes a job, or bypasses quota.
     enum HealthAccess {VERIFIED, UNVERIFIED, RATE_LIMITED, AUTH_REJECTED}
 
+
+    // Canonical comparison only; never request the supplied URL.
+    static String recoveryLinkKey(String value) {
+        if (value == null || value.length() > 2000) return null;
+        try {
+            URI uri = URI.create(value);
+            String host = uri.getHost();
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || host == null
+                    || uri.getUserInfo() != null || uri.getPort() != -1
+                    || !(host.equalsIgnoreCase("threads.net")
+                    || host.equalsIgnoreCase("www.threads.net")
+                    || host.equalsIgnoreCase("threads.com")
+                    || host.equalsIgnoreCase("www.threads.com"))) return null;
+            var match = java.util.regex.Pattern.compile(
+                    "^/@([A-Za-z0-9._]{1,30})/post/([A-Za-z0-9_-]{1,64})/?$")
+                    .matcher(uri.getRawPath());
+            return match.matches()
+                    ? match.group(1).toLowerCase(java.util.Locale.ROOT) + "/" + match.group(2)
+                    : null;
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    static boolean recoveryTimestampValid(String timestamp, OffsetDateTime incidentAt,
+                                          OffsetDateTime now) {
+        try {
+            // Meta may return a basic offset (+0000) rather than +00:00.
+            var published = OffsetDateTime.parse(timestamp.replaceFirst(
+                    "([+-][0-9]{2})([0-9]{2})$", "$1:$2"));
+            return published.isAfter(incidentAt) && !published.isAfter(now);
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
+    String resolveRecoveryPostLink(UUID accountId, String externalId, String encryptedToken,
+                                   String evidence, OffsetDateTime incidentAt) {
+        String key = recoveryLinkKey(evidence);
+        if (key == null || accountId == null || externalId == null
+                || !externalId.matches("[0-9]+") || encryptedToken == null
+                || incidentAt == null) return null;
+        try {
+            String token = decrypt(encryptedToken);
+            String cursor = "";
+            var seen = new java.util.HashSet<String>();
+            // Bound work; only use the authorized account's own-posts endpoint.
+            long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+            for (int page = 0; page < 3; page++) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) break;
+                String url = GRAPH_BASE + externalId
+                        + "/threads?fields=id,permalink,timestamp&limit=50"
+                        + (cursor.isEmpty() ? "" : "&after=" + enc(cursor));
+                var request = HttpRequest.newBuilder(URI.create(url))
+                        .timeout(Duration.ofNanos(remaining))
+                        .header("Authorization", "Bearer " + token).GET().build();
+                var response = routes.forAccount(accountId)
+                        .send(request, HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() != 200) {
+                    log.warn("[THREADS RECOVERY] Own posts rejected accountId={} http={}",
+                            accountId, response.statusCode());
+                    return null;
+                }
+                JsonNode doc = json.readTree(response.body());
+                if (doc == null || doc.hasNonNull("error") || !doc.path("data").isArray()) {
+                    log.warn("[THREADS RECOVERY] Invalid own posts response accountId={}", accountId);
+                    return null;
+                }
+                String found = null;
+                for (JsonNode item : doc.path("data")) {
+                    if (!key.equals(recoveryLinkKey(item.path("permalink").asText("")))) continue;
+                    String id = item.path("id").asText("");
+                    if (!id.matches("[0-9]{1,32}") || !recoveryTimestampValid(
+                            item.path("timestamp").asText(""), incidentAt, OffsetDateTime.now())
+                            || (found != null && !found.equals(id))) {
+                        log.warn("[THREADS RECOVERY] Invalid matching post accountId={}", accountId);
+                        return null;
+                    }
+                    found = id;
+                }
+                if (found != null) return found;
+                if (doc.path("paging").path("next").asText("").isBlank()) break;
+                String next = doc.path("paging").path("cursors").path("after").asText("");
+                if (next.isBlank() || next.length() > 2048 || !seen.add(next)) break;
+                cursor = next;
+            }
+            log.warn("[THREADS RECOVERY] Link not found within bounded own posts scan accountId={}", accountId);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ex) {
+            log.warn("[THREADS RECOVERY] Own posts verification failed accountId={} type={}",
+                    accountId, ex.getClass().getSimpleName());
+        }
+        return null;
+    }
+
     boolean verifyRecoveryPost(
             UUID accountId,
             String externalId,
@@ -457,11 +554,9 @@ public class ThreadsPublishingService {
                 return false;
             }
 
-            OffsetDateTime publishedAt = OffsetDateTime.parse(
-                    body.path("timestamp").asText(""));
-
-            if (!publishedAt.isAfter(incidentAt)
-                    || publishedAt.isAfter(OffsetDateTime.now())) {
+            if (!recoveryTimestampValid(body.path("timestamp").asText(""),
+                    incidentAt, OffsetDateTime.now())) {
+                log.warn("[THREADS RECOVERY] Post timestamp rejected accountId={}", accountId);
                 return false;
             }
 
