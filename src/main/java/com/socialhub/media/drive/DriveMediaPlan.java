@@ -199,8 +199,7 @@ public final class DriveMediaPlan {
             if(!hash.equalsIgnoreCase(a.md5())) throw new AssetRetryException(DriveMediaRetryReason.CHECKSUM_CHANGED);
         } catch(java.security.NoSuchAlgorithmException ex){throw new IllegalStateException(ex);}
         boolean valid=switch(a.mime()) {
-            case "image/jpeg" -> b.length>=3 && (b[0]&255)==255 && (b[1]&255)==216 && (b[2]&255)==255;
-            case "image/png" -> b.length>=8 && Arrays.equals(Arrays.copyOf(b,8),new byte[]{(byte)137,80,78,71,13,10,26,10});
+            case "image/jpeg", "image/png" -> jpegOrPng(a.mime(), b);
             case "image/webp" -> b.length>=12 && ascii(b,0,"RIFF") && ascii(b,8,"WEBP");
             case "video/mp4","video/quicktime" -> b.length>=12 && ascii(b,4,"ftyp");
             default -> DriveImageFormats.valid(a.mime(),b);
@@ -209,6 +208,32 @@ public final class DriveMediaPlan {
         if(!valid && DriveImageFormats.normalize(a.mime())) throw new UnsupportedMimeException();
         if(!valid) throw new MediaSignatureException();
     }
+    // Only reconcile JPEG/PNG within the same image upload route. Metadata remains
+    // authoritative for revision, size policy and mapping keys; never rewrite it.
+    private static boolean jpegOrPng(String declared, byte[] b) {
+        boolean jpeg=b.length>=3 && (b[0]&255)==255 && (b[1]&255)==216 && (b[2]&255)==255;
+        boolean png=b.length>=8 && Arrays.equals(Arrays.copyOf(b,8),new byte[]{(byte)137,80,78,71,13,10,26,10});
+        if ("image/jpeg".equals(declared) ? jpeg : png) return true;
+        if (!jpeg && !png) return false;
+        // For a mismatched declaration require a bounded successful decode.
+        try (var input=new javax.imageio.stream.MemoryCacheImageInputStream(new java.io.ByteArrayInputStream(b))) {
+            var readers=javax.imageio.ImageIO.getImageReaders(input);
+            if (!readers.hasNext()) return false;
+            var reader=readers.next();
+            try {
+                reader.setInput(input,true,true);
+                String format=reader.getFormatName();
+                if (!(jpeg ? "JPEG".equalsIgnoreCase(format) : "PNG".equalsIgnoreCase(format))) return false;
+                int w=reader.getWidth(0), h=reader.getHeight(0);
+                if (w<1 || h<1 || (long)w*h>24_000_000L) return false;
+                var image=reader.read(0);
+                if (image==null) return false;
+                image.flush();
+                return true;
+            } finally { reader.dispose(); }
+        } catch (java.io.IOException | RuntimeException ex) { return false; }
+    }
+
     private static boolean ascii(byte[] bytes,int offset,String s) {
         for(int i=0;i<s.length();i++) if(bytes[offset+i]!=(byte)s.charAt(i)) return false; return true;
     }
