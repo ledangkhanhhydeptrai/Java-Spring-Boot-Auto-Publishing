@@ -95,6 +95,16 @@ public class CompanySheetWritebackService implements DisposableBean {
             FROM company_sheet_receipt_writeback WHERE source_id=?
             """,(rs,n)->new Report(configured,worker,rs.getLong(1),rs.getLong(2),rs.getLong(3),rs.getLong(4)),source);
     }
+    /** Internal discovery only. Queue a bounded page of receipts using the existing worker. */
+    void queueObservedDrift(UUID workspace,UUID source,UUID actor,UUID claim,OffsetDateTime claimedAt,
+                            List<CompanySheetDraftService.Finding> findings){
+        if(!worker) return;
+        access.admin(workspace);
+        int queued=CompanySheetReceiptDrift.enqueue(db,workspace,source,actor,claim,claimedAt,findings);
+        if(queued>0) LoggerFactory.getLogger(getClass()).info(
+                "Company Sheet receipt recheck queued source={} rows={}",source,queued);
+    }
+
     public Result write(UUID workspace,UUID source,int row,boolean confirmed){
         access.admin(workspace);
         if(!confirmed||row<2) throw new ApiException(HttpStatus.BAD_REQUEST,"Cần confirmWrite=true và row hợp lệ");
@@ -102,7 +112,15 @@ public class CompanySheetWritebackService implements DisposableBean {
         try(var lease=MaintenanceGate.tryEnter()){
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Đang bảo trì");
             return Objects.requireNonNull(tx.execute(st->{
-                boolean group=Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_sources WHERE id=? AND workspace_id=? AND target_platform='FACEBOOK_GROUP')",Boolean.class,source,workspace));
+                // Explicit manual repair is only allowed when this source is paused.
+                // Serialize with the source enable transition for this one receipt.
+                var platforms=db.query("""
+                        SELECT target_platform FROM company_sheet_sources
+                        WHERE id=? AND workspace_id=? AND desired_enabled=false FOR SHARE
+                        """,(rs,n)->rs.getString(1),source,workspace);
+                if(platforms.size()!=1) throw new ApiException(HttpStatus.CONFLICT,
+                        "Tạm dừng đúng Sheet trước khi ghi lại kết quả đã đăng");
+                boolean group="FACEBOOK_GROUP".equals(platforms.getFirst());
                 var selected=targets(group," AND s.workspace_id=? AND s.id=? AND d.source_row_number=? FOR UPDATE OF d,j",workspace,source,row);
                 if(selected.size()!=1) throw new ApiException(HttpStatus.CONFLICT,"Không có một kết quả PUBLISHED duy nhất");
                 access.admin(workspace);
@@ -162,7 +180,7 @@ public class CompanySheetWritebackService implements DisposableBean {
             }else if(!CompanySheetReceiptRules.validReceipt(t.platform(),t.externalId(),t.url(),t.publishedAt())) return review(t,"INVALID_RECEIPT");
             stage="READ_GRID";
             String token=google.token(t.workspace());
-            var grid=google.read(t.spreadsheet(),t.gid(),t.row(),token);
+            var grid=google.readReceipt(t.workspace(),t.spreadsheet(),t.gid(),t.row(),token);
             stage="HEADER";
             CompanySheetRows.validateHeader(grid.header());
             stage="PLAN";
@@ -184,7 +202,7 @@ public class CompanySheetWritebackService implements DisposableBean {
             stage="WRITE_GRID";
             google.write(t.spreadsheet(),t.gid(),t.row(),plan.proposedCells(),grid.formulas(),token);
             stage="VERIFY_GRID";
-            var check=google.read(t.spreadsheet(),t.gid(),t.row(),token);
+            var check=google.readReceipt(t.workspace(),t.spreadsheet(),t.gid(),t.row(),token);
             CompanySheetRows.validateHeader(check.header());
             if(check.timeMode()!=grid.timeMode()) return review(t,"TIME_MODE_CHANGED");
             var verified=plan(t,check);

@@ -27,17 +27,18 @@ public class CompanySheetDiscoveryService implements DisposableBean {
     private final AccessService access;
     private final CompanySheetSourceService sources;
     private final CompanySheetDraftService drafts;
+    private final CompanySheetWritebackService writeback;
     private final TransactionTemplate tx;
     private final boolean configured;
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
     private final AtomicBoolean busy=new AtomicBoolean();
 
     public CompanySheetDiscoveryService(JdbcTemplate db,AccessService access,CompanySheetSourceService sources,
-            CompanySheetDraftService drafts,TransactionTemplate tx,
+            CompanySheetDraftService drafts,CompanySheetWritebackService writeback,TransactionTemplate tx,
             @Value("${app.company-sheet.discovery.enabled:false}") boolean discoveryEnabled,
             @Value("${app.company-sheet.draft-import.enabled:false}") boolean draftEnabled,
             @Value("${app.runtime.role:api}") String role) {
-        this.db=db; this.access=access; this.sources=sources; this.drafts=drafts; this.tx=tx;
+        this.db=db; this.access=access; this.sources=sources; this.drafts=drafts; this.writeback=writeback; this.tx=tx;
         this.configured=discoveryEnabled && draftEnabled && "api".equalsIgnoreCase(role);
     }
     public record Request(Boolean enabled) {}
@@ -45,7 +46,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             int nextRow, OffsetDateTime nextDueAt, OffsetDateTime lastScanAt, OffsetDateTime lastCycleAt,
             String state, int lastPageImported, boolean scanLimitReached, int consecutiveErrors,
             boolean dispatchIntegrated) {}
-    private record Claim(UUID workspace,UUID source,UUID actor,int row,UUID token,int errors) {}
+    private record Claim(UUID workspace,UUID source,UUID actor,int row,UUID token,int errors,OffsetDateTime claimedAt) {}
 
     public Status status(UUID w,UUID source) {
         access.admin(w);
@@ -173,9 +174,9 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                     updated_at=now()
                 FROM picked p,company_sheet_sources s
                 WHERE d.source_id=p.source_id AND s.id=d.source_id
-                RETURNING s.workspace_id,d.source_id,d.actor_user_id,d.next_row,d.lease_token,d.consecutive_errors
+                RETURNING s.workspace_id,d.source_id,d.actor_user_id,d.next_row,d.lease_token,d.consecutive_errors,d.updated_at
                 """,(rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),
-                      rs.getInt(4),rs.getObject(5,UUID.class),rs.getInt(6)),drafts.importEnabled("FACEBOOK_PAGE"),drafts.importEnabled("FACEBOOK_GROUP"),token).stream().findFirst();
+                      rs.getInt(4),rs.getObject(5,UUID.class),rs.getInt(6),rs.getObject(7,OffsetDateTime.class)),drafts.importEnabled("FACEBOOK_PAGE"),drafts.importEnabled("FACEBOOK_GROUP"),token).stream().findFirst();
     }
 
     private void scan(Claim c) {
@@ -192,6 +193,18 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             if(!sources.get(c.workspace(),c.source()).desiredEnabled()) { release(c); return; }
             stage="PREVIEW";
             var p=drafts.preview(c.workspace(),c.source(),new CompanySheetDraftService.Request(c.row(),null,false));
+            // Reuse the actual, authorized full-row scan. No extra Google reads,
+            // draft changes or publisher calls here. A failed repair enqueue must
+            // not stop the import cursor or routine publishing.
+            if ("THREADS".equals(p.targetPlatform())) {
+                try {
+                    writeback.queueObservedDrift(c.workspace(),c.source(),c.actor(),c.token(),c.claimedAt(),p.findings());
+                } catch (RuntimeException unavailable) {
+                    if (Thread.currentThread().isInterrupted()) throw unavailable;
+                    LoggerFactory.getLogger(getClass()).warn("Company Sheet receipt recheck enqueue failed source={} type={}",
+                            c.source(),unavailable.getClass().getSimpleName());
+                }
+            }
             // A page with no selected Threads rows already reads G:G for the
             // cursor below. Otherwise refresh source statistics at a bounded rate.
             // Counts are informational: a failed extra read must not block import.
