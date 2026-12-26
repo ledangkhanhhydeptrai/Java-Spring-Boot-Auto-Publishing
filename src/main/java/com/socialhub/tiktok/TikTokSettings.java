@@ -73,6 +73,7 @@ final class TikTokSettings {
 
     boolean directPostAvailable() {
         return configured()
+                && uploadEnabled
                 && requestPublishScope
                 && directPostEnabled;
     }

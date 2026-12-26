@@ -30,15 +30,21 @@ public class TikTokDraftService {
     private static final String LOCAL_EXPIRED = "LOCAL_UPLOAD_EXPIRED_UNSENT: ";
     private static final String LOCAL_PRECHECK = "LOCAL_UPLOAD_PRECHECK_REJECTED: ";
 
-    public record Account(UUID id, String displayName, String state, OffsetDateTime expiresAt, String detail) {
+    public record Account(UUID id, String displayName, String state, OffsetDateTime expiresAt, String detail,
+                          boolean publishScopeGranted) {
     }
 
     public record Job(UUID id, UUID accountId, String account, String fileName, long fileSize, String state,
-                      boolean canCheck, String detail, OffsetDateTime updatedAt) {
+                      boolean canCheck, String detail, OffsetDateTime updatedAt, String publishMode) {
+        // Preserve the existing draft safety fixture constructor.
+        public Job(UUID id, UUID accountId, String account, String fileName, long fileSize, String state,
+                   boolean canCheck, String detail, OffsetDateTime updatedAt) {
+            this(id,accountId,account,fileName,fileSize,state,canCheck,detail,updatedAt,"INBOX");
+        }
     }
 
     public record Snapshot(boolean configured, boolean uploadEnabled, long maxBytes, List<Account> accounts,
-                           List<Job> jobs) {
+                           List<Job> jobs, boolean directPostEnabled) {
     }
 
     private record StoredAccount(UUID id, String openId, String state, String accessCipher, String refreshCipher,
@@ -153,10 +159,14 @@ public class TikTokDraftService {
                             + "Kiểm tra kết nối và quyền video.publish");
         }
 
-        return creator;
+        // Only private viewing is available in this explicitly scoped pilot.
+        if (!creator.privacyOptions().contains("SELF_ONLY"))
+            throw conflict("Tài khoản không hỗ trợ quyền riêng tư Chỉ mình tôi trong pilot.");
+        return new TikTokApi.CreatorInfo(creator.nickname(), List.of("SELF_ONLY"),
+                creator.commentDisabled(), creator.duetDisabled(), creator.stitchDisabled(), creator.maxVideoDurationSeconds());
     }
 
-    private static void validateDirectOptions(
+    static void validateDirectOptions(
             TikTokApi.CreatorInfo creator,
             TikTokApi.DirectPostOptions options) {
 
@@ -164,7 +174,7 @@ public class TikTokDraftService {
                 || options == null
                 || options.title() == null
                 || options.title().length() > 2200
-                || options.privacyLevel() == null
+                || !"SELF_ONLY".equals(options.privacyLevel())
                 || !creator.privacyOptions().contains(
                 options.privacyLevel())
                 || (creator.commentDisabled()
@@ -184,15 +194,15 @@ public class TikTokDraftService {
     }
 
     public Snapshot snapshot(UUID ws) {
-        if (!settings.configured()) return new Snapshot(false, false, TikTokSettings.MAX_BYTES, List.of(), List.of());
+        if (!settings.configured()) return new Snapshot(false, false, TikTokSettings.MAX_BYTES, List.of(), List.of(), false);
         List<Account> accounts = db.query("""
                 SELECT id,display_name,CASE WHEN state='CONNECTED' AND refresh_expires_at<=now()
-                    THEN 'EXPIRED' ELSE state END AS state,access_expires_at,detail
+                    THEN 'EXPIRED' ELSE state END AS state,access_expires_at,detail,publish_scope_granted
                 FROM tiktok_accounts WHERE workspace_id=? AND client_key=? ORDER BY display_name
                 """, (rs, n) -> new Account(rs.getObject("id", UUID.class), rs.getString("display_name"),
-                rs.getString("state"), rs.getObject("access_expires_at", OffsetDateTime.class), rs.getString("detail")), ws, settings.clientKey);
+                rs.getString("state"), rs.getObject("access_expires_at", OffsetDateTime.class), rs.getString("detail"), rs.getBoolean("publish_scope_granted")), ws, settings.clientKey);
         return new Snapshot(true, settings.uploadEnabled, TikTokSettings.MAX_BYTES, accounts,
-                jobs(ws, null).stream().map(StoredJob::view).toList());
+                jobs(ws, null).stream().map(StoredJob::view).toList(), settings.directPostAvailable());
     }
 
     /**
@@ -206,7 +216,7 @@ public class TikTokDraftService {
             MultipartFile file,
             boolean consent) {
 
-        return submit(ws, account, file, consent, null);
+        return submit(ws, account, file, consent, null, null);
     }
 
     public Job directPost(
@@ -214,17 +224,18 @@ public class TikTokDraftService {
             UUID account,
             MultipartFile file,
             boolean consent,
-            TikTokApi.DirectPostOptions options) {
+            TikTokApi.DirectPostOptions options,
+            String expectedNickname) {
 
         settings.requireDirectPost();
 
-        if (options == null) {
+        if (options == null || expectedNickname == null || expectedNickname.isBlank() || expectedNickname.length()>255) {
             throw new ApiException(
                     HttpStatus.BAD_REQUEST,
                     "Thiếu tùy chọn Direct Post");
         }
 
-        return submit(ws, account, file, consent, options);
+        return submit(ws, account, file, consent, options, expectedNickname);
     }
 
     private Job submit(
@@ -232,7 +243,8 @@ public class TikTokDraftService {
             UUID account,
             MultipartFile file,
             boolean consent,
-            TikTokApi.DirectPostOptions options) {
+            TikTokApi.DirectPostOptions options,
+            String expectedNickname) {
 
         boolean direct = options != null;
 
@@ -318,6 +330,11 @@ public class TikTokDraftService {
                     return null;
                 }
 
+                // Revalidate fresh creator settings and displayed identity before
+                // durable reservation, so a rejected option never creates a job.
+                if (!creator.nickname().equals(expectedNickname))
+                    throw conflict("Thông tin Creator đã đổi. Đọc lại và xác nhận tài khoản.");
+                validateDirectOptions(creator, options);
                 validateVideoDuration(
                         bytes,
                         creator.maxVideoDurationSeconds());
@@ -574,6 +591,7 @@ public class TikTokDraftService {
 
     static String checkedState(Job current, TikTokApi.Status remote) {
         String next = TikTokApi.localState(remote.state());
+        if ("DIRECT_POST".equals(current.publishMode()) && "INBOX".equals(next)) return "NEEDS_REVIEW";
         if ("INBOX".equals(current.state()) && "PROCESSING".equals(next)) return "INBOX";
         if ("PROCESSING".equals(next)) {
             // FILE_UPLOAD is the only supported transfer mode. Incomplete or unreported
@@ -815,7 +833,7 @@ public class TikTokDraftService {
 
     private List<StoredJob> jobs(UUID ws, UUID id) {
         String sql = """
-                SELECT j.id,j.account_id,a.display_name,j.file_name,j.file_size,j.publish_id,j.detail,j.updated_at,
+                SELECT j.id,j.account_id,a.display_name,j.file_name,j.file_size,j.publish_id,j.detail,j.updated_at,j.publish_mode,
                     (j.created_at <= now()-interval '2 hours') AS expiry_age_reached,
                     CASE WHEN j.state IN ('INITIALIZING','UPLOADING') AND j.updated_at<now()-interval '10 minutes'
                       THEN 'NEEDS_REVIEW' ELSE j.state END AS state
@@ -828,7 +846,7 @@ public class TikTokDraftService {
             return new StoredJob(new Job(rs.getObject("id", UUID.class), rs.getObject("account_id", UUID.class),
                     rs.getString("display_name"), rs.getString("file_name"), rs.getLong("file_size"), state,
                     receipt != null && (List.of("PROCESSING", "INBOX", "NEEDS_REVIEW").contains(state) || locallyClosed(state, detail)),
-                    detail, rs.getObject("updated_at", OffsetDateTime.class)), receipt, rs.getBoolean("expiry_age_reached"));
+                    detail, rs.getObject("updated_at", OffsetDateTime.class), rs.getString("publish_mode")), receipt, rs.getBoolean("expiry_age_reached"));
         }, args);
     }
 

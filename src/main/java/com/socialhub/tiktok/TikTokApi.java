@@ -196,7 +196,7 @@ final class TikTokApi {
                 || options == null
                 || options.title() == null
                 || options.title().length() > 2200
-                || options.privacyLevel() == null
+                || !"SELF_ONLY".equals(options.privacyLevel())
                 || !creator.privacyOptions().contains(options.privacyLevel())
                 || (creator.commentDisabled() && !options.disableComment())
                 || (creator.duetDisabled() && !options.disableDuet())
