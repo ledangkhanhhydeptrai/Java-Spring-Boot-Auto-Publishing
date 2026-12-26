@@ -222,9 +222,22 @@ public class CompanySheetDispatchGuard {
     Optional<VerifiedSource> verifyDraftSourceTarget(Row r, java.util.function.Consumer<CompanySheetCompletedDraftRules.Decision> result){
         return verifySourceTarget(r,true,result);
     }
+    // Manual cancellation recovery uses the same live content/account checks,
+    // with the shared read budget. No claim or publish is performed here.
+    void verifyCancelledRetry(Row r,UUID job,String snapshot){
+        var verified=verifySourceTarget(r,false,ignored -> {},true)
+                .orElseThrow(() -> conflict("SOURCE_CHANGED_OR_INVALID"));
+        if(!Objects.equals(snapshot,verified.media())) throw conflict("MEDIA_CHANGED");
+        requireJobTarget(job,r,verified.targetExternalId());
+    }
     private Optional<VerifiedSource> verifySourceTarget(Row r,boolean allowCompletedDraft, java.util.function.Consumer<CompanySheetCompletedDraftRules.Decision> result){
+        return verifySourceTarget(r,allowCompletedDraft,result,false);
+    }
+    private Optional<VerifiedSource> verifySourceTarget(Row r,boolean allowCompletedDraft, java.util.function.Consumer<CompanySheetCompletedDraftRules.Decision> result,boolean budgeted){
         try {
-            var grid=google.read(r.spreadsheet(),r.gid(),r.number(),google.token(r.workspace()));
+            var token=google.token(r.workspace());
+            var grid=budgeted?google.readReceipt(r.workspace(),r.spreadsheet(),r.gid(),r.number(),token):
+                    google.read(r.spreadsheet(),r.gid(),r.number(),token);
             CompanySheetRows.validateHeader(grid.header());
             var source=CompanySheetRows.parse(r.number(),grid.row(),"THREADS".equals(r.platform()));
             if(allowCompletedDraft && "THREADS".equals(r.platform())
