@@ -60,7 +60,7 @@ final class CompanyThreadsImageOptimizer {
                 int w = reader.getWidth(0), h = reader.getHeight(0);
                 if (w < 1 || h < 1 || (long) w * h > 120_000_000L)
                     throw new IOException("Image pixel budget exceeded");
-                int sample = Math.max(1, Math.max(w,h) / 4096);
+                int sample = Math.max(1, (Math.max(w,h) + 4095) / 4096);
                 var param = reader.getDefaultReadParam();
                 param.setSourceSubsampling(sample,sample,0,0);
                 BufferedImage source = reader.read(0,param);

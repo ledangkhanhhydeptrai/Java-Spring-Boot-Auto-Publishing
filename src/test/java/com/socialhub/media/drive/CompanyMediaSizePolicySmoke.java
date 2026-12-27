@@ -23,11 +23,14 @@ public final class CompanyMediaSizePolicySmoke {
         long mb=1024L*1024;
         var legacy=new DriveMediaPlan.Limits(3000,5000,10,10*mb,50*mb,1024*mb);
         var threads=CompanyMediaSizePolicy.resolve("THREADS","v23.0",95,legacy);
-        check(threads.maxVideo()==95*mb && threads.maxImage()==30*1024L*1024);
+        check(threads.maxVideo()==95*mb && threads.maxImage()==50*1024L*1024);
         check(plan(threads,"video/mp4",75*mb,true).bytes()==75*mb);
         reject(legacy,"video/mp4",75*mb);
         reject(threads,"video/mp4",95*mb+1);
-        reject(threads,"image/jpeg",30*1024L*1024+1);
+        reject(threads,"image/jpeg",50*1024L*1024+1);
+        check(plan(threads,"image/jpeg",40*mb,true).bytes()==40*mb);
+        check(plan(threads,"image/jpeg",50*mb,true).bytes()==50*mb);
+        reject(legacy,"image/jpeg",40*mb);
         check(plan(threads,"image/jpeg",12_505_020,true).bytes()==12_505_020);
         check(plan(threads,"image/jpeg",8_000_000,true).bytes()==8_000_000);
         var page23=CompanyMediaSizePolicy.resolve("FACEBOOK_PAGE","v23.0",95,legacy);

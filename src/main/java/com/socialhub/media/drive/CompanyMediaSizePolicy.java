@@ -11,7 +11,7 @@ public final class CompanyMediaSizePolicy {
     static final long TRANSPORT_IMAGE_MAX = 10 * MIB; // DriveMediaPlan.Limits
     static final long THREADS_VIDEO_MAX = 1_000_000_000L;
     static final long THREADS_IMAGE_MAX = 8_000_000L;
-    static final long THREADS_IMAGE_INPUT_MAX = 30 * MIB;
+    static final long THREADS_IMAGE_INPUT_MAX = 50 * MIB;
     private CompanyMediaSizePolicy() {}
 
     static DriveMediaPlan.Limits resolve(String platform, String graphVersion, int transferVideoMb,
