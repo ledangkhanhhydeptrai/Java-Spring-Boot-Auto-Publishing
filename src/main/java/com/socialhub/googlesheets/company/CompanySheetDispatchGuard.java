@@ -261,7 +261,7 @@ public class CompanySheetDispatchGuard {
             }
             if("THREADS".equals(r.platform()) && source.reason()==CompanySheetRows.Reason.NOT_APPROVED) throw conflict("SOURCE_NOT_APPROVED");
             boolean eligible=source.reason()==CompanySheetRows.Reason.ELIGIBLE;
-            boolean fingerprintMatches=r.fingerprint().equals(source.fingerprint());
+            boolean fingerprintMatches=CompanySheetDraftRules.matchesFingerprint(source,r.fingerprint(),"THREADS".equals(r.platform()));
             boolean contentMatches=r.content().equals(source.content());
             if("THREADS".equals(r.platform()) && !Objects.toString(r.topic(),"").strip().equals(source.topic()))
                 throw conflict("SOURCE_TOPIC_CHANGED");

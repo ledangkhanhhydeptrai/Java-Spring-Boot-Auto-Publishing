@@ -311,6 +311,7 @@ public class CompanySheetDraftService {
                 return new DuplicateDetail("UNKNOWN_HISTORY", first.brand(), first.row(), first.platform());
             if (evidence == CompanySheetDraftRules.MediaEvidence.SAME_MEDIA) {
                 boolean same = source.equals(first.source());
+                if (CompanySheetDraftRules.allowSameSourceMediaReuse(row, same, first.row())) continue;
                 if (same || exact == null || (!"SAME_SOURCE_MEDIA".equals(exact.kind()) && !"THREADS".equals(first.platform())))
                     exact = new DuplicateDetail(same ? "SAME_SOURCE_MEDIA" : "OTHER_SOURCE_MEDIA",
                             first.brand(), first.row(), first.platform());
@@ -492,7 +493,8 @@ public class CompanySheetDraftService {
                     if (Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM publishing_jobs WHERE post_id=?) OR EXISTS(SELECT 1 FROM group_publishing_tasks WHERE post_id=?)", Boolean.class, post, post)))
                         throw conflict("Import bất ngờ tạo job; rollback");
                     if (db.update("INSERT INTO company_sheet_draft_rows(source_id,source_row_number,fingerprint,post_id,hold_reason,subject) VALUES(?,?,?,?,?,?)",
-                            source, row.rowNumber(), row.fingerprint(), post, plan.heldRows().contains(row.rowNumber()) ? "CROSS_SOURCE_DUPLICATE" : null, row.subject()) != 1)
+                            source, row.rowNumber(), CompanySheetDraftRules.bindingFingerprint(row, "THREADS".equals(p.targetPlatform())),
+                            post, plan.heldRows().contains(row.rowNumber()) ? "CROSS_SOURCE_DUPLICATE" : null, row.subject()) != 1)
                         throw conflict("Không lưu được liên kết nguồn; rollback");
                 }
                 return new Result(source, imported.id(), selected.size(), p.nextRow(), false, invalid, resume, uploadRetry);

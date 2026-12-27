@@ -33,16 +33,39 @@ public final class CompanySheetDraftRules {
         Binding previous = prior.get(row.rowNumber());
         if (previous != null) {
             if (!previous.postExists()) return Decision.POST_REMOVED;
-            return previous.fingerprint().equals(row.fingerprint()) ? Decision.ALREADY_IMPORTED : Decision.SOURCE_CHANGED;
+            return matchesFingerprint(row, previous.fingerprint(), mediaAware) ? Decision.ALREADY_IMPORTED : Decision.SOURCE_CHANGED;
         }
-        if (priorFingerprints.contains(row.fingerprint())) return Decision.DUPLICATE_SOURCE;
-        if (workspaceHasContent || !seenContent.add(mediaAware?contentMediaIdentity(row):row.content())) return Decision.DUPLICATE_CONTENT;
+        String identity = bindingFingerprint(row, mediaAware);
+        if (priorFingerprints.contains(identity)) return Decision.DUPLICATE_SOURCE;
+        // A deliberately approved captionless row is a distinct publication intent.
+        // Keep page-level dedup for the same row and all ordinary captioned posts.
+        if (workspaceHasContent || !seenContent.add(reusableMediaOnly(row, mediaAware)
+                ? identity : mediaAware ? contentMediaIdentity(row) : row.content())) return Decision.DUPLICATE_CONTENT;
         if (!accountAvailable) return Decision.NO_ACCOUNT;
         if (row.content().length() > 32767 || row.topic().length() > 255 || mediaCell(row).length() > 32767)
             return Decision.CELL_TOO_LARGE;
         return Decision.READY;
     }
-    /** Same caption + same media identities (even reordered or alternative Drive URL) remains duplicate. */
+    static boolean reusableMediaOnly(CompanySheetRows.Row row, boolean threads) {
+        return threads && row.reason() == CompanySheetRows.Reason.ELIGIBLE
+                && row.content().isBlank() && !row.media().isEmpty() && row.fingerprint() != null;
+    }
+    // The database has UNIQUE(source_id, fingerprint). Use row-scoped hashes for
+    // new captionless Threads bindings, while leaving all historical hashes intact.
+    static String bindingFingerprint(CompanySheetRows.Row row, boolean threads) {
+        return reusableMediaOnly(row, threads)
+                ? fingerprint(List.of("company-threads-media-row-v1", Integer.toString(row.rowNumber()), row.fingerprint()))
+                : row.fingerprint();
+    }
+    static boolean matchesFingerprint(CompanySheetRows.Row row, String stored, boolean threads) {
+        if (row.reason() != CompanySheetRows.Reason.ELIGIBLE || stored == null) return false;
+        return stored.equals(row.fingerprint()) || stored.equals(bindingFingerprint(row, threads));
+    }
+    static boolean allowSameSourceMediaReuse(CompanySheetRows.Row row, boolean sameSource, Integer otherRow) {
+        return sameSource && otherRow != null && otherRow >= 2 && otherRow != row.rowNumber()
+                && reusableMediaOnly(row, true);
+    }
+    /** Same caption + same media identities remain duplicate except for explicitly approved captionless rows in the same Sheet. */
     static List<String> mediaIdentities(List<String> urls) {
         return urls.stream().map(url->{
             var source=DriveMediaPlan.parse(url);

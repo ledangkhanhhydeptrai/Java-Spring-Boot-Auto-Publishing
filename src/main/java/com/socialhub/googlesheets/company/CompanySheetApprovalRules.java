@@ -30,7 +30,7 @@ final class CompanySheetApprovalRules {
                 || !Objects.toString(copy.get(12), "").isBlank()) return FailurePlan.HOLD;
         copy.set(6, "Đăng");
         var parsed = CompanySheetRows.parse(row, copy,true);
-        if (parsed.reason() != CompanySheetRows.Reason.ELIGIBLE || !fingerprint.equals(parsed.fingerprint()))
+        if (parsed.reason() != CompanySheetRows.Reason.ELIGIBLE || !CompanySheetDraftRules.matchesFingerprint(parsed,fingerprint,true))
             return FailurePlan.HOLD;
         return current == Status.FAILED ? FailurePlan.ALREADY_WRITTEN : FailurePlan.WRITE;
     }

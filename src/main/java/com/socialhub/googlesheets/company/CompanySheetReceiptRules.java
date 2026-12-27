@@ -74,7 +74,7 @@ public final class CompanySheetReceiptRules {
         while(copy.size()<25) copy.add("");
         copy.set(6,"Đăng"); copy.set(11,""); copy.set(12,"");
         var parsed=CompanySheetRows.parse(row,copy,allowMixedThreads);
-        if(parsed.reason()!=CompanySheetRows.Reason.ELIGIBLE || !fingerprint.equals(parsed.fingerprint()))
+        if(parsed.reason()!=CompanySheetRows.Reason.ELIGIBLE || !CompanySheetDraftRules.matchesFingerprint(parsed,fingerprint,allowMixedThreads))
             return result(State.REVIEW_SOURCE);
         if(status.equals("hoàn thành") && link.equals(url)) {
             if (formulaTime) return result(timeReady && !time.isBlank() ? State.ALREADY_WRITTEN : State.WAIT_FORMULA_TIME);

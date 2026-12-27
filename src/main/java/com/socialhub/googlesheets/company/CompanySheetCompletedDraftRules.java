@@ -45,7 +45,7 @@ final class CompanySheetCompletedDraftRules {
         copy.set(6, "Đăng"); copy.set(11, ""); copy.set(12, "");
         var parsed = CompanySheetRows.parse(row, copy,true);
         return parsed.reason() == CompanySheetRows.Reason.ELIGIBLE
-                && fingerprint.equals(parsed.fingerprint()) && content.equals(parsed.content())
+                && CompanySheetDraftRules.matchesFingerprint(parsed,fingerprint,true) && content.equals(parsed.content())
                 ? (badTime ? Decision.INVALID_TIME : Decision.SKIP) : Decision.IDENTITY_CHANGED;
     }
 
