@@ -343,7 +343,8 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             }
 
             // 3. Dữ liệu dòng không hợp lệ.
-            if (row.content().isBlank()) {
+            if (row.content().isBlank() && !(companyThreads && row.media() != null
+                    && (row.mappedMedia() || !row.media().isEmpty()))) {
                 saveImportRow(
                         excelImport,
                         row,
@@ -383,6 +384,10 @@ public class ExcelImportServiceImpl implements ExcelImportService {
                             companyThreads?"THREADS":companyFanpage?"FACEBOOK_PAGE":"FACEBOOK_GROUP")
                         : mappedSession.resolve(row.firstMedia(),row.secondMedia(),row.explicitType());
             }
+            // Resolved media must exist before persisting a captionless company post.
+            // A mapping failure must not create an empty Post.
+            if (row.content().isBlank() && (mappedAssets == null ? row.media().isEmpty() : mappedAssets.isEmpty()))
+                throw badRequest("Company Threads post requires verified media when content is empty");
             // 6. Tạo Post.
             Post post = new Post();
 

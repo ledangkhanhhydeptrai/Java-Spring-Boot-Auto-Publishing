@@ -57,6 +57,24 @@ public class PostApprovalServiceImpl implements PostApprovalService {
         return post;
     }
 
+    /** Only registered Company Sheet Threads posts with ready media may omit text. */
+    private boolean companyThreadsMediaOnly(Post post) {
+        if (post.getContent() == null || !post.getContent().isBlank()) return false;
+        return Boolean.TRUE.equals(entityManager.createNativeQuery("""
+                SELECT EXISTS (
+                    SELECT 1 FROM company_sheet_draft_rows d
+                    JOIN company_sheet_sources s ON s.id=d.source_id
+                    WHERE d.post_id=:post AND s.workspace_id=:workspace
+                      AND s.target_platform='THREADS' AND d.hold_reason IS NULL
+                      AND EXISTS (SELECT 1 FROM post_media m WHERE m.post_id=d.post_id)
+                      AND NOT EXISTS (SELECT 1 FROM post_media m WHERE m.post_id=d.post_id
+                          AND (m.public_url IS NULL OR btrim(m.public_url)=''
+                               OR m.media_type IS NULL OR m.media_type NOT IN ('IMAGE','VIDEO','REEL')))
+                )
+                """).setParameter("post", post.getId())
+                .setParameter("workspace", post.getWorkspace().getId()).getSingleResult());
+    }
+
     private PostApprovalDto.Status statusView(Post post) {
         UUID approvedBy = post.getApprovedBy() == null
                 ? null
@@ -122,8 +140,8 @@ public class PostApprovalServiceImpl implements PostApprovalService {
             );
         }
 
-        if (post.getContent() == null
-                || post.getContent().isBlank()) {
+        if ((post.getContent() == null || post.getContent().isBlank())
+                && !companyThreadsMediaOnly(post)) {
             throw new ApiException(
                     HttpStatus.BAD_REQUEST,
                     "Post content is required"
@@ -153,8 +171,8 @@ public class PostApprovalServiceImpl implements PostApprovalService {
             );
         }
 
-        if (post.getContent() == null
-                || post.getContent().isBlank()) {
+        if ((post.getContent() == null || post.getContent().isBlank())
+                && !companyThreadsMediaOnly(post)) {
             throw new ApiException(
                     HttpStatus.BAD_REQUEST,
                     "Post content is required"

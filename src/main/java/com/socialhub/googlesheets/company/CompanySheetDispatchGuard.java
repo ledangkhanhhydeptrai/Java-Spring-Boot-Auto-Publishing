@@ -269,7 +269,10 @@ public class CompanySheetDispatchGuard {
                     && r.subject()!=null && !r.subject().equals(source.subject()))
                 throw conflict("SOURCE_SUBJECT_CHANGED");
             boolean unsafeFormula=grid.unsafePublishResultFormula();
-            boolean tooLong="THREADS".equals(r.platform()) && !CompanyThreadsLongText.supported(r.content());
+            // Empty captions are valid only when the live row is an eligible Threads
+            // media post. The fingerprint and exact stored media checks still apply.
+            boolean tooLong="THREADS".equals(r.platform()) && !r.content().isEmpty()
+                    && !CompanyThreadsLongText.supported(r.content());
             if(!eligible || !fingerprintMatches || !contentMatches || unsafeFormula || tooLong){
                 if("THREADS".equals(r.platform())) org.slf4j.LoggerFactory.getLogger(getClass()).info(
                     "Company Sheet source check rejected source={} row={} reason={} fingerprintMatches={} contentMatches={} unsafeFormula={} tooLong={}",

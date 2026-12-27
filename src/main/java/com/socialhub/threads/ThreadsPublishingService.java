@@ -788,8 +788,9 @@ public class ThreadsPublishingService {
         boolean publishStarted = false;
         SocialAccount attemptedAccount = null;
         try {
-            if (claim.text() == null || claim.text().isBlank() || (claim.part() == null && claim.text().codePointCount(0, claim.text().length()) > 500))
-                throw new IllegalArgumentException("Threads text must contain 1-500 characters");
+            if (claim.text() == null || (claim.text().isBlank() && company == null)
+                    || (claim.part() == null && claim.text().codePointCount(0, claim.text().length()) > 500))
+                throw new IllegalArgumentException("Threads text must contain 1-500 characters unless a Company Sheet media post");
             SocialAccount account = accounts.findById(claim.accountId()).orElseThrow();
             attemptedAccount = account;
             HttpClient http = routes.forAccount(claim.accountId());
@@ -806,6 +807,8 @@ public class ThreadsPublishingService {
             boolean mixedCompany = company != null && media.size() == 2
                     && "VIDEO".equals(media.get(0).sourceType()) && "IMAGE".equals(media.get(1).sourceType());
             validateMedia(media, dependency != null || mixedCompany);
+            if (claim.text().isBlank() && media.isEmpty())
+                throw new IllegalArgumentException("Empty Threads post requires media");
             if (dependency != null && !mediaSnapshot(media).equals(dependency.mediaHash()))
                 throw new IllegalStateException("Approved media snapshot changed; no Threads request");
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
@@ -1191,14 +1194,20 @@ public class ThreadsPublishingService {
         return mediaForm(item, child);
     }
 
+    /** Omit the text parameter entirely for a captionless Company Sheet media post. */
+    static String mediaCaptionForm(String text, boolean companySheet) {
+        return companySheet && text.isBlank() ? "" : "&text=" + enc(text);
+    }
+
     private String createThreadsContainer(HttpClient http, String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun, String topicSuffix, boolean companySheet) throws Exception {
         if (media.isEmpty()) {
+            if (text == null || text.isBlank()) throw new IllegalArgumentException("Empty Threads text post");
             return requireContainerId(post(http, base + "/threads", "media_type=TEXT&text=" + enc(text) + topicSuffix, token, jobId, attempt));
         }
         if (media.size() == 1) {
             MediaItem item = media.getFirst();
             String body = containerMediaForm(item, false, companySheet);
-            return requireContainerId(post(http, base + "/threads", body + "&text=" + enc(text) + topicSuffix, token, jobId, attempt));
+            return requireContainerId(post(http, base + "/threads", body + mediaCaptionForm(text, companySheet) + topicSuffix, token, jobId, attempt));
         }
         List<String> children = new ArrayList<>();
         for (MediaItem item : media) {
@@ -1210,7 +1219,7 @@ public class ThreadsPublishingService {
         // The last FINISHED response can precede availability of the child ID on
         // Meta's carousel-parent endpoint. No public post is created here.
         Thread.sleep(CAROUSEL_CHILD_SETTLE_MS);
-        String parentForm = "media_type=CAROUSEL&children=" + enc(String.join(",", children)) + "&text=" + enc(text) + topicSuffix;
+        String parentForm = "media_type=CAROUSEL&children=" + enc(String.join(",", children)) + mediaCaptionForm(text, companySheet) + topicSuffix;
         boolean transientRetried = false;
         for (int parentTry = 1; parentTry <= CAROUSEL_PARENT_MAX_ATTEMPTS; parentTry++) {
             try {

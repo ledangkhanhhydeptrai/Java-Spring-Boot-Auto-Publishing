@@ -58,7 +58,7 @@ public final class CompanySheetRows {
         if (number < 2) throw new IllegalArgumentException("Data row must start at 2");
         Objects.requireNonNull(cells, "cells");
         String main = cell(cells, 2), cta = cell(cells, 3), topic = cell(cells, 5), subject = cell(cells, 1);
-        String content = cta.isBlank() ? main : main + "\n\n" + cta;
+        String content = cta.isBlank() ? main : main.isBlank() ? cta : main + "\n\n" + cta;
         String status = cell(cells, 6), type = normalized(cell(cells, 10));
         boolean aggregate = !cell(cells, 4).isBlank();
         boolean structured = false;
@@ -80,7 +80,9 @@ public final class CompanySheetRows {
                     });
         if (!cell(cells, 12).isBlank())
             return rejected(number, Reason.EXISTING_PUBLISH_TIME, content, topic, subject, status, cta, aggregate, "M có thời gian nhưng thiếu link; cần đối soát");
-        if (main.isBlank())
+        // The Threads Company Sheet mode permits media-only posts. Text and other
+        // platforms still require column C; O:Y must pass all media checks below.
+        if (main.isBlank() && (!allowMixedThreads || !structured || type.equals("text")))
             return rejected(number, Reason.MISSING_CONTENT, content, topic, subject, status, cta, aggregate, "Thiếu nội dung chính ở C");
         // Only an explicit Text row may have no media. Reject stale media instead
         // of silently publishing text and dropping the company's attachments.
