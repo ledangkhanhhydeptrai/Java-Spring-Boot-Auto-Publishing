@@ -111,26 +111,40 @@ public class CloudinaryStorageService {
     public String uploadThreadsOptimizedImage(byte[] imageBytes, String publicId) {
         if (imageBytes == null || imageBytes.length == 0 || imageBytes.length > 30L * 1024 * 1024)
             throw new IllegalArgumentException("Invalid Threads image input");
+        // Request structured SDK errors locally; retain exactly the same upload parameters and receipt checks.
+        Map<?, ?> result;
         try {
-            Map<?, ?> result = cloudinary.uploader().upload(imageBytes, ObjectUtils.asMap(
+            result = cloudinary.uploader().upload(imageBytes, ObjectUtils.asMap(
                     "resource_type", "image", "folder", "socialhub/posts",
                     "public_id", publicId, "overwrite", false, "unique_filename", false,
-                    "format", "jpg", "transformation", "a_auto/c_limit,w_2048,h_2048/b_white,q_80"));
-            Object secureUrl = result.get("secure_url");
-            if (!(secureUrl instanceof String url) || !CloudinaryImageUrl.isJpegDeliveryUrl(url)
-                    || !"image".equals(result.get("resource_type"))
-                    || !"jpg".equals(result.get("format"))
-                    || !(result.get("bytes") instanceof Number bytes)
-                    || bytes.longValue() <= 0 || bytes.longValue() > 8_000_000L
-                    || !(result.get("width") instanceof Number width) || width.longValue() <= 0 || width.longValue() > 2048
-                    || !(result.get("height") instanceof Number height) || height.longValue() <= 0 || height.longValue() > 2048)
-                throw new IllegalStateException("Unverified Threads image receipt");
-            log.info("[CLOUDINARY] Threads optimized image verified inputBytes={} outputBytes={}", imageBytes.length, bytes.longValue());
-            return url;
+                    "format", "jpg", "transformation", "a_auto/c_limit,w_2048,h_2048/b_white,q_80",
+                    "return_error", true));
         } catch (IOException | RuntimeException ex) {
-            log.warn("[CLOUDINARY] Threads image optimization failed type={}", ex.getClass().getSimpleName());
+            var diagnostic = CloudinaryThreadsImageDiagnostic.fromException(ex);
+            log.warn("[CLOUDINARY] Threads image optimization failed inputBytes={} providerHttp={} reason={} type={}",
+                    imageBytes.length, diagnostic.httpStatus(), diagnostic.reason(), ex.getClass().getSimpleName());
             throw new IllegalStateException("Cloudinary Threads image optimization failed");
         }
+        if (result != null && result.containsKey("error")) {
+            var diagnostic = CloudinaryThreadsImageDiagnostic.fromError(result.get("error"));
+            log.warn("[CLOUDINARY] Threads image optimization failed inputBytes={} providerHttp={} reason={}",
+                    imageBytes.length, diagnostic.httpStatus(), diagnostic.reason());
+            throw new IllegalStateException("Cloudinary Threads image optimization failed");
+        }
+        Object secureUrl = result == null ? null : result.get("secure_url");
+        if (!(secureUrl instanceof String url) || !CloudinaryImageUrl.isJpegDeliveryUrl(url)
+                || !"image".equals(result.get("resource_type"))
+                || !"jpg".equals(result.get("format"))
+                || !(result.get("bytes") instanceof Number bytes)
+                || bytes.longValue() <= 0 || bytes.longValue() > 8_000_000L
+                || !(result.get("width") instanceof Number width) || width.longValue() <= 0 || width.longValue() > 2048
+                || !(result.get("height") instanceof Number height) || height.longValue() <= 0 || height.longValue() > 2048) {
+            log.warn("[CLOUDINARY] Threads image optimization failed inputBytes={} reason=UNVERIFIED_RECEIPT",
+                    imageBytes.length);
+            throw new IllegalStateException("Cloudinary Threads image optimization failed");
+        }
+        log.info("[CLOUDINARY] Threads optimized image verified inputBytes={} outputBytes={}", imageBytes.length, bytes.longValue());
+        return url;
     }
 
     public String uploadVideo(
