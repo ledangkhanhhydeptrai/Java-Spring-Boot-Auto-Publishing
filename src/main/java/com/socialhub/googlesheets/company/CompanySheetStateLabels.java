@@ -105,6 +105,8 @@ final class CompanySheetStateLabels {
             case "NO_CONFIRMED_RECEIPT" -> "Chưa có kết quả đăng được xác nhận";
             case "NO_UNIQUE_JOB" -> "Không xác định được một tác vụ đăng duy nhất";
             case "INVALID_RECEIPT" -> "Kết quả đăng không hợp lệ";
+            case "DRAFT_REFRESHED" -> "Đã đồng bộ bản nháp — chờ kiểm tra trước khi đăng";
+            case "DRAFT_REFRESH_DUPLICATE" -> "Nội dung trùng dòng khác — cần đối soát";
             case "SOURCE_CHANGED_OR_INVALID" -> "Nguồn đã thay đổi hoặc không hợp lệ";
             case "SOURCE_OR_MEDIA_INVALID" -> "Nguồn hoặc tệp đính kèm không hợp lệ";
             case "SOURCE_AUTH_CHANGED" -> "Quyền nguồn đã thay đổi";

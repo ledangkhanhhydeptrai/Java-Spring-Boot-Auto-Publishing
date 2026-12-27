@@ -288,6 +288,10 @@ public class CompanySheetDraftService {
      * Same-source and unknown-history conflicts always take precedence over other-source matches.
      */
     private DuplicateDetail workspaceDuplicate(UUID w, UUID source, CompanySheetRows.Row row, boolean mediaAware) {
+        return workspaceDuplicate(w,source,row,mediaAware,null);
+    }
+
+    private DuplicateDetail workspaceDuplicate(UUID w, UUID source, CompanySheetRows.Row row, boolean mediaAware, UUID excludedPost) {
         if (!mediaAware) return Boolean.TRUE.equals(db.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM posts WHERE workspace_id=? AND content=?)", Boolean.class, w, row.content()))
                 ? new DuplicateDetail("WORKSPACE_CONTENT", null, null, null) : null;
@@ -297,9 +301,9 @@ public class CompanySheetDraftService {
                 FROM posts p LEFT JOIN post_media pm ON pm.post_id=p.id
                 LEFT JOIN company_sheet_draft_rows d ON d.post_id=p.id
                 LEFT JOIN company_sheet_sources s ON s.id=d.source_id AND s.workspace_id=p.workspace_id
-                WHERE p.workspace_id=? AND p.content=? ORDER BY p.id,pm.display_order,pm.id
+                WHERE p.workspace_id=? AND p.content=? AND p.id IS DISTINCT FROM CAST(? AS uuid) ORDER BY p.id,pm.display_order,pm.id
                 """, (rs, n) -> new ExistingMedia(rs.getObject(1, UUID.class), rs.getBoolean(2), rs.getBoolean(3), rs.getString(4),
-                rs.getObject(5, UUID.class), rs.getString(6), rs.getObject(7, Integer.class), rs.getString(8)), w, row.content());
+                rs.getObject(5, UUID.class), rs.getString(6), rs.getObject(7, Integer.class), rs.getString(8)), w, row.content(), excludedPost);
         Map<UUID, List<ExistingMedia>> byPost = new LinkedHashMap<>();
         for (var media : existing) byPost.computeIfAbsent(media.post(), key -> new ArrayList<>()).add(media);
         DuplicateDetail exact = null;
@@ -534,6 +538,11 @@ public class CompanySheetDraftService {
     }
 
     CompanySheetMediaBatch prepareMediaBatch(UUID w, UUID source, UUID claim, List<CompanySheetRows.Row> rows, boolean incremental, String platform) {
+        return prepareMediaBatch(w,source,rows,incremental,platform,()->requireAutomaticClaim(w,source,claim));
+    }
+
+    private CompanySheetMediaBatch prepareMediaBatch(UUID w, UUID source, List<CompanySheetRows.Row> rows,
+                                                     boolean incremental, String platform, Runnable authorize) {
         int uploaded = 0;
         long started = System.nanoTime();
         Set<String> checked = new HashSet<>();
@@ -548,7 +557,7 @@ public class CompanySheetDraftService {
                 if (!DriveMediaCenterService.containsDrive(url, "")) continue;
                 String key = media.expectedType() + "\n" + url;
                 if (checked.contains(key)) continue;
-                requireAutomaticClaim(w, source, claim);
+                authorize.run();
                 if (drive.beginThreadsImport(w) == null) throw conflict("Cần bật Persistent Drive Mapping");
                 String stage = "RESTORE";
                 try {
@@ -560,7 +569,7 @@ public class CompanySheetDraftService {
                             if (incremental) return batch.yieldBefore(row.rowNumber());
                             throw new MediaPreparationPending();
                         }
-                        requireAutomaticClaim(w, source, claim);
+                        authorize.run();
                         stage = "CONVERT";
                         // Count attempts, not only successes, against the existing upload budget.
                         uploaded++;
@@ -654,6 +663,122 @@ public class CompanySheetDraftService {
         if (!expected.equals(item.type())) throw new RowMediaMismatch("MEDIA_TYPE_MISMATCH");
         if (item.driveFileId() == null || item.driveFileId().isBlank())
             throw new RowMediaMismatch("MEDIA_FILE_ID_MISSING");
+    }
+
+    // Only called by the authorized live Threads dispatcher after a source mismatch.
+    // Never detach/rebind the post or create an import/job. A failed refresh rolls
+    // back the post, fingerprint and all media bindings together.
+    boolean refreshUnclaimedThreadsDraft(CompanySheetDispatchGuard guard, CompanySheetDispatchGuard.Row old) {
+        if (!"THREADS".equals(old.platform()) || !importEnabled("THREADS") || !slots.tryAcquire()) return false;
+        try (var lease=MaintenanceGate.tryEnter()) {
+            if (lease==null) return false;
+            Runnable authorize=()->{
+                if (!guard.draft(old.source(),old.number(),false).equals(old) || !refreshable(old))
+                    throw conflict("SOURCE_CHANGED_OR_INVALID");
+            };
+            authorize.run();
+            var candidate=guard.readRefreshCandidate(old);
+            var row=candidate.row();
+            requireRefreshUnique(old,row);
+            var before=refreshMediaSnapshot(old.post(),false);
+            // Reuse the same verified, bounded preparation path as discovery.
+            var batch=prepareMediaBatch(old.workspace(),old.source(),List.of(row),true,"THREADS",authorize);
+            if (!batch.readyRows().contains(row.rowNumber())) return false;
+            authorize.run();
+            List<com.socialhub.media.drive.DriveThreadsImportRules.Asset> assets=List.of();
+            if (!row.media().isEmpty()) {
+                var session=drive.beginThreadsSheetImport(old.workspace(),1);
+                assets=session==null?CompanySheetDraftRefreshRules.directAssets(row):
+                        session.resolveCompany(CompanySheetDraftRules.mediaCell(row),"",
+                            CompanySheetDraftRules.explicitType(row),"THREADS");
+            }
+            final var verified=List.copyOf(assets);
+            if (!CompanySheetDraftRefreshRules.assetsMatch(row,verified))
+                throw conflict("SOURCE_CHANGED_OR_INVALID");
+            // Re-read after potentially slow upload/normalization, before taking DB locks.
+            if (!candidate.equals(guard.readRefreshCandidate(old))) throw conflict("SOURCE_CHANGED_OR_INVALID");
+            return Boolean.TRUE.equals(tx.execute(st->{
+                if (!Boolean.TRUE.equals(db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))",
+                        Boolean.class,"sheet-draft:"+old.workspace()))) throw busy();
+                var locked=guard.draft(old.source(),old.number(),true);
+                if (!locked.equals(old) || !refreshable(old)
+                        || !before.equals(refreshMediaSnapshot(old.post(),true)))
+                    throw conflict("SOURCE_CHANGED_OR_INVALID");
+                requireRefreshUnique(old,row);
+                if (db.update("""
+                    UPDATE posts SET content=?,topic=? WHERE id=? AND workspace_id=? AND status='DRAFT'
+                        AND approval_status='NOT_SUBMITTED' AND scheduled_at IS NULL
+                    """,row.content(),row.topic(),old.post(),old.workspace())!=1)
+                    throw conflict("SOURCE_CHANGED_OR_INVALID");
+                db.update("DELETE FROM post_media WHERE post_id=?",old.post());
+                boolean mapped=verified.stream().anyMatch(a->a.mappingKey()!=null);
+                int order=0;
+                for (var asset:verified) {
+                    UUID media=UUID.randomUUID();
+                    if (db.update("""
+                        INSERT INTO post_media(id,post_id,source_url,public_url,media_type,display_order)
+                        VALUES(?,?,?,?,?,?)
+                        """,media,old.post(),asset.sourceUrl(),asset.publicUrl(),asset.type(),order++)!=1)
+                        throw conflict("SOURCE_CHANGED_OR_INVALID");
+                    if (mapped && db.update("""
+                        INSERT INTO drive_import_media_bindings(post_media_id,workspace_id,source_ordinal,source_url,asset_key,media_type)
+                        VALUES(?,?,?,?,?,?)
+                        """,media,old.workspace(),asset.sourceOrdinal(),asset.sourceUrl(),asset.mappingKey(),asset.type())!=1)
+                        throw conflict("SOURCE_CHANGED_OR_INVALID");
+                }
+                verifyMedia(old.workspace(),old.post(),row);
+                if (db.update("""
+                    UPDATE company_sheet_draft_rows SET fingerprint=?,subject=?
+                    WHERE source_id=? AND source_row_number=? AND post_id=? AND fingerprint=? AND hold_reason IS NULL
+                    """,CompanySheetDraftRules.bindingFingerprint(row,true),row.subject(),old.source(),old.number(),old.post(),old.fingerprint())!=1)
+                    throw conflict("SOURCE_CHANGED_OR_INVALID");
+                return true;
+            }));
+        } finally { slots.release(); }
+    }
+
+    private record RefreshMedia(UUID id,String source,String url,String type,int ordinal) {}
+    private List<RefreshMedia> refreshMediaSnapshot(UUID post,boolean lock) {
+        return db.query("""
+            SELECT id,source_url,public_url,media_type,display_order FROM post_media
+            WHERE post_id=? ORDER BY display_order,id
+            """+(lock?" FOR UPDATE":""),(rs,n)->new RefreshMedia(rs.getObject(1,UUID.class),
+                rs.getString(2),rs.getString(3),rs.getString(4),rs.getInt(5)),post);
+    }
+
+    private boolean refreshable(CompanySheetDispatchGuard.Row old) {
+        return Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS(SELECT 1 FROM posts p JOIN company_sheet_draft_rows d ON d.post_id=p.id
+                WHERE p.id=? AND p.workspace_id=? AND d.source_id=? AND d.source_row_number=?
+                  AND p.status='DRAFT' AND p.approval_status='NOT_SUBMITTED' AND p.scheduled_at IS NULL
+                  AND p.approved_at IS NULL AND p.approved_by IS NULL
+                  AND p.source_row_number=d.source_row_number
+                  AND EXISTS(SELECT 1 FROM excel_import_rows r WHERE r.post_id=p.id
+                    AND r.import_id=p.import_id AND r.source_row_number=d.source_row_number)
+                  AND (SELECT count(*) FROM excel_import_rows r WHERE r.post_id=p.id)=1
+                  AND d.hold_reason IS NULL
+                  AND NOT EXISTS(SELECT 1 FROM publishing_jobs j WHERE j.post_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM group_publishing_tasks t WHERE t.post_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM post_approvals a WHERE a.post_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM google_sheet_queue_rows q WHERE q.post_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM fanpage_media_preparations f WHERE f.parent_post_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM fanpage_media_parts f WHERE f.child_post_id=p.id)
+                  AND NOT EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs j WHERE j.source_id=d.source_id AND j.source_row_number=d.source_row_number)
+                  AND NOT EXISTS(SELECT 1 FROM company_sheet_group_tasks t WHERE t.source_id=d.source_id AND t.source_row_number=d.source_row_number)
+                  AND NOT EXISTS(SELECT 1 FROM company_sheet_receipt_writeback r WHERE r.source_id=d.source_id AND r.source_row_number=d.source_row_number)
+                  AND NOT EXISTS(SELECT 1 FROM company_sheet_failure_writeback r WHERE r.source_id=d.source_id AND r.source_row_number=d.source_row_number))
+            """,Boolean.class,old.post(),old.workspace(),old.source(),old.number()));
+    }
+
+    // Other managed rows, even already published, and unknown history are never
+    // overwritten or reassigned. Reuse of media alone follows the existing rule.
+    private void requireRefreshUnique(CompanySheetDispatchGuard.Row old,CompanySheetRows.Row row) {
+        if (workspaceDuplicate(old.workspace(),old.source(),row,true,old.post())!=null
+                || Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM company_sheet_draft_rows WHERE source_id=?
+                        AND source_row_number<>? AND fingerprint=?)
+                    """,Boolean.class,old.source(),old.number(),CompanySheetDraftRules.bindingFingerprint(row,true))))
+            throw conflict("DRAFT_REFRESH_DUPLICATE");
     }
 
     private void verifyMedia(UUID w, UUID post, CompanySheetRows.Row row) {

@@ -43,6 +43,8 @@ public class CompanySheetDispatchService implements DisposableBean {
     private CompanySheetTimeBackfill timeBackfill;
     @org.springframework.beans.factory.annotation.Autowired
     private CompanySheetThreadsVideoDrafts videoDrafts;
+    @org.springframework.beans.factory.annotation.Autowired
+    private CompanySheetDraftService draftRefresh;
     private final AtomicBoolean busy=new AtomicBoolean();
     private final CompanySheetScalePilot scalePilot;
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
@@ -439,6 +441,15 @@ public class CompanySheetDispatchService implements DisposableBean {
                 try { checked=threads?guard.verifyDraftSourceTarget(draft,result::set):Optional.of(guard.verifySourceTarget(draft)); }
                 catch(ApiException error) {
                     if(threads) SheetCompletionView.observe(s.workspace(),s.source(),work.row(),draft.post(),draft.fingerprint(),null);
+                    if(threads && error instanceof CompanySheetDispatchGuard.DraftRefreshRequired){
+                        if(draftRefresh.refreshUnclaimedThreadsDraft(guard,draft)){
+                            LoggerFactory.getLogger(getClass()).info("Company Sheet draft refreshed source={} row={} post={}",s.source(),work.row(),draft.post());
+                            // Publish only on a later normal pass with fresh approval,
+                            // media verification, account mapping and ordered-row checks.
+                            state(s,"DRAFT_REFRESHED",1);return;
+                        }
+                        state(s,"WAIT_MEDIA",60);return;
+                    }
                     if(threads && error.status==HttpStatus.CONFLICT && error.getMessage()!=null && Set.of("SOURCE_NOT_APPROVED","SOURCE_CHANGED_OR_INVALID",
                             "ACCOUNT_KEY_MISSING","ACCOUNT_KEY_INVALID_OR_CONFLICT","ACCOUNT_KEY_NOT_FOUND","PAGE_ID_MISMATCH").contains(error.getMessage())) {
                         // Strict order: changed/invalid eligible drafts and account errors still block.

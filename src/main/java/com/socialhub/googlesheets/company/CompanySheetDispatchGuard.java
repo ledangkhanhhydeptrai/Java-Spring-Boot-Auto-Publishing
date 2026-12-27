@@ -210,6 +210,27 @@ public class CompanySheetDispatchGuard {
                 AND a.status='CONNECTED' AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL)
             """,Boolean.class,job,r.post(),r.workspace(),target))) throw conflict("CLAIM_ACCOUNT_CHANGED");
     }
+    // Fresh, quota-budgeted approval and exact target grid. This is a read only;
+    // the caller must still re-lock the unclaimed draft before modifying it.
+    static final class DraftRefreshRequired extends ApiException {
+        DraftRefreshRequired(){super(HttpStatus.CONFLICT,"SOURCE_CHANGED_OR_INVALID");}
+    }
+    record RefreshCandidate(CompanySheetRows.Row row, String pageId, String accountKey) {}
+    RefreshCandidate readRefreshCandidate(Row draft) {
+        if (!"THREADS".equals(draft.platform())) throw conflict("SOURCE_CHANGED_OR_INVALID");
+        try {
+            var grid=google.readReceipt(draft.workspace(),draft.spreadsheet(),draft.gid(),draft.number(),google.token(draft.workspace()));
+            CompanySheetRows.validateHeader(grid.header());
+            var row=CompanySheetRows.parse(draft.number(),grid.row(),true);
+            if (grid.unsafePublishResultFormula() || row.reason()!=CompanySheetRows.Reason.ELIGIBLE
+                    || !CompanySheetDraftRefreshRules.changed(draft,row)
+                    || !CompanySheetDraftRefreshRules.valid(row))
+                throw conflict("SOURCE_CHANGED_OR_INVALID");
+            return new RefreshCandidate(row,grid.row().get(8),grid.row().get(9));
+        } catch(InterruptedException ex){Thread.currentThread().interrupt();throw conflict("GOOGLE_INTERRUPTED");}
+        catch(IOException ex){throw conflict("GOOGLE_UNAVAILABLE");}
+        catch(IllegalArgumentException ex){throw conflict("SOURCE_OR_MEDIA_INVALID");}
+    }
     record VerifiedSource(String media,String targetExternalId,String subject) {}
     String verifySource(Row r){return verifySourceTarget(r).media();}
     VerifiedSource verifySourceTarget(Row r){
@@ -263,6 +284,9 @@ public class CompanySheetDispatchGuard {
             boolean eligible=source.reason()==CompanySheetRows.Reason.ELIGIBLE;
             boolean fingerprintMatches=CompanySheetDraftRules.matchesFingerprint(source,r.fingerprint(),"THREADS".equals(r.platform()));
             boolean contentMatches=r.content().equals(source.content());
+            if (allowCompletedDraft && "THREADS".equals(r.platform())
+                    && CompanySheetDraftRefreshRules.canRefresh(r,source,grid.unsafePublishResultFormula()))
+                throw new DraftRefreshRequired();
             if("THREADS".equals(r.platform()) && !Objects.toString(r.topic(),"").strip().equals(source.topic()))
                 throw conflict("SOURCE_TOPIC_CHANGED");
             if("THREADS".equals(r.platform()) && source.topic().isBlank()
