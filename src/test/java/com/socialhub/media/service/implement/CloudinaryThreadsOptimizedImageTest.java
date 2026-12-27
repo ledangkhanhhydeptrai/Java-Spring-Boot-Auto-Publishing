@@ -10,6 +10,19 @@ import static org.mockito.Mockito.*;
 
 class CloudinaryThreadsOptimizedImageTest {
     private static final String URL = "https://res.cloudinary.com/test/image/upload/v1/image.jpg";
+    @Test void preparedImageDoesNotRequestSecondTransformation() throws Exception {
+        Cloudinary cloudinary = mock(Cloudinary.class);
+        Uploader uploader = mock(Uploader.class);
+        when(cloudinary.uploader()).thenReturn(uploader);
+        byte[] input = {1,2,3};
+        when(uploader.upload(eq(input), anyMap())).thenAnswer(call -> {
+            Map<?,?> options = call.getArgument(1);
+            assertFalse(options.containsKey("transformation"));
+            assertEquals(false, options.get("overwrite"));
+            return Map.of("secure_url",URL,"resource_type","image","format","jpg","bytes",1000,"width",2048,"height",1024);
+        });
+        assertEquals(URL,new CloudinaryStorageService(cloudinary).uploadThreadsPreparedImage(input,"key"));
+    }
     @Test void validatesTransformedReceipt() throws Exception {
         Cloudinary cloudinary = mock(Cloudinary.class);
         Uploader uploader = mock(Uploader.class);

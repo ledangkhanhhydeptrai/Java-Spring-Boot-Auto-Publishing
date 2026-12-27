@@ -611,7 +611,15 @@ public class DriveMediaCenterService {
             if(!imageOptimizationSlot.tryAcquire()) throw new MediaUploadPending();
             try {
                 byte[] original=client(workspace).download(asset,true);
-                try { return cloudinary.uploadThreadsOptimizedImage(original,key); }
+                try {
+                    if (original.length > 10_000_000L) {
+                        byte[] prepared = CompanyThreadsImageOptimizer.prepareLarge(original,asset.mime());
+                        return cloudinary.uploadThreadsPreparedImage(prepared,key);
+                    }
+                    return cloudinary.uploadThreadsOptimizedImage(original,key);
+                } catch (java.io.IOException ex) {
+                    throw new MediaUploadPending();
+                }
                 catch(IllegalStateException ex) {
                     if(Thread.currentThread().isInterrupted()) throw ex;
                     throw new MediaUploadPending();

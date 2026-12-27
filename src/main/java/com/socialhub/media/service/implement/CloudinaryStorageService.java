@@ -109,16 +109,25 @@ public class CloudinaryStorageService {
 
     /** Incoming transformation: store a separate bounded JPEG, never overwrite the Drive original. */
     public String uploadThreadsOptimizedImage(byte[] imageBytes, String publicId) {
-        if (imageBytes == null || imageBytes.length == 0 || imageBytes.length > 30L * 1024 * 1024)
+        return uploadThreadsImage(imageBytes,publicId,false);
+    }
+
+    public String uploadThreadsPreparedImage(byte[] imageBytes, String publicId) {
+        return uploadThreadsImage(imageBytes,publicId,true);
+    }
+
+    private String uploadThreadsImage(byte[] imageBytes, String publicId, boolean prepared) {
+        if (imageBytes == null || imageBytes.length == 0 || imageBytes.length > (prepared ? 7_500_000L : 30L * 1024 * 1024))
             throw new IllegalArgumentException("Invalid Threads image input");
         // Request structured SDK errors locally; retain exactly the same upload parameters and receipt checks.
         Map<?, ?> result;
         try {
-            result = cloudinary.uploader().upload(imageBytes, ObjectUtils.asMap(
+            var options = ObjectUtils.asMap(
                     "resource_type", "image", "folder", "socialhub/posts",
                     "public_id", publicId, "overwrite", false, "unique_filename", false,
-                    "format", "jpg", "transformation", "a_auto/c_limit,w_2048,h_2048/b_white,q_80",
-                    "return_error", true));
+                    "format", "jpg", "return_error", true);
+            if (!prepared) options.put("transformation", "a_auto/c_limit,w_2048,h_2048/b_white,q_80");
+            result = cloudinary.uploader().upload(imageBytes, options);
         } catch (IOException | RuntimeException ex) {
             var diagnostic = CloudinaryThreadsImageDiagnostic.fromException(ex);
             log.warn("[CLOUDINARY] Threads image optimization failed inputBytes={} providerHttp={} reason={} type={}",
