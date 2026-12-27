@@ -787,6 +787,7 @@ public class ThreadsPublishingService {
         boolean requestStarted = false;
         boolean publishStarted = false;
         SocialAccount attemptedAccount = null;
+        CompanyThreadsPublishRecovery.Proof recoveryProof = null;
         try {
             if (claim.text() == null || (claim.text().isBlank() && company == null)
                     || (claim.part() == null && claim.text().codePointCount(0, claim.text().length()) > 500))
@@ -846,6 +847,12 @@ public class ThreadsPublishingService {
                     throw new IllegalStateException("Approved Company Sheet subject changed; no publish");
             }
             log.info("[THREADS] Publishing container | jobId={}, creationId={}", claim.jobId(), creationId);
+            // Save exact in-flight identity only for a non-multipart Company publication.
+            // The proof is persisted with the UNKNOWN attempt if the publish API returns HTTP 5xx.
+            if (company != null && part == null) {
+                recoveryProof = CompanyThreadsPublishRecovery.proof(creationId, userId,
+                        OffsetDateTime.now(), claim.text(), mediaSnapshot(media));
+            }
             publishStarted = true; // Any error after this point remains uncertain.
             JsonNode published = post(http, base + "/threads_publish", "creation_id=" + enc(creationId), token, claim.jobId(), claim.attempt());
             String postId = published.path("id").asText("");
@@ -965,6 +972,10 @@ public class ThreadsPublishingService {
             boolean uncertain = requestStarted && !safeFailure && !companySafe && !restrictedBeforePublish;
             String jobStatus = companyRetry ? "PENDING" : uncertain ? "NEEDS_REVIEW" : "FAILED";
             String attemptStatus = uncertain ? "UNKNOWN" : "FAILED";
+            final String attemptMessage = uncertain && publishStarted && recoveryProof != null
+                    && ex instanceof ThreadsApiException api && api.endpoint.endsWith("/threads_publish")
+                    && api.httpStatus >= 500 && api.httpStatus <= 599
+                    ? recoveryProof.encode() : message;
             tx.executeWithoutResult(s -> {
                 int changed = db.update("""
                         UPDATE publishing_jobs SET status=?,last_error=?,locked_until=NULL,
@@ -976,12 +987,217 @@ public class ThreadsPublishingService {
                 int attemptChanged = db.update("""
                         UPDATE publishing_attempts SET status=?,error_message=?,finished_at=NOW()
                         WHERE publishing_job_id=? AND attempt_number=? AND status='PROCESSING'
-                        """, attemptStatus, message, claim.jobId(), claim.attempt());
+                        """, attemptStatus, attemptMessage, claim.jobId(), claim.attempt());
                 if (attemptChanged != 1)
                     throw new IllegalStateException("Attempt state changed during failure handling; review required");
             });
             return new ThreadsPublishingController.Result(jobId, jobStatus, null, null, message);
         }
+    }
+
+    private record UncertainCompany(UUID account, String externalAccount, String text,
+                                    String media, String proof, int attempt) {}
+
+    // Same source/account/attempt and immutable submitted snapshot. Older UNKNOWN
+    // attempts without this machine proof remain on the manual review path.
+    private UncertainCompany uncertainCompany(UUID workspace, UUID job, boolean lock) {
+        var rows = db.query("""
+                SELECT a.id,a.external_account_id,p.content,m.media_snapshot,pa.error_message,j.attempt_count
+                FROM company_sheet_dispatch_jobs m
+                JOIN company_sheet_sources s ON s.id=m.source_id
+                JOIN company_sheet_dispatch_status l ON l.source_id=s.id
+                JOIN company_sheet_discovery dis ON dis.source_id=s.id AND dis.actor_user_id=l.actor_user_id
+                JOIN company_sheet_draft_rows d ON d.source_id=m.source_id AND d.source_row_number=m.source_row_number
+                JOIN publishing_jobs j ON j.id=m.job_id AND j.post_id=d.post_id
+                JOIN posts p ON p.id=j.post_id AND p.workspace_id=s.workspace_id
+                JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=s.workspace_id
+                JOIN publishing_attempts pa ON pa.publishing_job_id=j.id AND pa.attempt_number=j.attempt_count
+                WHERE s.workspace_id=? AND j.id=? AND s.target_platform='THREADS'
+                  AND s.desired_enabled AND l.live_enabled AND dis.auto_enabled AND l.actor_user_id=?
+                  AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
+                  AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
+                  AND j.status='NEEDS_REVIEW' AND j.external_post_id IS NULL
+                  AND j.published_at IS NULL AND j.published_url IS NULL AND j.locked_until IS NULL
+                  AND j.last_error='Threads result uncertain. Review Backend logs and Threads before any retry.'
+                  AND pa.status='UNKNOWN' AND pa.finished_at IS NOT NULL AND pa.finished_at>=pa.started_at
+                  AND pa.error_message LIKE 'COMPANY_THREADS_HTTP5XX_V1|%'
+                  AND NOT EXISTS(SELECT 1 FROM publishing_attempts old WHERE old.publishing_job_id=j.id
+                    AND old.attempt_number<>j.attempt_count AND old.status IN ('UNKNOWN','SUCCESS','PROCESSING'))
+                  AND NOT EXISTS(SELECT 1 FROM publishing_reviews r WHERE r.publishing_job_id=j.id AND r.attempt_number=j.attempt_count)
+                  AND NOT EXISTS(SELECT 1 FROM company_sheet_threads_parts t WHERE t.job_id=j.id)
+                  AND NOT EXISTS(SELECT 1 FROM company_sheet_receipt_writeback w WHERE w.job_id=j.id
+                    OR (w.source_id=s.id AND w.source_row_number=d.source_row_number))
+                  AND NOT EXISTS(SELECT 1 FROM publishing_jobs other WHERE other.post_id=p.id AND other.id<>j.id)
+                """ + (lock ? " FOR UPDATE OF j" : ""),
+                (rs,n)->new UncertainCompany(rs.getObject(1,UUID.class),rs.getString(2),
+                        rs.getString(3),rs.getString(4),rs.getString(5),rs.getInt(6)),
+                workspace,job,access.userId());
+        return rows.size()==1 ? rows.getFirst() : null;
+    }
+
+    /**
+     * GET-only reconciliation of a known 5xx after submitting threads_publish.
+     * A published container is necessary, but never by itself sufficient.
+     * No negative result authorizes retry or marks a row complete.
+     */
+    public boolean recoverCompanyUncertain(UUID workspace, UUID jobId, CompanySheetDispatchGuard guard) {
+        access.admin(workspace);
+        if (guard == null || !guard.enabled()) return false;
+        try {
+            var row=uncertainCompany(workspace,jobId,false);
+            if(row==null) return false;
+            var proof=CompanyThreadsPublishRecovery.parse(row.proof());
+            var media=getPostMedia(jobId);
+            if(!row.media().equals(mediaSnapshot(media))
+                    || !CompanyThreadsPublishRecovery.eligible(proof,OffsetDateTime.now(),row.externalAccount(),row.text(),row.media()))
+                return false;
+            var account=accounts.findById(row.account()).orElseThrow();
+            if(!row.externalAccount().equals(account.externalAccountId)
+                    || account.tokenExpiresAt==null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now())) return false;
+            var http=routes.forAccount(row.account());
+            String token=decrypt(account.accessTokenEncrypted);
+            var container=recoveryGet(http,proof.container()+"?fields=id,status",token);
+            if(!proof.container().equals(container.path("id").asText(""))
+                    || !"PUBLISHED".equals(container.path("status").asText(""))) return false;
+
+            var own=recoveryGet(http,row.externalAccount()+"/threads?fields=id,text,permalink,timestamp,media_type&limit=50",token);
+            var data=own.path("data");
+            if(!data.isArray() || data.size()>50) return false;
+            var listed=new java.util.ArrayList<CompanyThreadsPublishRecovery.Listed>();
+            for(JsonNode item:data){
+                listed.add(new CompanyThreadsPublishRecovery.Listed(item.path("id").asText(""),
+                        item.path("text").asText(""),item.path("permalink").asText(""),
+                        item.path("media_type").asText(""),
+                        CompanyThreadsPublishRecovery.timestamp(item.path("timestamp").asText(""))));
+            }
+            var candidate=CompanyThreadsPublishRecovery.unique(proof,row.text(),listed,
+                    !own.path("paging").path("next").asText("").isBlank(),OffsetDateTime.now());
+            if(candidate==null) return false;
+            var types=media.stream().map(MediaItem::mediaType).toList();
+            if(!CompanyThreadsPublishRecovery.mediaType(types).equals(candidate.type())) return false;
+            String id=candidate.id();
+            String url=candidate.url();
+            String key=recoveryLinkKey(url);
+            if(key==null) return false;
+            // Re-fetch the candidate itself; verify owner and exact receipt metadata.
+            String fields="id,owner,text,permalink,timestamp,media_type"+(types.size()>1?",children":"");
+            var detail=recoveryGet(http,id+"?fields="+fields,token);
+            var at=CompanyThreadsPublishRecovery.timestamp(detail.path("timestamp").asText(""));
+            var listedAt=candidate.timestamp();
+            if(!id.equals(detail.path("id").asText(""))
+                    || !row.externalAccount().equals(detail.path("owner").path("id").asText(""))
+                    || !row.text().equals(detail.path("text").asText(""))
+                    || !key.equals(recoveryLinkKey(detail.path("permalink").asText("")))
+                    || !CompanyThreadsPublishRecovery.mediaType(types).equals(detail.path("media_type").asText(""))
+                    || !CompanyThreadsPublishRecovery.within(proof,at,OffsetDateTime.now())
+                    || listedAt==null || !at.isEqual(listedAt)) return false;
+            if(types.size()>1){
+                var children=detail.path("children").path("data");
+                if(!children.isArray() || children.size()!=types.size()
+                        || !detail.path("children").path("paging").path("next").asText("").isBlank()) return false;
+                var ids=new java.util.HashSet<String>();
+                for(JsonNode child:children){
+                    String childId=child.path("id").asText("");
+                    if(!CompanyThreadsPublishRecovery.numeric(childId) || !ids.add(childId)) return false;
+                }
+            }
+            var match=new CompanyThreadsPublishRecovery.Match(id,detail.path("permalink").asText(""),at);
+            Boolean recovered=tx.execute(status -> {
+                if(!row.equals(uncertainCompany(workspace,jobId,true))
+                        || !row.media().equals(mediaSnapshot(getPostMedia(jobId)))
+                        || !CompanyThreadsPublishRecovery.eligible(proof,OffsetDateTime.now(),row.externalAccount(),row.text(),row.media()))
+                    return false;
+                // Never reuse a recorded receipt. Also fail closed if another local
+                // attempt for the same account overlaps the possible publication window.
+                if(Boolean.TRUE.equals(db.queryForObject("""
+                        SELECT EXISTS(SELECT 1 FROM publishing_jobs other
+                        WHERE other.id<>? AND (other.external_post_id=?
+                          OR (other.social_account_id=? AND other.processing_started_at
+                              BETWEEN CAST(? AS timestamptz)-interval '2 minutes'
+                                  AND CAST(? AS timestamptz)+interval '2 minutes')))
+                        """,Boolean.class,jobId,match.id(),row.account(),proof.submitted(),proof.submitted()))) return false;
+                if(db.update("""
+                        UPDATE publishing_jobs SET status='PUBLISHED',external_post_id=?,published_url=?,published_at=?,
+                          last_error=NULL,locked_until=NULL,next_retry_at=NULL
+                        WHERE id=? AND status='NEEDS_REVIEW' AND attempt_count=?
+                        """,match.id(),match.url(),match.timestamp(),jobId,row.attempt())!=1)
+                    throw new IllegalStateException("Company recovery job conflict");
+                // Preserve UNKNOWN in the attempt audit: the original call returned 5xx.
+                // The machine proof remains attached to it; this receipt records the verified outcome.
+                db.update("""
+                        UPDATE excel_import_rows e SET processing_status='PUBLISHED',published_at=?,published_url=?
+                        FROM publishing_jobs j WHERE j.id=? AND e.post_id=j.post_id
+                          AND EXISTS(SELECT 1 FROM excel_imports i WHERE i.id=e.import_id AND i.social_account_id=j.social_account_id)
+                        """,match.timestamp(),match.url(),jobId);
+                return true;
+            });
+            if(Boolean.TRUE.equals(recovered)){
+                log.info("[THREADS] Company HTTP5XX receipt recovered jobId={} postId={} publishedAt={}",jobId,match.id(),match.timestamp());
+                return true;
+            }
+        }catch(Exception ex){
+            if(ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            log.warn("[THREADS] Company HTTP5XX verification deferred jobId={} type={}",jobId,ex.getClass().getSimpleName());
+        }
+        return false;
+    }
+
+    /** Verify a manually supplied Company Threads receipt using the authorized account.
+     * Do not replace remote publication time with the administrator's review time. */
+    public OffsetDateTime verifyCompanyReviewTimestamp(UUID workspace, UUID jobId, String id, String url) {
+        access.admin(workspace);
+        String key=recoveryLinkKey(url);
+        if(!CompanyThreadsPublishRecovery.numeric(id) || key==null)
+            throw new ApiException(HttpStatus.CONFLICT,"Valid Threads post ID and permalink required");
+        record ReviewTarget(UUID account,String externalId,String text,OffsetDateTime started){}
+        try{
+            var rows=db.query("""
+                    SELECT a.id,a.external_account_id,p.content,j.processing_started_at
+                    FROM company_sheet_dispatch_jobs m JOIN company_sheet_sources s ON s.id=m.source_id
+                    JOIN company_sheet_draft_rows d ON d.source_id=s.id AND d.source_row_number=m.source_row_number
+                    JOIN publishing_jobs j ON j.id=m.job_id AND j.post_id=d.post_id
+                    JOIN posts p ON p.id=j.post_id AND p.workspace_id=s.workspace_id
+                    JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=s.workspace_id
+                    WHERE s.workspace_id=? AND s.target_platform='THREADS' AND j.id=? AND j.status='NEEDS_REVIEW'
+                      AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now()
+                      AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+                        AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
+                      AND NOT EXISTS(SELECT 1 FROM publishing_jobs other WHERE other.id<>j.id AND other.external_post_id=?)
+                    """,(rs,n)->new ReviewTarget(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getObject(4,OffsetDateTime.class)),
+                    workspace,jobId,id);
+            if(rows.size()==1){
+                var row=rows.getFirst();
+                var account=accounts.findById(row.account()).orElseThrow();
+                if(CompanyThreadsPublishRecovery.numeric(row.externalId())
+                        && row.externalId().equals(account.externalAccountId) && row.started()!=null
+                        && account.tokenExpiresAt!=null && account.tokenExpiresAt.isAfter(OffsetDateTime.now())){
+                    var post=recoveryGet(routes.forAccount(row.account()),id+"?fields=id,owner,text,permalink,timestamp",
+                            decrypt(account.accessTokenEncrypted));
+                    var at=CompanyThreadsPublishRecovery.timestamp(post.path("timestamp").asText(""));
+                    if(id.equals(post.path("id").asText(""))
+                            && row.externalId().equals(post.path("owner").path("id").asText(""))
+                            && java.util.Objects.equals(row.text(),post.path("text").asText(""))
+                            && key.equals(recoveryLinkKey(post.path("permalink").asText("")))
+                            && at!=null && !at.isBefore(row.started().minusMinutes(1)) && !at.isAfter(OffsetDateTime.now()))
+                        return at;
+                }
+            }
+        }catch(Exception ex){
+            if(ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            log.warn("[THREADS] Company review timestamp verification failed jobId={} type={}",jobId,ex.getClass().getSimpleName());
+        }
+        throw new ApiException(HttpStatus.CONFLICT,"Cannot verify actual Threads publication time; keep job in review");
+    }
+
+    private JsonNode recoveryGet(HttpClient http,String path,String token) throws Exception{
+        var request=HttpRequest.newBuilder(URI.create(GRAPH_BASE+path))
+                .timeout(Duration.ofSeconds(8)).header("Authorization","Bearer "+token).GET().build();
+        var response=http.send(request,HttpResponse.BodyHandlers.ofString());
+        if(response.statusCode()!=200) throw new IllegalStateException("Provider recovery read rejected");
+        var doc=json.readTree(response.body());
+        if(doc==null || doc.hasNonNull("error")) throw new IllegalStateException("Invalid provider recovery response");
+        return doc;
     }
 
     private void saveConfirmedPermalink(UUID jobId, String postId, String confirmedUrl) {

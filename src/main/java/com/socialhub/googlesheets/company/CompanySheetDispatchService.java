@@ -429,6 +429,10 @@ public class CompanySheetDispatchService implements DisposableBean {
                     if(threads && waitForEarlierApproval(s,work.row(),previouslyBound)) return;
                     dispatch(s,work.job());return;
                 }
+                if(threads && "NEEDS_REVIEW".equals(work.state()) && work.mapped()){
+                    state(s,publisher.recoverCompanyUncertain(s.workspace(),work.job(),guard)
+                        ?"WAIT_WRITEBACK":"REVIEW_NEEDS_REVIEW",60);return;
+                }
                 if("MISSING_LINK".equals(work.state())){
                     if(!"THREADS".equals(s.platform())){state(s,"REVIEW_MISSING_LINK",60);return;}
                     state(s,publisher.recoverCompanyPermalink(s.workspace(),work.job(),guard)?"WAIT_WRITEBACK":"REVIEW_MISSING_LINK",60);return;

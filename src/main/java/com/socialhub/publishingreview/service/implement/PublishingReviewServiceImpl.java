@@ -29,6 +29,7 @@ public class PublishingReviewServiceImpl implements PublishingReviewService {
     private final AccessService access;
     private final EntityManager entityManager;
     private final JdbcTemplate jdbc;
+    private final com.socialhub.threads.ThreadsPublishingService threadsPublishing;
 
     private PublishingReviewDto.View view(PublishingReview review) {
         return new PublishingReviewDto.View(review.getId(), review.getPublishingJob().getId(), review.getReviewedBy().getId(), review.getAttemptNumber(), review.getDecision(), review.getEvidence(), review.getNote(), review.getExternalPostId(), review.getPublishedUrl(), review.getCreatedAt());
@@ -107,10 +108,22 @@ public class PublishingReviewServiceImpl implements PublishingReviewService {
                 reviewerId
         );
 
+        // Company Threads receipts use the provider's actual timestamp, not the
+        // time an administrator clicked confirm. Other publishing paths are unchanged.
+        OffsetDateTime publishedAt = OffsetDateTime.now();
+        if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m
+                  JOIN company_sheet_sources s ON s.id=m.source_id
+                  WHERE m.job_id=? AND s.workspace_id=? AND s.target_platform='THREADS')
+                """, Boolean.class, jobId, workspaceId))) {
+            publishedAt = threadsPublishing.verifyCompanyReviewTimestamp(workspaceId, jobId,
+                    externalPostId, request.publishedUrl());
+        }
+
         job.setStatus("PUBLISHED");
         job.setExternalPostId(externalPostId);
         job.setPublishedUrl(request.publishedUrl());
-        job.setPublishedAt(OffsetDateTime.now());
+        job.setPublishedAt(publishedAt);
 
         job.setNextRetryAt(null);
         job.setLockedUntil(null);

@@ -34,6 +34,8 @@ class PublishingReviewSafetyTest {
     private AccessService access;
     private EntityManager entityManager;
     private PublishingReviewServiceImpl service;
+    private JdbcTemplate jdbc;
+    private com.socialhub.threads.ThreadsPublishingService threadsPublishing;
 
     private UUID jobId;
     private UUID workspaceId;
@@ -46,12 +48,15 @@ class PublishingReviewSafetyTest {
         jobs = mock(PublishingJobRepository.class);
         access = mock(AccessService.class);
         entityManager = mock(EntityManager.class);
+        jdbc = mock(JdbcTemplate.class);
+        threadsPublishing = mock(com.socialhub.threads.ThreadsPublishingService.class);
         service = new PublishingReviewServiceImpl(
                 reviews,
                 jobs,
                 access,
                 entityManager,
-                mock(JdbcTemplate.class)
+                jdbc,
+                threadsPublishing
         );
 
         jobId = UUID.randomUUID();
@@ -151,6 +156,39 @@ class PublishingReviewSafetyTest {
                 jobId, publishedRequest("12345", null, "manual evidence", "verified")));
         verify(reviews, never()).saveAndFlush(any());
         verify(jobs, never()).save(any());
+    }
+
+    @Test
+    void companyThreadsReviewUsesVerifiedProviderTimestamp() {
+        stubJob();
+        when(access.userId()).thenReturn(reviewerId);
+        User reviewer = mock(User.class);
+        when(reviewer.getId()).thenReturn(reviewerId);
+        when(entityManager.getReference(User.class, reviewerId)).thenReturn(reviewer);
+        when(reviews.saveAndFlush(any(PublishingReview.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        when(jdbc.queryForObject(org.mockito.ArgumentMatchers.contains("company_sheet_dispatch_jobs"),
+                eq(Boolean.class),eq(jobId),eq(workspaceId))).thenReturn(true);
+        var at=java.time.OffsetDateTime.parse("2026-12-27T15:01:47Z");
+        String url="https://www.threads.com/@account/post/abc";
+        when(threadsPublishing.verifyCompanyReviewTimestamp(workspaceId,jobId,"12345",url)).thenReturn(at);
+        service.confirmPublished(jobId,publishedRequest("12345",url,"verified","verified"));
+        assertEquals(at,job.getPublishedAt());
+        assertEquals("PUBLISHED",job.getStatus());
+    }
+
+    @Test
+    void companyThreadsReviewDoesNotCommitWithoutProviderTimestamp() {
+        stubJob();
+        when(jdbc.queryForObject(org.mockito.ArgumentMatchers.contains("company_sheet_dispatch_jobs"),
+                eq(Boolean.class),eq(jobId),eq(workspaceId))).thenReturn(true);
+        String url="https://www.threads.com/@account/post/abc";
+        when(threadsPublishing.verifyCompanyReviewTimestamp(workspaceId,jobId,"12345",url))
+                .thenThrow(new ApiException(org.springframework.http.HttpStatus.CONFLICT,"provider unavailable"));
+        assertThrows(ApiException.class,()->service.confirmPublished(jobId,publishedRequest("12345",url,"verified","verified")));
+        assertEquals("NEEDS_REVIEW",job.getStatus());
+        verify(jobs,never()).save(any());
+        verify(reviews,never()).saveAndFlush(any());
     }
 
     @Test
