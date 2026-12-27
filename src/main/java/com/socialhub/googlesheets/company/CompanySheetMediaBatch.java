@@ -23,6 +23,10 @@ record CompanySheetMediaBatch(Set<Integer> readyRows, int invalidRows, Integer r
             requireNext(row);
             return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,row,false);
         }
+        CompanySheetMediaBatch retryBefore(int row) {
+            requireNext(row);
+            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,row,true);
+        }
         CompanySheetMediaBatch uploadFailed(int row) {
             requireNext(row);
             // Do not retry a failing upload immediately. Proceed to the next row/page,

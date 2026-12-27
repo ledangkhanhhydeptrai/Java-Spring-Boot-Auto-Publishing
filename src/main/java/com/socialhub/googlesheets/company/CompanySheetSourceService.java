@@ -142,6 +142,13 @@ public class CompanySheetSourceService {
         CompanySheetApprovalSnapshot.observe(workspace,id,rows);
         return next;
     }
+    /** Fresh live prefix, not the informational approval-count cache. */
+    Integer earlierUnboundApproval(UUID workspace,UUID id,int beforeRow,java.util.Set<Integer> previouslyBound) {
+        var source=get(workspace,id);
+        if(!"THREADS".equals(source.targetPlatform()) || beforeRow<=2) return null;
+        var prefix=audit.orderPrefix(workspace,source.spreadsheetUrl(),source.gid(),source.tabName(),beforeRow);
+        return CompanySheetOrderedRows.earlierUnboundApproval(prefix,beforeRow,previouslyBound);
+    }
     /** Statistics only; never used as a dispatch or import authorization. */
     void refreshApprovalCounts(UUID workspace,UUID id) {
         if(!CompanySheetApprovalSnapshot.reserveRefresh(workspace,id)) return;

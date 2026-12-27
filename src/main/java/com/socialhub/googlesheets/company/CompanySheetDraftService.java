@@ -590,25 +590,25 @@ public class CompanySheetDraftService {
                     if (incremental && "THREADS".equals(platform) && ex instanceof DriveMediaCenterService.MediaReadPending pending
                             && !Thread.currentThread().isInterrupted()) {
                         // Commit only fully verified rows; do not bind the failing row.
-                        // The normal cursor/backoff re-visits it in a later full cycle.
+                        // Keep this row as the next cursor; do not overtake it.
                         org.slf4j.LoggerFactory.getLogger(getClass()).warn(
                                 "Company Sheet media read deferred source={} row={} column={} stage={} http={} reason={}",
                                 source, row.rowNumber(), media.column(), stage, ex.status.value(), pending.reason());
-                        return batch.uploadFailed(row.rowNumber());
+                        return batch.retryBefore(row.rowNumber());
                     }
                     if (incremental && "THREADS".equals(platform)
                             && ex instanceof com.socialhub.media.service.implement.ThreadsVideoNormalizer.Pending
                             && !Thread.currentThread().isInterrupted()) {
                         org.slf4j.LoggerFactory.getLogger(getClass()).info(
                                 "Company Sheet video normalization pending source={} row={} column={}", source, row.rowNumber(), media.column());
-                        return batch.uploadFailed(row.rowNumber());
+                        return batch.retryBefore(row.rowNumber());
                     }
                     if (incremental && "CONVERT".equals(stage) && ex instanceof DriveMediaCenterService.MediaUploadPending) {
-                        // Stop provider work for this slice on the first upload error. The row is
-                        // left unbound and revisited on the next full cycle. Later rows get a turn.
+                        // Stop provider work for this slice. Threads must retry this row
+                        // before moving to a later row; retain legacy behavior elsewhere.
                         org.slf4j.LoggerFactory.getLogger(getClass()).warn(
                                 "Company Sheet media upload deferred source={} row={} column={} http=503", source, row.rowNumber(), media.column());
-                        return batch.uploadFailed(row.rowNumber());
+                        return "THREADS".equals(platform)?batch.retryBefore(row.rowNumber()):batch.uploadFailed(row.rowNumber());
                     }
                     // Authorization, admission, mapping, stale source and other errors remain fail-closed.
                     org.slf4j.LoggerFactory.getLogger(getClass()).warn(

@@ -317,8 +317,13 @@ public class CompanySheetDispatchService implements DisposableBean {
             if(!s.scanReady()){state(s,CompanySheetDiagnostics.dispatchWait(s.discoveryState(),s.scanErrors(),s.scanLimit()),30);return;}
             if("FACEBOOK_GROUP".equals(s.platform())){state(s,group.run(s.workspace(),s.source()),60);return;}
             boolean threads="THREADS".equals(s.platform());
+            // Snapshot BEFORE selection: a lower row imported concurrently must not be
+            // mistaken for one already considered in this pass.
+            Set<Integer> previouslyBound=threads?Set.copyOf(db.queryForList(
+                "SELECT source_row_number FROM company_sheet_draft_rows WHERE source_id=?",Integer.class,s.source())):Set.of();
             // A skip is local to this pass; re-read earlier non-publishable rows on the next pass.
-            // Preserve existing-job priority and never rotate past a changed eligible draft.
+            // Reconcile existing uncertain/finished jobs first (no new publish).
+            // DRAFT and PENDING candidates then compete in physical sheet row order.
             int afterSkippedRow=0;
             boolean onlyCompleted=true;
             boolean timeLookupUsed=false;
@@ -342,7 +347,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     """ + CompanySheetDeferredPermalink.PREDICATE + " OR (" + CompanySheetUnavailableAccount.HELD_JOB + ") OR (" + CompanySheetSafeCancellation.PREDICATE + """
                     )),false)
                     AND (NOT ? OR j.id IS NOT NULL OR d.post_id IS NULL OR d.source_row_number>?)
-                    ORDER BY CASE WHEN ? AND j.id IS NULL AND d.post_id IS NOT NULL THEN 1 ELSE 0 END,
+                    ORDER BY CASE WHEN ? AND (j.id IS NULL AND d.post_id IS NOT NULL OR j.status='PENDING') THEN 1 ELSE 0 END,
                              d.source_row_number,j.id LIMIT 2
                     """,(rs,n)->new Work(rs.getInt(1),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getString(4),rs.getBoolean(5)),s.source(),threads,afterSkippedRow,threads);
                 if(rows.isEmpty()){
@@ -372,7 +377,10 @@ public class CompanySheetDispatchService implements DisposableBean {
                         (deferred||accountHeld)?120:30);return;
                 }
                 Work work=rows.getFirst();
-                if(rows.size()>1 && work.row()==rows.get(1).row()){state(s,"MULTIPLE_JOBS_REVIEW",120);return;}
+                if((rows.size()>1 && work.row()==rows.get(1).row()) || (threads && work.post()!=null
+                        && Boolean.TRUE.equals(db.queryForObject("SELECT count(*)>1 FROM publishing_jobs WHERE post_id=?",Boolean.class,work.post())))){
+                    state(s,"MULTIPLE_JOBS_REVIEW",120);return;
+                }
                 if(work.job()!=null && !work.mapped()){state(s,"UNMANAGED_JOB_REVIEW",120);return;}
                 if(threads && "PROCESSING".equals(work.state()) && work.mapped() && com.socialhub.threads.CompanyThreadsLongText.exists(db,work.job())){
                     // An expired multipart claim is ambiguous. Do not publish again.
@@ -416,6 +424,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                     if(threads && Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM publishing_jobs WHERE id=? AND next_retry_at>now())",Boolean.class,work.job()))){
                         state(s,"WAIT_ACCOUNT_OR_QUOTA",30);return;
                     }
+                    if(threads && waitForEarlierApproval(s,work.row(),previouslyBound)) return;
                     dispatch(s,work.job());return;
                 }
                 if("MISSING_LINK".equals(work.state())){
@@ -482,6 +491,9 @@ public class CompanySheetDispatchService implements DisposableBean {
                     state(s,"THREADS_REPLY_PERMISSION_REQUIRED",120);return;
                 }
                 var videoPlan=threads?videoDrafts.prepare(draft,media):null;
+                // Check the live upper rows after potentially slow media preparation,
+                // just before binding a new job. Exact source checks at claim remain.
+                if(threads && waitForEarlierApproval(s,work.row(),previouslyBound)) return;
                 UUID job=Objects.requireNonNull(tx.execute(st->{
                     var locked=guard.draft(s.source(),work.row(),true);
                     if(!locked.equals(draft)) throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED");
@@ -577,6 +589,11 @@ public class CompanySheetDispatchService implements DisposableBean {
                WHERE a.workspace_id=? AND a.platform='THREADS' AND a.external_account_id=? AND
             """ + CompanySheetUnavailableAccount.ACCOUNT + ")",
             Boolean.class,workspace,externalId));
+    }
+    private boolean waitForEarlierApproval(Source s,int row,Set<Integer> previouslyBound){
+        if(!discovery.waitForEarlierApproval(s.workspace(),s.source(),s.actor(),row,previouslyBound)) return false;
+        state(s,"WAIT_EARLIER_APPROVED_ROW",60);
+        return true;
     }
     private boolean waitForBrandCooldown(Source s){
         return Boolean.TRUE.equals(tx.execute(st->{

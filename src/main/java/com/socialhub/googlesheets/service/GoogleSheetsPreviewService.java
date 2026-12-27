@@ -77,6 +77,13 @@ public class GoogleSheetsPreviewService {
             throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid company tab");
         return companyValues(workspace,url,"'"+tab+"'!G:G",1,Operation.APPROVAL_COLUMN);
     }
+    /** Internal, quota-guarded prefix: G approval and L/M outcome, before a candidate row.
+     * A single read, never a public expanded preview. */
+    public List<List<String>> companyOrderPrefix(UUID workspace,String url,String tab,int beforeRow) {
+        if(tab==null || tab.isBlank() || tab.length()>80 || tab.contains("'") || tab.contains("\r") || tab.contains("\n") || beforeRow<3)
+            throw new ApiException(HttpStatus.BAD_REQUEST,"Invalid company order prefix");
+        return companyValues(workspace,url,"'"+tab+"'!G1:M"+(beforeRow-1),7,Operation.APPROVAL_COLUMN);
+    }
     private List<List<String>> companyValues(UUID workspace,String url,String range,int columns,Operation operation) {
         String id=spreadsheetId(url);
         String endpoint="https://sheets.googleapis.com/v4/spreadsheets/"+id+"/values/"

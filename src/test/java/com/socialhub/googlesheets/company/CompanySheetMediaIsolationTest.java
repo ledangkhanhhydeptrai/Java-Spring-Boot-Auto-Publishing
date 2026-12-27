@@ -173,7 +173,7 @@ class CompanySheetMediaIsolationTest {
         var rows=List.of(row(26,media("P",GOOD)),row(28,media("P",GOOD),media("Q",BAD)),row(29,media("P",LATER)));
         var batch=service.prepareMediaBatch(w,source,claim,rows,true);
         assertEquals(Set.of(26),batch.readyRows());
-        assertEquals(29,batch.resumeRow());
+        assertEquals(28,batch.resumeRow());
         assertTrue(batch.uploadRetry());
         verify(drive,never()).restoreCompanyMedia(w,request(LATER),"THREADS");
     }
@@ -184,7 +184,7 @@ class CompanySheetMediaIsolationTest {
         var batch=service.prepareMediaBatch(w,source,claim,List.of(
                 row(26,new CompanySheetRows.Media("O",BAD,"VIDEO")),row(27,media("P",LATER))),true,"THREADS");
         assertTrue(batch.readyRows().isEmpty());
-        assertEquals(27,batch.resumeRow());
+        assertEquals(26,batch.resumeRow());
         assertTrue(batch.uploadRetry());
         verifyNoInteractions(importer);
     }
@@ -215,7 +215,7 @@ class CompanySheetMediaIsolationTest {
         var rows=List.of(row(27,media("P",GOOD)),row(28,new CompanySheetRows.Media("O",video,"VIDEO"),media("P",BAD)),row(29,media("P",LATER)));
         var batch=service.prepareMediaBatch(w,source,claim,rows,true);
         assertEquals(Set.of(27),batch.readyRows());
-        assertEquals(29,batch.resumeRow());
+        assertEquals(28,batch.resumeRow());
         assertTrue(batch.uploadRetry());
         verify(drive,never()).restoreCompanyMedia(w,request(LATER),"THREADS");
         verifyNoInteractions(importer);
@@ -239,7 +239,7 @@ class CompanySheetMediaIsolationTest {
         var batch=service.prepareMediaBatch(w,source,claim,
                 List.of(row(27,media("P",GOOD)),row(28,media("P",BAD)),row(29,media("P",LATER))),true);
         assertEquals(Set.of(27),batch.readyRows());
-        assertEquals(29,batch.resumeRow());
+        assertEquals(28,batch.resumeRow());
         assertTrue(batch.uploadRetry());
     }
     @Test void newReadDeferralDoesNotApplyToFanpageOrManual() {

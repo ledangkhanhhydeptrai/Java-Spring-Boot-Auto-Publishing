@@ -93,6 +93,11 @@ public class CompanySheetAuditService {
         if(!expectedTab.equals(tab)) throw bad("Tên tab nguồn thay đổi");
         return sheets.companyApprovalColumn(workspace,url,tab);
     }
+    List<List<String>> orderPrefix(UUID workspace,String url,String gid,String expectedTab,int beforeRow) {
+        String tab=sheets.tabNameForGid(workspace,url,gid);
+        if(!expectedTab.equals(tab)) throw bad("Tên tab nguồn thay đổi");
+        return sheets.companyOrderPrefix(workspace,url,tab,beforeRow);
+    }
     String documentTitle(UUID workspace, CompanySheetSourceRules.Identity identity, String expectedTab) {
         return sheets.documentTitleForTab(workspace, identity.url(), identity.gid(), expectedTab);
     }
