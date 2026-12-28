@@ -3,7 +3,6 @@ package com.socialhub.threads;
 import com.socialhub.socialaccount.entity.SocialAccount;
 import com.socialhub.socialaccount.repository.SocialAccountRepository;
 import com.socialhub.workspace.repository.WorkspaceRepository;
-import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -12,18 +11,25 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Base64;
 import java.util.UUID;
 
-@Service @RequiredArgsConstructor
+@Service
 public class ThreadsTokenStorage {
     private final SocialAccountRepository accounts;
     private final WorkspaceRepository workspaces;
+    private final ThreadsPrivacyService privacy;
+    public ThreadsTokenStorage(SocialAccountRepository accounts, WorkspaceRepository workspaces,
+                               ThreadsPrivacyService privacy) {
+        this.accounts=accounts; this.workspaces=workspaces; this.privacy=privacy;
+    }
     @Value("${app.threads.token-key:}") private String tokenKey;
-    @Transactional
-    public void save(UUID workspaceId, String externalId, String name, String token, long expiresIn) throws Exception {
+    @Transactional(rollbackFor = Exception.class)
+    public void save(UUID workspaceId, String externalId, String name, String token, long expiresIn, long flowIssuedAt) throws Exception {
+        String issuingApp = privacy.beforeGrant(externalId, flowIssuedAt);
         SocialAccount account = accounts.findByWorkspaceIdAndPlatformAndExternalAccountId(workspaceId, "THREADS", externalId)
                 .orElseGet(SocialAccount::new);
         if (account.id == null) {
@@ -33,6 +39,8 @@ public class ThreadsTokenStorage {
         }
         account.displayName = name;
         account.status = "CONNECTED";
+        account.threadsOauthAppId = issuingApp;
+        account.threadsOauthGrantStartedAt = Instant.ofEpochSecond(flowIssuedAt).atOffset(ZoneOffset.UTC);
         account.accessTokenEncrypted = encrypt(token);
         account.lastConnectedAt = OffsetDateTime.now(ZoneOffset.UTC);
         account.tokenExpiresAt = account.lastConnectedAt.plusSeconds(Math.max(0, expiresIn));
@@ -41,13 +49,16 @@ public class ThreadsTokenStorage {
     /** Never create a row during reauthorization, even if the account was deleted mid-flow. */
     @Transactional(rollbackFor = Exception.class)
     public boolean reconnect(UUID workspaceId, UUID accountId, String externalId,
-                             String name, String token, long expiresIn) throws Exception {
+                             String name, String token, long expiresIn, long flowIssuedAt) throws Exception {
+        String issuingApp = privacy.beforeGrant(externalId, flowIssuedAt);
         SocialAccount account = accounts.findThreadsForReconnect(workspaceId, accountId).orElse(null);
         if (account == null || !"THREADS".equals(account.platform)
                 || !externalId.equals(account.externalAccountId)) return false;
         String encrypted = encrypt(token);
         account.displayName = name;
         account.status = "CONNECTED";
+        account.threadsOauthAppId = issuingApp;
+        account.threadsOauthGrantStartedAt = Instant.ofEpochSecond(flowIssuedAt).atOffset(ZoneOffset.UTC);
         account.accessTokenEncrypted = encrypted;
         account.lastConnectedAt = OffsetDateTime.now(ZoneOffset.UTC);
         account.tokenExpiresAt = account.lastConnectedAt.plusSeconds(Math.max(0, expiresIn));

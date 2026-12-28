@@ -12,6 +12,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
@@ -21,6 +22,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
 import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
@@ -51,11 +53,16 @@ public class SecurityConfig {
         CsrfTokenRequestAttributeHandler csrfHandler = new CsrfTokenRequestAttributeHandler();
         csrfHandler.setCsrfRequestAttributeName(null);
 
+        var deauthorize = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, "/api/threads/oauth/deauthorize");
+        var deletion = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, "/api/threads/oauth/data-deletion");
+        var deletionStatus = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.GET, "/api/threads/oauth/data-deletion/status/{code}");
+
         http.csrf(csrf -> csrf
                         .csrfTokenRepository(csrfRepository)
                         .csrfTokenRequestHandler(csrfHandler)
                         // Machine-to-machine worker endpoint uses its own authentication mechanism.
-                        .ignoringRequestMatchers("/internal/group-worker/**"))
+                        .ignoringRequestMatchers("/internal/group-worker/**")
+                        .ignoringRequestMatchers(deauthorize, deletion))
                 .cors(cors -> cors.configurationSource(req -> {
                     CorsConfiguration c = new CorsConfiguration();
                     c.setAllowedOrigins(List.of(origin));
@@ -70,6 +77,7 @@ public class SecurityConfig {
                         .accessDeniedHandler((req, res, ex) -> writeError(res, mapper, 403, "Access denied")))
 
                 .authorizeHttpRequests(a -> a
+                        .requestMatchers(deauthorize, deletion, deletionStatus).permitAll()
                         .requestMatchers(
                                 "/api/auth/register",
                                 "/api/auth/login",

@@ -107,21 +107,25 @@ class ThreadsReconnectTest {
     }
 
     @Test void updateExistingIdOnlyAndRejectMismatchOrMissing() throws Exception {
-        ThreadsTokenStorage real = new ThreadsTokenStorage(accounts, mock(WorkspaceRepository.class));
+        ThreadsPrivacyService privacy = mock(ThreadsPrivacyService.class);
+        when(privacy.beforeGrant(anyString(), anyLong())).thenReturn("123");
+        ThreadsTokenStorage real = new ThreadsTokenStorage(accounts, mock(WorkspaceRepository.class), privacy);
         ReflectionTestUtils.setField(real, "tokenKey", Base64.getEncoder().encodeToString(new byte[32]));
         SocialAccount selected = account();
         when(accounts.findThreadsForReconnect(workspace, accountId)).thenReturn(Optional.of(selected));
-        assertFalse(real.reconnect(workspace, accountId, "wrong-id", "name", "new-token", 3600));
+        assertFalse(real.reconnect(workspace, accountId, "wrong-id", "name", "new-token", 3600, 1L));
         assertEquals("old-token", selected.accessTokenEncrypted);
         verify(accounts, never()).save(any());
-        assertTrue(real.reconnect(workspace, accountId, "12345", "name", "new-token", 3600));
+        assertTrue(real.reconnect(workspace, accountId, "12345", "name", "new-token", 3600, 1L));
         assertEquals(accountId, selected.id);
         assertEquals("12345", selected.externalAccountId);
         assertEquals("CONNECTED", selected.status);
+        assertEquals("123", selected.threadsOauthAppId);
+        assertEquals(java.time.Instant.ofEpochSecond(1), selected.threadsOauthGrantStartedAt.toInstant());
         assertTrue(selected.accessTokenEncrypted.startsWith("aesgcm:v1:"));
         verify(accounts).save(same(selected));
         when(accounts.findThreadsForReconnect(workspace, accountId)).thenReturn(Optional.empty());
-        assertFalse(real.reconnect(workspace, accountId, "12345", "name", "token2", 3600));
+        assertFalse(real.reconnect(workspace, accountId, "12345", "name", "token2", 3600, 1L));
         verify(accounts, times(1)).save(any());
     }
 

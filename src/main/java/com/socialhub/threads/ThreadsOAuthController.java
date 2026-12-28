@@ -7,7 +7,6 @@ import com.socialhub.socialaccount.repository.SocialAccountRepository;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -34,8 +33,17 @@ import java.util.UUID;
  */
 @RestController
 @RequestMapping("/api/threads/oauth")
-@RequiredArgsConstructor
 public class ThreadsOAuthController {
+    public ThreadsOAuthController(AccessService access, SocialAccountRepository accounts,
+                                  ObjectMapper json, ThreadsOAuthPermission permission,
+                                  ThreadsTokenStorage storage) {
+        this.access = access;
+        this.accounts = accounts;
+        this.json = json;
+        this.permission = permission;
+        this.storage = storage;
+    }
+
     private static final String STATE_COOKIE = "threads_oauth_state";
     private static final long STATE_TTL_SECONDS = 600;
     private final AccessService access;
@@ -104,7 +112,7 @@ public class ThreadsOAuthController {
         return ResponseEntity.status(HttpStatus.FOUND).location(URI.create(url)).build();
     }
 
-    private record OAuthState(UUID workspaceId, UUID userId, UUID reconnectAccountId) {}
+    private record OAuthState(UUID workspaceId, UUID userId, UUID reconnectAccountId, long issuedAt) {}
 
     private OAuthState readState(String state) {
         try {
@@ -117,7 +125,7 @@ public class ThreadsOAuthController {
             long now = Instant.now().getEpochSecond();
             if (issued < now - STATE_TTL_SECONDS || issued > now + STATE_TTL_SECONDS) return null;
             return new OAuthState(UUID.fromString(values[0]), UUID.fromString(values[1]),
-                    values.length == 5 ? UUID.fromString(values[4]) : null);
+                    values.length == 5 ? UUID.fromString(values[4]) : null, issued);
         } catch (Exception e) {
             return null;
         }
@@ -221,11 +229,11 @@ public class ThreadsOAuthController {
                     return back(grant.outcome().redirect, workspaceId);
                 }
                 if (!permission.canAdmin(workspaceId, flow.userId())) return back("access_denied");
-                if (!storage.reconnect(workspaceId, reconnectAccountId, externalId, name, accessToken, expiresIn))
+                if (!storage.reconnect(workspaceId, reconnectAccountId, externalId, name, accessToken, expiresIn, flow.issuedAt()))
                     return back("account_mismatch", workspaceId);
                 return back("reauthorized", workspaceId);
             }
-            storeAccount(workspaceId, externalId, name, accessToken, expiresIn);
+            storeAccount(workspaceId, externalId, name, accessToken, expiresIn, flow.issuedAt());
             return back("connected", workspaceId);
         } catch (Exception e) {
             // Never include tokens, codes, secrets, or upstream response bodies in redirects.
@@ -238,8 +246,8 @@ public class ThreadsOAuthController {
     private final ThreadsTokenStorage storage;
 
     @org.springframework.transaction.annotation.Transactional
-    protected void storeAccount(UUID workspaceId, String externalId, String name, String token, long expiresIn) throws Exception {
-        storage.save(workspaceId, externalId, name, token, expiresIn);
+    protected void storeAccount(UUID workspaceId, String externalId, String name, String token, long expiresIn, long flowIssuedAt) throws Exception {
+        storage.save(workspaceId, externalId, name, token, expiresIn, flowIssuedAt);
     }
 
     private void checkConfig() {

@@ -34,6 +34,10 @@ public class SocialAccount {
     public String displayName;
     @Column(nullable = false)
     public String status = "DISCONNECTED";
+    @Column(name = "threads_oauth_app_id", length = 64)
+    public String threadsOauthAppId;
+    @Column(name = "threads_oauth_grant_started_at")
+    public OffsetDateTime threadsOauthGrantStartedAt;
     @Column(name = "access_token_encrypted", columnDefinition = "TEXT")
     public String accessTokenEncrypted;
     @Column(name = "token_expires_at")

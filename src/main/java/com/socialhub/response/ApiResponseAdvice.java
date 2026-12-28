@@ -18,7 +18,8 @@ public class ApiResponseAdvice implements ResponseBodyAdvice<Object> {
         return name.startsWith("com.socialhub.")
                 && !name.startsWith("com.socialhub.grouppublishingtask.worker.")
                 && !name.startsWith("com.socialhub.common.")
-                && !name.startsWith("com.socialhub.response.");
+                && !name.startsWith("com.socialhub.response.")
+                && !name.equals("com.socialhub.threads.ThreadsPrivacyController");
     }
 
     @Override
