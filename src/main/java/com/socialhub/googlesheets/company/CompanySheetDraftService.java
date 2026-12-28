@@ -586,6 +586,7 @@ public class CompanySheetDraftService {
                     String reason = ex instanceof RowMediaMismatch mismatch ? mismatch.reason
                             : ex instanceof DriveMediaCenterService.UnsupportedMediaMime ? "MEDIA_UNSUPPORTED_MIME"
                             : ex instanceof DriveMediaCenterService.MediaSizeRejected ? "MEDIA_SIZE_EXCEEDED"
+                            : ex instanceof DriveMediaCenterService.VideoRejected rejected ? rejected.reason
                             : incremental && "THREADS".equals(platform) && ex instanceof DriveMediaCenterService.MissingMediaRevision
                             ? "MEDIA_REVISION_METADATA_MISSING"
                             : incremental && "THREADS".equals(platform) && ex instanceof DriveMediaCenterService.MediaSignatureRejected

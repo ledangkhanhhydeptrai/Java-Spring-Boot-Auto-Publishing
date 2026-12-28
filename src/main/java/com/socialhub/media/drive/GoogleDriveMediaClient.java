@@ -223,7 +223,7 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
     void verifyRevision(DriveMediaPlan.Asset a, boolean optimizedThreadsImage) {
         long imageLimit = optimizedThreadsImage && "IMAGE".equals(a.type()) && CompanyThreadsImageOptimizer.supports(a.mime())
                 ? CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX : CompanyMediaSizePolicy.TRANSPORT_IMAGE_MAX;
-        if (!DriveMediaPlan.validId(a.driveId()) || a.size() < 1 || a.size() > ("VIDEO".equals(a.type()) ? CompanyMediaSizePolicy.THREADS_VIDEO_MAX : imageLimit))
+        if (!DriveMediaPlan.validId(a.driveId()) || a.size() < 1 || a.size() > ("VIDEO".equals(a.type()) ? CompanyMediaSizePolicy.THREADS_LOCAL_INPUT_MAX : imageLimit))
             throw new IllegalArgumentException("Invalid download target");
         final DriveMediaPlan.FileInfo current;
         try {
@@ -264,8 +264,8 @@ public class GoogleDriveMediaClient implements DriveMediaPlan.Drive {
      * Server-owned file only; never returns an unverified or partially downloaded video.
      */
     void downloadLargeVideo(DriveMediaPlan.Asset a, java.nio.file.Path target) throws java.io.IOException {
-        if (!"VIDEO".equals(a.type()) || a.size() <= CompanyMediaSizePolicy.TRANSPORT_VIDEO_MAX
-                || a.size() > CompanyMediaSizePolicy.THREADS_VIDEO_MAX)
+        if (!"VIDEO".equals(a.type()) || a.size() < 12
+                || a.size() > CompanyMediaSizePolicy.THREADS_LOCAL_INPUT_MAX)
             throw new IllegalArgumentException("Invalid large video target");
         verifyRevision(a);
         int seconds = 600;

@@ -16,15 +16,17 @@ import java.util.UUID;
 final class CompanySheetThreadsVideoDrafts {
     private final JdbcTemplate db;
     private final ThreadsVideoNormalizer normalizer;
+    private final com.socialhub.media.drive.DriveMediaCenterService drive;
 
-    CompanySheetThreadsVideoDrafts(JdbcTemplate db, ThreadsVideoNormalizer normalizer) {
+    CompanySheetThreadsVideoDrafts(JdbcTemplate db, ThreadsVideoNormalizer normalizer, com.socialhub.media.drive.DriveMediaCenterService drive) {
         this.db=db;
         this.normalizer=normalizer;
+        this.drive=drive;
     }
 
     record Media(UUID id, String type, String url, String source, UUID bindingWorkspace,
                  String bindingSource, String bindingType, String key, String mappedUrl) {}
-    record Change(Media old, String key, String url) {}
+    record Change(Media old, String key, String url, boolean local) {}
     record Plan(List<Media> before, List<Change> changes) {}
 
     private List<Media> media(UUID post, boolean lock) {
@@ -57,11 +59,17 @@ final class CompanySheetThreadsVideoDrafts {
             if (!draft.workspace().equals(m.bindingWorkspace()) || !Objects.equals(m.source(),m.bindingSource())
                     || !Objects.equals(m.type(),m.bindingType()) || !Objects.equals(m.url(),m.mappedUrl()))
                 throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
+            if(drive.localThreadsVideoEnabled()){
+                if(normalizer.localReceipt(m.key(),m.url())) continue;
+                var prepared=drive.prepareExistingLocalVideo(draft.workspace(),m.source(),m.key());
+                changes.add(new Change(m,prepared.key(),prepared.url(),true));
+                continue;
+            }
             // Also validate a previously operator-normalized URL; no second transform/key is needed.
             String ready=normalizer.ready(m.key(),m.url());
             if (ready.equals(m.url())) continue;
             if (normalizer.normalized(m.key(),m.url())) throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
-            changes.add(new Change(m,ThreadsVideoProfile.variantKey(m.key()),ready));
+            changes.add(new Change(m,ThreadsVideoProfile.variantKey(m.key()),ready,false));
         }
         return new Plan(List.copyOf(before),List.copyOf(changes));
     }
@@ -73,7 +81,7 @@ final class CompanySheetThreadsVideoDrafts {
             throw CompanySheetDispatchGuard.conflict("MEDIA_CHANGED");
         for (var c:plan.changes()) {
             var old=c.old();
-            if (!normalizer.matchesVariant(old.key(),c.url()))
+            if (!(c.local()?normalizer.localReceipt(c.key(),c.url()):normalizer.matchesVariant(old.key(),c.url())))
                 throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
             db.update("""
                 INSERT INTO drive_persistent_media_mapping(workspace_id,asset_key,public_url)

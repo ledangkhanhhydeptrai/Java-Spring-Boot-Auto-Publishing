@@ -1,0 +1,158 @@
+package com.socialhub.media.drive;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+/** Only server-owned, revision-verified MP4/MOV files. No network inputs or publish calls. */
+final class CompanyThreadsLocalVideo {
+    static final long MAX_OUTPUT = 250_000_000L;
+    static final int MAX_SECONDS = 300;
+    private static final long MAX_PIXELS = 9_000_000L;
+    private static final long MAX_PROBE = 256*1024L;
+    private static final ObjectMapper JSON = new ObjectMapper();
+    enum Reason { VIDEO_DURATION_EXCEEDED, VIDEO_UNSUPPORTED_STREAMS, VIDEO_UNSUPPORTED_DIMENSIONS }
+    static final class Rejected extends IOException {
+        final Reason reason;
+        Rejected(Reason reason) {super(reason.name());this.reason=reason;}
+    }
+    record Info(double duration, int width, int height, double fps, String codec, String pixel,
+                String field, String sar, int rotation, long videoBitrate, boolean audio,
+                String audioCodec, int sampleRate, int channels, long audioBitrate) {}
+
+    private CompanyThreadsLocalVideo() {}
+
+    static boolean available(){
+        // The Linux runtime image installs these packages at these paths.
+        return Files.isExecutable(Path.of("/usr/bin/ffmpeg")) && Files.isExecutable(Path.of("/usr/bin/ffprobe"));
+    }
+
+    static Info inspect(Path input) throws IOException {
+        Path receipt=Files.createTempFile(input.getParent(),"probe-",".json");
+        try {
+            var cmd=List.of("/usr/bin/ffprobe","-v","error","-max_alloc","134217728",
+                    "-protocol_whitelist","file,pipe","-f","mov","-enable_drefs","0","-use_absolute_path","0",
+                    "-show_entries","format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,pix_fmt,field_order,sample_aspect_ratio,bit_rate,sample_rate,channels,color_transfer:stream_disposition=attached_pic:stream_side_data=rotation",
+                    "-of","json",input.toString());
+            run(cmd,receipt,receipt,MAX_PROBE,Duration.ofSeconds(30));
+            return parse(JSON.readTree(receipt.toFile()));
+        } finally {Files.deleteIfExists(receipt);}
+    }
+
+    static Info parse(JsonNode doc) throws IOException {
+        if(doc==null) throw new IOException("Missing probe receipt");
+        double duration=doc.path("format").path("duration").asDouble(-1);
+        if(!Double.isFinite(duration)||duration<=0) throw new IOException("Unknown video duration");
+        if(duration>MAX_SECONDS) throw new Rejected(Reason.VIDEO_DURATION_EXCEEDED);
+        JsonNode video=null,audio=null;
+        for(var stream:doc.path("streams")){
+            switch(stream.path("codec_type").asText()){
+                case "video" -> {
+                    if(video!=null || stream.path("disposition").path("attached_pic").asInt()!=0)
+                        throw new Rejected(Reason.VIDEO_UNSUPPORTED_STREAMS);
+                    video=stream;
+                }
+                case "audio" -> {if(audio!=null) throw new Rejected(Reason.VIDEO_UNSUPPORTED_STREAMS);audio=stream;}
+                case "subtitle","attachment" -> throw new Rejected(Reason.VIDEO_UNSUPPORTED_STREAMS);
+                default -> { /* Container metadata/data tracks are not display media. */ }
+            }
+        }
+        if(video==null || "smpte2084".equals(video.path("color_transfer").asText())
+                || "arib-std-b67".equals(video.path("color_transfer").asText()))
+            throw new Rejected(Reason.VIDEO_UNSUPPORTED_STREAMS);
+        int w=video.path("width").asInt(),h=video.path("height").asInt();
+        String sar=video.path("sample_aspect_ratio").asText("");
+        if(w<2||h<2||w>4096||h>4096||(long)w*h>MAX_PIXELS
+                || (double)w/h<0.1 || (double)w/h>10
+                || !("1:1".equals(sar)||"0:1".equals(sar)||"N/A".equals(sar)||sar.isBlank()))
+            throw new Rejected(Reason.VIDEO_UNSUPPORTED_DIMENSIONS);
+        double fps=rate(video.path("avg_frame_rate").asText(""));
+        if(!Double.isFinite(fps)||fps<=0||fps>120) throw new Rejected(Reason.VIDEO_UNSUPPORTED_STREAMS);
+        int rotation=0;
+        for(var side:video.path("side_data_list")) if(side.has("rotation")) rotation=side.path("rotation").asInt();
+        if(rotation%90!=0) throw new Rejected(Reason.VIDEO_UNSUPPORTED_DIMENSIONS);
+        return new Info(duration,w,h,fps,video.path("codec_name").asText(),video.path("pix_fmt").asText(),
+                video.path("field_order").asText(),sar,rotation,video.path("bit_rate").asLong(-1),audio!=null,
+                audio==null?"":audio.path("codec_name").asText(),audio==null?0:audio.path("sample_rate").asInt(),
+                audio==null?0:audio.path("channels").asInt(),audio==null?0:audio.path("bit_rate").asLong(-1));
+    }
+
+    private static double rate(String s){
+        try {String[] p=s.split("/"); return p.length==2?Double.parseDouble(p[0])/Double.parseDouble(p[1]):Double.parseDouble(s);}
+        catch(RuntimeException ex){return -1;}
+    }
+
+    // A compliant small source is remuxed, not re-encoded. Unknown parameters choose the encoder.
+    static boolean canCopy(Info v,long bytes){
+        return bytes<=MAX_OUTPUT-1_000_000 && "h264".equals(v.codec()) && "yuv420p".equals(v.pixel())
+                && "progressive".equals(v.field()) && v.width()<=1920 && v.height()<=1920
+                && v.width()%2==0 && v.height()%2==0 && v.rotation()==0 && v.fps()>=23 && v.fps()<=60
+                && v.videoBitrate()>0 && v.videoBitrate()<=100_000_000
+                && (!v.audio()||("aac".equals(v.audioCodec())&&v.sampleRate()>0&&v.sampleRate()<=48000
+                    && v.channels()>=1&&v.channels()<=2&&v.audioBitrate()>0&&v.audioBitrate()<=128_000));
+    }
+
+    static boolean prepare(Path input,Path output) throws IOException {
+        Info original=inspect(input);
+        boolean copy=canCopy(original,Files.size(input));
+        var cmd=new ArrayList<>(List.of("/usr/bin/ffmpeg","-hide_banner","-nostdin","-v","error","-xerror","-y",
+                "-max_alloc","134217728","-threads","2","-filter_threads","1",
+                "-protocol_whitelist","file,pipe","-f","mov","-enable_drefs","0","-use_absolute_path","0",
+                "-i",input.toString(),"-map","0:v:0","-map","0:a:0?","-map_metadata","-1","-map_chapters","-1"));
+        if(copy) cmd.addAll(List.of("-c","copy"));
+        else {
+            String filter="scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,setsar=1";
+            if(!"progressive".equals(original.field())) filter="bwdif=mode=send_frame:deint=interlaced,"+filter;
+            if(original.fps()<23) filter+=",fps=30";
+            if(original.fps()>60) filter+=",fps=60";
+            cmd.addAll(List.of("-vf",filter,"-c:v","libx264","-preset","fast","-crf","19","-maxrate","6M",
+                    "-bufsize","12M","-pix_fmt","yuv420p","-threads","2","-flags","+cgop",
+                    "-x264-params","open-gop=0:rc-lookahead=20","-g","120","-c:a","aac","-b:a","128k","-ar","48000","-ac",Integer.toString(Math.max(1,Math.min(2,original.channels())))));
+        }
+        cmd.addAll(List.of("-movflags","+faststart","-use_editlist","0","-f","mp4",output.toString()));
+        run(cmd,null,output,MAX_OUTPUT,Duration.ofMinutes(6));
+        long bytes=Files.size(output);
+        var result=inspect(output);
+        double intended=original.rotation()%180==0?(double)original.width()/original.height():(double)original.height()/original.width();
+        double actual=(double)result.width()/result.height();
+        if(Math.abs(actual/intended-1)>0.02) throw new IOException("Prepared video aspect ratio changed");
+        // Never accept an encoder-truncated or silently shortened asset.
+        if(bytes<12||bytes>MAX_OUTPUT || !"h264".equals(result.codec()) || !"yuv420p".equals(result.pixel())
+                || result.width()>1920 || result.height()>1920 || result.rotation()!=0
+                || result.fps()<23||result.fps()>60||result.duration()>MAX_SECONDS
+                || Math.abs(original.duration()-result.duration())>0.25
+                || original.audio()!=result.audio()
+                || (result.audio()&&(!"aac".equals(result.audioCodec())||result.sampleRate()>48000||result.channels()>2)))
+            throw new IOException("Prepared video verification failed");
+        return copy;
+    }
+
+    /** Bounded process, no raw provider or file-name logs, kill on interruption/timeout. */
+    private static void run(List<String> command,Path stdout,Path sizePath,long cap,Duration timeout) throws IOException {
+        var pb=new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD);
+        pb.redirectOutput(stdout==null?ProcessBuilder.Redirect.DISCARD:ProcessBuilder.Redirect.to(stdout.toFile()));
+        Process p=pb.start();
+        try {
+            p.getOutputStream().close();
+            long deadline=System.nanoTime()+timeout.toNanos();
+            while(!p.waitFor(200,TimeUnit.MILLISECONDS)){
+                if(System.nanoTime()>=deadline || (Files.exists(sizePath)&&Files.size(sizePath)>cap))
+                    throw new IOException("Video preparation resource limit");
+            }
+            if(p.exitValue()!=0 || Files.size(sizePath)>cap) throw new IOException("Video preparation command failed");
+        }catch(InterruptedException ex){Thread.currentThread().interrupt();throw new IOException("Video preparation interrupted");}
+        finally {
+            if(p.isAlive()){
+                p.destroyForcibly();
+                try{p.waitFor(5,TimeUnit.SECONDS);}catch(InterruptedException ex){Thread.currentThread().interrupt();}
+            }
+        }
+    }
+}

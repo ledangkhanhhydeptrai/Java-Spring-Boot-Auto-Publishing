@@ -31,19 +31,24 @@ public class ThreadsVideoNormalizer {
 
     public ThreadsVideoNormalizer(Cloudinary cloudinary) { this.cloudinary = cloudinary; }
 
+    public boolean localReceipt(String key,String url) {return ThreadsVideoProfile.localReceipt(cloudinary.config.cloudName,key,url);}
+
     public boolean normalized(String key, String url) {
+        if(localReceipt(key,url)) return true;
         try { return ThreadsVideoProfile.delivery(cloudinary.config.cloudName,key,url).alreadyNormalized(); }
         catch (RuntimeException e) { return false; }
     }
 
     public boolean matchesVariant(String originalKey, String url) {
         try {
+            if(localReceipt(ThreadsVideoProfile.localVariantKey(originalKey),url)) return true;
             var d = ThreadsVideoProfile.delivery(cloudinary.config.cloudName,originalKey,url);
             return d.alreadyNormalized() && d.publicId().equals("socialhub/videos/" + originalKey);
         } catch (RuntimeException e) { return false; }
     }
 
     public String ready(String key, String original) {
+        if(localReceipt(key,original)) return original;
         final ThreadsVideoProfile.Delivery delivery;
         try { delivery = ThreadsVideoProfile.delivery(cloudinary.config.cloudName,key,original); }
         catch (RuntimeException e) { throw new ApiException(HttpStatus.CONFLICT,"VIDEO_MAPPING_INVALID"); }

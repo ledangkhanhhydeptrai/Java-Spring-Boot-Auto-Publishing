@@ -1,0 +1,10 @@
+# Runtime-only image. The VPS JAR remains mounted by its existing deployment procedure.
+# Build with an explicit base tag derived from the existing, reviewed runtime image.
+ARG BASE_IMAGE=eclipse-temurin:25-jre
+FROM ${BASE_IMAGE}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && /usr/bin/ffmpeg -version \
+    && /usr/bin/ffprobe -version \
+    && /usr/bin/ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264 \
+    && rm -rf /var/lib/apt/lists/*

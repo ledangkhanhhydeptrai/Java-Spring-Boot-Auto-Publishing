@@ -22,6 +22,12 @@ public class DriveMediaCenterService {
             super(HttpStatus.BAD_REQUEST,"Drive media plan rejected: Unsupported or unknown Drive media MIME");
         }
     }
+    public static final class VideoRejected extends ApiException {
+        public final String reason;
+        VideoRejected(CompanyThreadsLocalVideo.Reason reason) {
+            super(HttpStatus.BAD_REQUEST, reason.name()); this.reason=reason.name();
+        }
+    }
     /** Authorized media lacks required size/version/checksum; never a permission rejection. */
     public static final class MissingMediaRevision extends ApiException {
         public MissingMediaRevision() {
@@ -78,8 +84,11 @@ public class DriveMediaCenterService {
     @Value("${app.media.drive-center.max-total-mb:250}") private int maxTotal;
     // Company Threads uses bounded disk streaming above 95 MiB; other paths retain legacy limits.
     @Value("${app.media.drive-center.company-transfer-video-mb:954}") private int companyTransferVideoMb;
+    @Value("${app.media.drive-center.threads-local-video-enabled:false}") private boolean localVideoEnabled;
+    @Value("${app.media.drive-center.threads-local-video-input-mib:2048}") private int localVideoInputMiB;
     @Value("${app.facebook.graph-version:v23.0}") private String facebookGraphVersion;
     private DriveMediaPlan.Limits companyLimits(String platform) {
+        if(localVideoEnabled && "THREADS".equals(platform)) return CompanyMediaSizePolicy.localThreads(localVideoInputMiB,limits());
         return CompanyMediaSizePolicy.resolve(platform,facebookGraphVersion,companyTransferVideoMb,limits());
     }
     public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db,DriveRootRegistry registry,WorkspaceGoogleIdentityService identities,ThreadsVideoNormalizer videoNormalizer){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;this.registry=registry;this.identities=identities;this.videoNormalizer=videoNormalizer;}
@@ -509,9 +518,9 @@ public class DriveMediaCenterService {
     private static boolean optimizeVideo(DriveMediaPlan.Asset a, boolean companyThreads) {
         return companyThreads && "VIDEO".equals(a.type()) && a.driveId()!=null;
     }
-    private static String mediaKey(UUID workspace,DriveMediaPlan.Asset a,boolean companyThreads) {
+    private String mediaKey(UUID workspace,DriveMediaPlan.Asset a,boolean companyThreads) {
         String key=DriveMediaPlan.assetKey(workspace,a);
-        if(optimizeVideo(a,companyThreads)) return ThreadsVideoProfile.variantKey(key);
+        if(optimizeVideo(a,companyThreads)) return localVideoEnabled?ThreadsVideoProfile.localVariantKey(key):ThreadsVideoProfile.variantKey(key);
         return optimizeImage(a,companyThreads)?"drive_v2_"+DriveMediaPlan.sha256(key+"|threads-cloud-opt-v2"):key;
     }
     private String lookupMapping(UUID workspace,DriveMediaPlan.Asset a,boolean companyThreads){
@@ -584,9 +593,102 @@ public class DriveMediaCenterService {
             largeVideoSlot.release();
         }
     }
+    // Cache only immutable revision-specific definitive rejection reasons. No cached source access grant.
+    private final Map<String,CompanyThreadsLocalVideo.Reason> rejectedVideos=new LinkedHashMap<>(128,.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String,CompanyThreadsLocalVideo.Reason> e){return size()>2048;}
+    };
+    private final Map<String,Long> localVideoRetry=new LinkedHashMap<>(128,.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String,Long> e){return size()>2048;}
+    };
+    private void localVideoBackoff(String key){
+        synchronized(localVideoRetry){localVideoRetry.put(key,System.nanoTime());}
+    }
+    private String uploadLocalThreadsVideo(UUID workspace,DriveMediaPlan.Asset asset,String key) {
+        synchronized(rejectedVideos){
+            var reason=rejectedVideos.get(key);
+            if(reason!=null) throw new VideoRejected(reason);
+        }
+        synchronized(localVideoRetry){
+            Long last=localVideoRetry.get(key);
+            if(last!=null && System.nanoTime()-last<java.util.concurrent.TimeUnit.MINUTES.toNanos(5))
+                throw new ThreadsVideoNormalizer.Pending();
+            localVideoRetry.remove(key);
+        }
+        if(!CompanyThreadsLocalVideo.available()){
+            log.warn("[DRIVE CENTER] Threads local video deferred reason=FFMPEG_NOT_INSTALLED");
+            throw new ThreadsVideoNormalizer.Pending();
+        }
+        if(!largeVideoSlot.tryAcquire()) throw new ThreadsVideoNormalizer.Pending();
+        java.nio.file.Path dir=null,original=null,prepared=null;
+        try {
+            var root=java.nio.file.Path.of(System.getProperty("java.io.tmpdir"));
+            if(java.nio.file.Files.getFileStore(root).getUsableSpace()<asset.size()+CompanyThreadsLocalVideo.MAX_OUTPUT+2L*1024*1024*1024)
+                throw new ThreadsVideoNormalizer.Pending();
+            dir=java.nio.file.Files.createTempDirectory(root,"socialhub-local-video-");
+            original=java.nio.file.Files.createFile(dir.resolve("input.mov"));
+            prepared=dir.resolve("prepared.mp4");
+            client(workspace).downloadLargeVideo(asset,original);
+            verifyAssetGrant(workspace,asset);
+            client(workspace).verifyRevision(asset);
+            boolean copy;
+            try {copy=CompanyThreadsLocalVideo.prepare(original,prepared);}
+            catch(CompanyThreadsLocalVideo.Rejected ex){
+                synchronized(rejectedVideos){rejectedVideos.put(key,ex.reason);}
+                throw new VideoRejected(ex.reason);
+            }
+            long size=java.nio.file.Files.size(prepared);
+            log.info("[DRIVE CENTER] Threads local video prepared inputBytes={} outputBytes={} remuxed={}",asset.size(),size,copy);
+            verifyAssetGrant(workspace,asset);
+            client(workspace).verifyRevision(asset);
+            String url;
+            try {url=cloudinary.uploadLargeVideo(prepared,ThreadsVideoProfile.localPublicId(key),size);}
+            catch(IllegalStateException ex){if(Thread.currentThread().isInterrupted()) throw ex;localVideoBackoff(key);throw new ThreadsVideoNormalizer.Pending();}
+            verifyAssetGrant(workspace,asset);
+            client(workspace).verifyRevision(asset);
+            if(!videoNormalizer.localReceipt(key,url)) throw new IllegalStateException("Invalid local video delivery URL");
+            return url;
+        }catch(java.io.IOException ex){
+            if(Thread.currentThread().isInterrupted()) throw new IllegalStateException("Threads video interrupted");
+            localVideoBackoff(key);
+            log.warn("[DRIVE CENTER] Threads local video deferred type={}",ex.getClass().getSimpleName());
+            throw new ThreadsVideoNormalizer.Pending();
+        }finally{
+            for(var path:new java.nio.file.Path[]{prepared,original,dir}) if(path!=null)
+                try{java.nio.file.Files.deleteIfExists(path);}catch(java.io.IOException ex){log.warn("[DRIVE CENTER] Temporary video cleanup failed");}
+            largeVideoSlot.release();
+        }
+    }
+    public boolean localThreadsVideoEnabled(){return localVideoEnabled;}
+    public record LocalVideoReceipt(String key,String url) {}
+
+    /** Upgrade only an unclaimed draft's exact original/legacy Drive revision, never a changed source.
+     * Caller is the guarded Company dispatcher; no post/job writes here. */
+    public LocalVideoReceipt prepareExistingLocalVideo(UUID workspace,String source,String oldKey) {
+        authorize(workspace);
+        if(!localVideoEnabled || !persistentMappingEnabled)
+            throw new ApiException(HttpStatus.CONFLICT,"VIDEO_MAPPING_INVALID");
+        var slot=admit(workspace,true);
+        try(slot;var lease=MaintenanceGate.tryEnter()){
+            if(lease==null) throw new ThreadsVideoNormalizer.Pending();
+            var plan=scopedPlan(workspace,new Cells(source,null),companyLimits("THREADS"));
+            var choices=plan.assets().stream().filter(a->optimizeVideo(a,true)).filter(a->{
+                String original=DriveMediaPlan.assetKey(workspace,a);
+                return original.equals(oldKey)||ThreadsVideoProfile.variantKey(original).equals(oldKey);
+            }).toList();
+            if(!plan.ignored().isEmpty()||choices.size()!=1)
+                throw new ApiException(HttpStatus.CONFLICT,"VIDEO_MAPPING_INVALID");
+            var asset=choices.getFirst();
+            String key=mediaKey(workspace,asset,true);
+            var item=toItem(workspace,asset,true,true);
+            if(!videoNormalizer.localReceipt(key,item.publicUrl()))
+                throw new ApiException(HttpStatus.CONFLICT,"VIDEO_MAPPING_INVALID");
+            return new LocalVideoReceipt(key,item.publicUrl());
+        }
+    }
     private final java.util.concurrent.Semaphore imageOptimizationSlot=new java.util.concurrent.Semaphore(1);
     private String uploadAsset(UUID workspace, DriveMediaPlan.Asset asset, String key, boolean companyThreads) {
         if(optimizeVideo(asset,companyThreads)) {
+            if(localVideoEnabled) return uploadLocalThreadsVideo(workspace,asset,key);
             // Keep the workspace/revision-scoped original receipt. Future calls while the
             // async derivative is processing must not download/upload the original again.
             String originalKey=DriveMediaPlan.assetKey(workspace,asset);
@@ -648,7 +750,7 @@ public class DriveMediaCenterService {
     }
     private boolean validCompanyAssetUrl(UUID workspace,DriveMediaPlan.Asset asset,String url,boolean companyThreads) {
         return optimizeVideo(asset,companyThreads)
-                ? videoNormalizer.matchesVariant(DriveMediaPlan.assetKey(workspace,asset),url)
+                ? (localVideoEnabled?videoNormalizer.localReceipt(mediaKey(workspace,asset,true),url):videoNormalizer.matchesVariant(DriveMediaPlan.assetKey(workspace,asset),url))
                 : validAssetUrl(asset,url);
     }
     private static boolean validAssetUrl(DriveMediaPlan.Asset asset, String url) {

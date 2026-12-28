@@ -27,6 +27,31 @@ public final class ThreadsVideoProfile {
         }
     }
 
+    /** Separate receipt namespace: never confuse legacy originals with locally prepared bytes. */
+    public static String localVariantKey(String originalKey) {
+        if (originalKey == null || !originalKey.matches(KEY)) throw new IllegalArgumentException("Invalid Drive key");
+        try {
+            return "drive_v2_" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest((originalKey + "|company-threads-local-video-v1").getBytes(StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException ex) {throw new IllegalStateException(ex);}
+    }
+
+    public static String localPublicId(String key) {
+        if (key == null || !key.matches(KEY)) throw new IllegalArgumentException("Invalid local video key");
+        return "threads_local_" + key;
+    }
+
+    public static boolean localReceipt(String cloud,String key,String url) {
+        try {
+            if (cloud==null || !cloud.matches("[A-Za-z0-9_-]+")) return false;
+            URI u=URI.create(url);
+            return "https".equals(u.getScheme()) && "res.cloudinary.com".equals(u.getHost())
+                    && u.getPort()==-1 && u.getUserInfo()==null && u.getRawQuery()==null && u.getRawFragment()==null
+                    && u.getRawPath().matches("/"+Pattern.quote(cloud)+"/video/upload/v[0-9]+/socialhub/videos/"
+                        +Pattern.quote(localPublicId(key))+"\\.mp4");
+        }catch(RuntimeException ex){return false;}
+    }
+
     /** Only accept our configured Cloudinary cloud and stable Drive video public IDs.
      * An already transformed URL may have an operator-created mapping key. */
     public static Delivery delivery(String cloud, String originalKey, String url) {

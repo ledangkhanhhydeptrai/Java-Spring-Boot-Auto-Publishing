@@ -72,6 +72,9 @@ final class CompanySheetStateLabels {
             case "READY" -> "Sẵn sàng";
             case "SCANNING" -> "Đang quét bảng tính";
             case "WAIT_VIDEO_NORMALIZATION" -> "Đang chuẩn hóa video H.264 — chưa gửi bài đăng";
+            case "VIDEO_DURATION_EXCEEDED" -> "Video dài quá 5 phút — cần chỉnh lại video trên Sheet";
+            case "VIDEO_UNSUPPORTED_STREAMS" -> "Video có luồng hoặc định dạng chưa hỗ trợ — cần kiểm tra";
+            case "VIDEO_UNSUPPORTED_DIMENSIONS" -> "Video vượt giới hạn kích thước hoặc tỷ lệ — cần kiểm tra";
             case "VIDEO_MAPPING_INVALID" -> "Cần kiểm tra ánh xạ video Cloudinary";
             case "WAIT_MEDIA" -> "Đang chuẩn bị ảnh/video — chờ lượt tiếp theo";
             case "CONFIRM_DRAFT" -> "Đang xác nhận bản nháp";

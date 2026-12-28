@@ -25,7 +25,7 @@ final class BoundedVideoBody implements HttpResponse.BodySubscriber<Long>, AutoC
     private boolean closed;
 
     BoundedVideoBody(Path target,long expected) throws IOException {
-        if(expected<12 || expected>CompanyMediaSizePolicy.THREADS_VIDEO_MAX)
+        if(expected<12 || expected>CompanyMediaSizePolicy.THREADS_LOCAL_INPUT_MAX)
             throw new IllegalArgumentException("Invalid streaming video length");
         this.expected=expected;
         this.file=FileChannel.open(target,StandardOpenOption.WRITE,StandardOpenOption.TRUNCATE_EXISTING);
