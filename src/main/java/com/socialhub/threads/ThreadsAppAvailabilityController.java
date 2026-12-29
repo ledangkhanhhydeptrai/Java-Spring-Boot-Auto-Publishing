@@ -54,9 +54,10 @@ public class ThreadsAppAvailabilityController {
             var app=apps.forNewGrant(key).orElse(null);
             if (app==null) return new ConnectOption(key,null,"APP_NOT_CONFIGURED",false);
             if (apps.isQuarantined(app.id())) return new ConnectOption(key,app.id(),"APP_QUARANTINED",false);
-            if (!apps.workspaceAllows(rows,app.id()))
+            if (!apps.workspaceAllowsNewGrant(workspaceId,rows,app.id()))
                 return new ConnectOption(key,app.id(),"WORKSPACE_ISSUER_CONFLICT",false);
-            return new ConnectOption(key,app.id(),"READY_FOR_OAUTH",true);
+            return new ConnectOption(key,app.id(),apps.workspaceAllows(rows,app.id())
+                    ? "READY_FOR_OAUTH" : "READY_FOR_APPROVED_NEW_GRANT",true);
         }).toList();
         return new ConnectOptions("primary",rows.size(),
                 rows.stream().filter(a->a.threadsOauthAppId==null).count(),options);

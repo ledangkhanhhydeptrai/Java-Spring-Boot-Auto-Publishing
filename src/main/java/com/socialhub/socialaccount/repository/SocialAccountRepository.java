@@ -54,6 +54,15 @@ public interface SocialAccountRepository
     Optional<SocialAccount> findThreadsForGrant(@Param("workspaceId") UUID workspaceId,
                                                @Param("externalId") String externalId);
 
+    // Read-only collision guard for approved onboarding. A new issuer must
+    // not implicitly inherit a historical external-ID-based brand assignment.
+    @Query(value = """
+            SELECT EXISTS (SELECT 1 FROM public.company_sheet_brand_accounts b
+                WHERE b.workspace_id = :workspaceId AND b.external_account_id = :externalId)
+            """, nativeQuery = true)
+    boolean hasThreadsBrandAssignment(@Param("workspaceId") UUID workspaceId,
+                                      @Param("externalId") String externalId);
+
     List<SocialAccount> findByWorkspaceId(UUID workspaceId);
 
     boolean existsByWorkspaceIdAndPlatformAndExternalAccountId(

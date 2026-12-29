@@ -32,10 +32,12 @@ public class ThreadsTokenStorage {
     public boolean save(UUID workspaceId, String appId, String externalId, String name,
                         String token, long expiresIn, long flowIssuedAt) throws Exception {
         if (!apps.mayUse(appId)) return false;
-        // Serialize all ordinary connects in this workspace. Do not guess a
-        // relationship between app-scoped IDs or create a parallel pool identity.
+        // Serialize ordinary connects. A new grant never transfers an existing
+        // cross-app identity or adopts an orphaned brand assignment.
         var workspace = workspaces.findForThreadsOAuth(workspaceId).orElseThrow();
-        if (!apps.workspaceAllowsIssuers(accounts.findThreadsIssuers(workspaceId), appId)) return false;
+        var issuers = accounts.findThreadsIssuers(workspaceId);
+        if (!apps.workspaceAllowsNewGrantIssuers(workspaceId, issuers, appId)) return false;
+        boolean mixedIssuerOnboarding = !apps.workspaceAllowsIssuers(issuers, appId);
         String issuingApp = privacy.beforeGrant(appId, externalId, flowIssuedAt);
         if (!appId.equals(issuingApp)) return false;
         var existing = accounts.findThreadsForGrant(workspaceId, externalId);
@@ -44,6 +46,9 @@ public class ThreadsTokenStorage {
             account = existing.get();
             if (!validTarget(account, appId, externalId, flowIssuedAt)) return false;
         } else {
+            // The DB and brand mapping use a workspace-scoped raw external ID.
+            // Do not inherit a prior assignment just because its account is absent.
+            if (mixedIssuerOnboarding && accounts.hasThreadsBrandAssignment(workspaceId, externalId)) return false;
             account = new SocialAccount();
             account.workspace = workspace;
             account.platform = "THREADS";

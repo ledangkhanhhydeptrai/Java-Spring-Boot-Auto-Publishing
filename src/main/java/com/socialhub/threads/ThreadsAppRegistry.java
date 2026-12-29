@@ -10,6 +10,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
 
 /**
@@ -35,10 +36,16 @@ public final class ThreadsAppRegistry {
     private final String legacyAppId;
     private final List<App> configured;
     private final Set<String> quarantined;
+    private final Set<UUID> approvedOnboardingWorkspaces;
 
     public ThreadsAppRegistry(String primaryId, String primarySecret, String secondaryId,
                               String secondarySecret, String legacyAppId) {
         this(primaryId, primarySecret, secondaryId, secondarySecret, legacyAppId, "");
+    }
+
+    public ThreadsAppRegistry(String primaryId, String primarySecret, String secondaryId,
+                              String secondarySecret, String legacyAppId, String quarantinedAppIds) {
+        this(primaryId, primarySecret, secondaryId, secondarySecret, legacyAppId, quarantinedAppIds, "");
     }
 
     @Autowired
@@ -48,7 +55,8 @@ public final class ThreadsAppRegistry {
             @Value("${app.threads.secondary-app-id:}") String secondaryId,
             @Value("${app.threads.secondary-app-secret:}") String secondarySecret,
             @Value("${app.threads.legacy-app-id:}") String legacyAppId,
-            @Value("${app.threads.quarantined-app-ids:}") String quarantinedAppIds) {
+            @Value("${app.threads.quarantined-app-ids:}") String quarantinedAppIds,
+            @Value("${app.threads.approved-primary-onboarding.workspace-ids:}") String approvedWorkspaceIds) {
         primary = validate(primaryId, primarySecret);
         secondary = validate(secondaryId, secondarySecret);
         this.legacyAppId = legacyAppId.trim();
@@ -71,6 +79,16 @@ public final class ThreadsAppRegistry {
             }
         }
         quarantined = Set.copyOf(ids);
+        var workspaces = new java.util.HashSet<UUID>();
+        if (!approvedWorkspaceIds.isBlank()) {
+            for (String value : approvedWorkspaceIds.split(",", -1)) {
+                String id = value.trim();
+                UUID uuid = UUID.fromString(id);
+                if (!uuid.toString().equalsIgnoreCase(id) || !workspaces.add(uuid))
+                    throw new IllegalArgumentException("Invalid approved Threads onboarding workspace");
+            }
+        }
+        approvedOnboardingWorkspaces = Set.copyOf(workspaces);
     }
 
     private static App validate(String id, String secret) {
@@ -116,5 +134,20 @@ public final class ThreadsAppRegistry {
     boolean workspaceAllowsIssuers(List<String> issuers, String appId) {
         return mayUse(appId) && issuers.stream()
                 .allMatch(issuer -> forIssuer(issuer).map(app -> app.id().equals(appId)).orElse(false));
+    }
+
+    // Only new, independently authorized grants to the primary app may coexist
+    // with explicitly quarantined issuers. This is not an identity migration.
+    boolean workspaceAllowsNewGrant(UUID workspaceId, List<SocialAccount> rows, String appId) {
+        return workspaceAllowsNewGrantIssuers(workspaceId,
+                rows.stream().map(row -> row.threadsOauthAppId).toList(), appId);
+    }
+
+    boolean workspaceAllowsNewGrantIssuers(UUID workspaceId, List<String> issuers, String appId) {
+        if (workspaceAllowsIssuers(issuers, appId)) return true;
+        if (workspaceId == null || !approvedOnboardingWorkspaces.contains(workspaceId)
+                || primary == null || !primary.id().equals(appId) || !mayUse(appId)) return false;
+        return issuers.stream().allMatch(issuer -> forIssuer(issuer)
+                .map(app -> isQuarantined(app.id()) || (issuer != null && app.id().equals(appId))).orElse(false));
     }
 }
