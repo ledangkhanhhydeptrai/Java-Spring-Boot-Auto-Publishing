@@ -36,12 +36,13 @@ import java.util.UUID;
 public class ThreadsOAuthController {
     public ThreadsOAuthController(AccessService access, SocialAccountRepository accounts,
                                   ObjectMapper json, ThreadsOAuthPermission permission,
-                                  ThreadsTokenStorage storage) {
+                                  ThreadsTokenStorage storage, ThreadsAppRegistry apps) {
         this.access = access;
         this.accounts = accounts;
         this.json = json;
         this.permission = permission;
         this.storage = storage;
+        this.apps = apps;
     }
 
     private static final String STATE_COOKIE = "threads_oauth_state";
@@ -55,10 +56,7 @@ public class ThreadsOAuthController {
     @Value("${app.threads.long-text.reply-scope-enabled:false}")
     private boolean replyScopeEnabled;
 
-    @Value("${app.threads.app-id:}")
-    private String appId;
-    @Value("${app.threads.app-secret:}")
-    private String appSecret;
+    private final ThreadsAppRegistry apps;
     @Value("${app.threads.redirect-uri:}")
     private String redirectUri;
     @Value("${app.threads.state-secret:}")
@@ -69,27 +67,39 @@ public class ThreadsOAuthController {
     private String frontendReturnUrl;
 
     @GetMapping("/start")
-    public ResponseEntity<Void> start(@RequestParam UUID workspaceId, HttpServletResponse response) {
-        return startFlow(workspaceId, null);
+    public ResponseEntity<Void> start(@RequestParam UUID workspaceId,
+                                      @RequestParam(required = false) String appKey, HttpServletResponse response) {
+        return startFlow(workspaceId, null, appKey);
     }
 
     @GetMapping("/reconnect/start")
     public ResponseEntity<Void> reconnectStart(@RequestParam UUID workspaceId,
                                                @RequestParam UUID reconnectAccountId) {
-        return startFlow(workspaceId, reconnectAccountId);
+        return startFlow(workspaceId, reconnectAccountId, null);
     }
 
-    private ResponseEntity<Void> startFlow(UUID workspaceId, UUID reconnectAccountId) {
+    private ResponseEntity<Void> startFlow(UUID workspaceId, UUID reconnectAccountId, String appKey) {
         access.admin(workspaceId);
         checkConfig();
+        ThreadsAppRegistry.App app;
         if (reconnectAccountId != null) {
             if (!replyScopeEnabled) return back("reply_scope_disabled", workspaceId);
-            if (accounts.findByIdAndWorkspaceIdAndPlatform(reconnectAccountId, workspaceId, "THREADS").isEmpty())
-                return back("account_missing", workspaceId);
+            var target = accounts.findByIdAndWorkspaceIdAndPlatform(reconnectAccountId, workspaceId, "THREADS").orElse(null);
+            if (target == null) return back("account_missing", workspaceId);
+            app = apps.forAccount(target).orElse(null);
+        } else {
+            app = apps.forNewGrant(appKey).orElse(null);
+            // An ordinary connect keeps using the workspace's existing app.
+            // Explicit new-app selection must not fork existing local identities.
+            var rows = accounts.findByWorkspaceIdAndPlatform(workspaceId, "THREADS");
+            if (appKey == null && !rows.isEmpty()) app = apps.forAccount(rows.getFirst()).orElse(null);
+            if (app != null && !apps.workspaceAllows(rows, app.id()))
+                return back("account_app_mismatch", workspaceId);
         }
+        if (app == null) return back("account_app_unavailable", workspaceId);
         String nonce = randomString(32);
         String payload = workspaceId + ":" + access.userId() + ":" + Instant.now().getEpochSecond() + ":" + nonce
-                + (reconnectAccountId == null ? "" : ":" + reconnectAccountId);
+                + ":" + app.id() + ":" + (reconnectAccountId == null ? "" : reconnectAccountId);
         String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(payload.getBytes(StandardCharsets.UTF_8));
         String state = encoded + "." + sign(encoded);
         String bridge = URI.create(redirectUri).resolve("/api/threads/oauth/bridge").toString();
@@ -103,16 +113,17 @@ public class ThreadsOAuthController {
         if (flow == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid OAuth state");
         if (flow.reconnectAccountId() != null && !replyScopeEnabled)
             return back("reply_scope_disabled", flow.workspaceId());
+        var app = apps.byId(flow.appId()).orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown OAuth app"));
         addStateCookie(response, state, 600);
         String url = UriComponentsBuilder.fromUriString("https://threads.net/oauth/authorize")
-                .queryParam("client_id", appId).queryParam("redirect_uri", redirectUri)
+                .queryParam("client_id", app.id()).queryParam("redirect_uri", redirectUri)
                 .queryParam("scope", replyScopeEnabled ? "threads_basic,threads_content_publish,threads_manage_replies" : "threads_basic,threads_content_publish")
                 .queryParam("response_type", "code").queryParam("state", state)
                 .build().encode().toUriString();
         return ResponseEntity.status(HttpStatus.FOUND).location(URI.create(url)).build();
     }
 
-    private record OAuthState(UUID workspaceId, UUID userId, UUID reconnectAccountId, long issuedAt) {}
+    private record OAuthState(UUID workspaceId, UUID userId, UUID reconnectAccountId, long issuedAt, String appId) {}
 
     private OAuthState readState(String state) {
         try {
@@ -120,12 +131,12 @@ public class ThreadsOAuthController {
             if (parts.length != 2 || !MessageDigest.isEqual(sign(parts[0]).getBytes(StandardCharsets.UTF_8), parts[1].getBytes(StandardCharsets.UTF_8)))
                 return null;
             String[] values = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8).split(":", -1);
-            if ((values.length != 4 && values.length != 5) || values[3].isBlank()) return null;
+            if (values.length != 6 || values[3].isBlank() || apps.byId(values[4]).isEmpty()) return null;
             long issued = Long.parseLong(values[2]);
             long now = Instant.now().getEpochSecond();
             if (issued < now - STATE_TTL_SECONDS || issued > now + STATE_TTL_SECONDS) return null;
             return new OAuthState(UUID.fromString(values[0]), UUID.fromString(values[1]),
-                    values.length == 5 ? UUID.fromString(values[4]) : null, issued);
+                    values[5].isEmpty() ? null : UUID.fromString(values[5]), issued, values[4]);
         } catch (Exception e) {
             return null;
         }
@@ -155,6 +166,10 @@ public class ThreadsOAuthController {
                     : accounts.findByIdAndWorkspaceIdAndPlatform(reconnectAccountId, workspaceId, "THREADS").orElse(null);
             if (reconnectAccountId != null && target == null) return back("account_missing", workspaceId);
             checkConfig();
+            var app = apps.byId(flow.appId()).orElse(null);
+            if (app == null || target != null && !apps.matches(target, app.id()))
+                return back("account_app_mismatch", workspaceId);
+            String appId = app.id(), appSecret = app.secret();
             String form = "client_id=" + enc(appId) + "&client_secret=" + enc(appSecret) + "&grant_type=authorization_code&redirect_uri=" + enc(redirectUri) + "&code=" + enc(code);
             HttpRequest exchange = HttpRequest.newBuilder(URI.create("https://graph.threads.net/oauth/access_token"))
                     .header("Content-Type", "application/x-www-form-urlencoded")
@@ -229,11 +244,18 @@ public class ThreadsOAuthController {
                     return back(grant.outcome().redirect, workspaceId);
                 }
                 if (!permission.canAdmin(workspaceId, flow.userId())) return back("access_denied");
-                if (!storage.reconnect(workspaceId, reconnectAccountId, externalId, name, accessToken, expiresIn, flow.issuedAt()))
+                if (!storage.reconnect(workspaceId, reconnectAccountId, appId, externalId, name, accessToken, expiresIn, flow.issuedAt()))
                     return back("account_mismatch", workspaceId);
                 return back("reauthorized", workspaceId);
             }
-            storeAccount(workspaceId, externalId, name, accessToken, expiresIn, flow.issuedAt());
+            if (expiresIn <= 0) return back("reply_token_invalid", workspaceId);
+            // The code exchange is authenticated by the selected app; also prove
+            // token ownership/subject and the granted scopes before persisting.
+            var grant = ThreadsReplyGrant.verify(http, json, appId, appSecret, externalId, accessToken, true, replyScopeEnabled);
+            if (!grant.verified()) return back(grant.outcome().redirect, workspaceId);
+            if (!permission.canAdmin(workspaceId, flow.userId())) return back("access_denied");
+            if (!storage.save(workspaceId, appId, externalId, name, accessToken, expiresIn, flow.issuedAt()))
+                return back("account_app_mismatch", workspaceId);
             return back("connected", workspaceId);
         } catch (Exception e) {
             // Never include tokens, codes, secrets, or upstream response bodies in redirects.
@@ -245,13 +267,8 @@ public class ThreadsOAuthController {
     private final ThreadsOAuthPermission permission;
     private final ThreadsTokenStorage storage;
 
-    @org.springframework.transaction.annotation.Transactional
-    protected void storeAccount(UUID workspaceId, String externalId, String name, String token, long expiresIn, long flowIssuedAt) throws Exception {
-        storage.save(workspaceId, externalId, name, token, expiresIn, flowIssuedAt);
-    }
-
     private void checkConfig() {
-        if (appId.isBlank() || appSecret.isBlank() || redirectUri.isBlank() || stateSecret.isBlank() || tokenKey.isBlank())
+        if (apps.configured().isEmpty() || redirectUri.isBlank() || stateSecret.isBlank() || tokenKey.isBlank())
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Threads OAuth environment variables are missing");
     }
 

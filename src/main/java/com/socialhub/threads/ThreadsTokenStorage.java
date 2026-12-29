@@ -22,38 +22,55 @@ public class ThreadsTokenStorage {
     private final SocialAccountRepository accounts;
     private final WorkspaceRepository workspaces;
     private final ThreadsPrivacyService privacy;
+    private final ThreadsAppRegistry apps;
     public ThreadsTokenStorage(SocialAccountRepository accounts, WorkspaceRepository workspaces,
-                               ThreadsPrivacyService privacy) {
-        this.accounts=accounts; this.workspaces=workspaces; this.privacy=privacy;
+                               ThreadsPrivacyService privacy, ThreadsAppRegistry apps) {
+        this.accounts=accounts; this.workspaces=workspaces; this.privacy=privacy; this.apps=apps;
     }
     @Value("${app.threads.token-key:}") private String tokenKey;
     @Transactional(rollbackFor = Exception.class)
-    public void save(UUID workspaceId, String externalId, String name, String token, long expiresIn, long flowIssuedAt) throws Exception {
-        String issuingApp = privacy.beforeGrant(externalId, flowIssuedAt);
-        SocialAccount account = accounts.findByWorkspaceIdAndPlatformAndExternalAccountId(workspaceId, "THREADS", externalId)
-                .orElseGet(SocialAccount::new);
-        if (account.id == null) {
-            account.workspace = workspaces.findById(workspaceId).orElseThrow();
+    public boolean save(UUID workspaceId, String appId, String externalId, String name,
+                        String token, long expiresIn, long flowIssuedAt) throws Exception {
+        // Serialize all ordinary connects in this workspace. Do not guess a
+        // relationship between app-scoped IDs or create a parallel pool identity.
+        var workspace = workspaces.findForThreadsOAuth(workspaceId).orElseThrow();
+        if (!apps.workspaceAllowsIssuers(accounts.findThreadsIssuers(workspaceId), appId)) return false;
+        String issuingApp = privacy.beforeGrant(appId, externalId, flowIssuedAt);
+        var existing = accounts.findThreadsForGrant(workspaceId, externalId);
+        SocialAccount account;
+        if (existing.isPresent()) {
+            account = existing.get();
+            if (!validTarget(account, appId, externalId, flowIssuedAt)) return false;
+        } else {
+            account = new SocialAccount();
+            account.workspace = workspace;
             account.platform = "THREADS";
             account.externalAccountId = externalId;
         }
-        account.displayName = name;
-        account.status = "CONNECTED";
-        account.threadsOauthAppId = issuingApp;
-        account.threadsOauthGrantStartedAt = Instant.ofEpochSecond(flowIssuedAt).atOffset(ZoneOffset.UTC);
-        account.accessTokenEncrypted = encrypt(token);
-        account.lastConnectedAt = OffsetDateTime.now(ZoneOffset.UTC);
-        account.tokenExpiresAt = account.lastConnectedAt.plusSeconds(Math.max(0, expiresIn));
-        accounts.save(account);
+        update(account, issuingApp, name, token, expiresIn, flowIssuedAt);
+        return true;
     }
-    /** Never create a row during reauthorization, even if the account was deleted mid-flow. */
+    /** Never create a row or change the issuer during reauthorization. */
     @Transactional(rollbackFor = Exception.class)
-    public boolean reconnect(UUID workspaceId, UUID accountId, String externalId,
+    public boolean reconnect(UUID workspaceId, UUID accountId, String appId, String externalId,
                              String name, String token, long expiresIn, long flowIssuedAt) throws Exception {
-        String issuingApp = privacy.beforeGrant(externalId, flowIssuedAt);
+        String issuingApp = privacy.beforeGrant(appId, externalId, flowIssuedAt);
         SocialAccount account = accounts.findThreadsForReconnect(workspaceId, accountId).orElse(null);
-        if (account == null || !"THREADS".equals(account.platform)
-                || !externalId.equals(account.externalAccountId)) return false;
+        if (!validTarget(account, appId, externalId, flowIssuedAt)) return false;
+        update(account, issuingApp, name, token, expiresIn, flowIssuedAt);
+        return true;
+    }
+
+    private boolean validTarget(SocialAccount account, String appId, String externalId, long issued) {
+        return account != null && "THREADS".equals(account.platform)
+                && externalId.equals(account.externalAccountId) && apps.matches(account, appId)
+                && (account.threadsOauthGrantStartedAt == null
+                    || !account.threadsOauthGrantStartedAt.toInstant().isAfter(Instant.ofEpochSecond(issued)));
+    }
+
+    private void update(SocialAccount account, String issuingApp, String name, String token,
+                        long expiresIn, long flowIssuedAt) throws Exception {
+        if (expiresIn <= 0) throw new IllegalArgumentException("Expired Threads grant");
         String encrypted = encrypt(token);
         account.displayName = name;
         account.status = "CONNECTED";
@@ -61,9 +78,8 @@ public class ThreadsTokenStorage {
         account.threadsOauthGrantStartedAt = Instant.ofEpochSecond(flowIssuedAt).atOffset(ZoneOffset.UTC);
         account.accessTokenEncrypted = encrypted;
         account.lastConnectedAt = OffsetDateTime.now(ZoneOffset.UTC);
-        account.tokenExpiresAt = account.lastConnectedAt.plusSeconds(Math.max(0, expiresIn));
+        account.tokenExpiresAt = account.lastConnectedAt.plusSeconds(expiresIn);
         accounts.save(account);
-        return true;
     }
 
     private String encrypt(String plaintext) throws Exception {

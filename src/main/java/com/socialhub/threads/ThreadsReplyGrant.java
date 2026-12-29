@@ -49,6 +49,10 @@ final class ThreadsReplyGrant {
     // The Threads debugger enforces that the authenticated app owns the inspected token.
     // Its documented response does not include app_id. If returned, still reject any mismatch.
     static Outcome classify(JsonNode response, String appId, String externalId) {
+        return classify(response, appId, externalId, true);
+    }
+
+    static Outcome classify(JsonNode response, String appId, String externalId, boolean requireReply) {
         if (appId == null || appId.isBlank() || externalId == null || externalId.isBlank())
             return Outcome.CONFIG_MISSING;
         if (response == null || !response.path("data").isObject()) return Outcome.UNEXPECTED_RESPONSE;
@@ -78,7 +82,8 @@ final class ThreadsReplyGrant {
             if (!scope.isTextual()) return Outcome.UNEXPECTED_RESPONSE;
             scopes.add(scope.asText());
         }
-        return scopes.containsAll(REQUIRED) ? Outcome.VERIFIED : Outcome.MISSING_SCOPE;
+        return scopes.containsAll(requireReply ? REQUIRED : List.of("threads_basic", "threads_content_publish"))
+                ? Outcome.VERIFIED : Outcome.MISSING_SCOPE;
     }
 
     static boolean hasReplyGrant(JsonNode response, String appId, String externalId) {
@@ -87,6 +92,11 @@ final class ThreadsReplyGrant {
 
     static Verification verify(HttpClient http, ObjectMapper json, String appId, String appSecret,
                                String externalId, String token, boolean retryTransient) {
+        return verify(http, json, appId, appSecret, externalId, token, retryTransient, true);
+    }
+
+    static Verification verify(HttpClient http, ObjectMapper json, String appId, String appSecret,
+                               String externalId, String token, boolean retryTransient, boolean requireReply) {
         if (appId == null || appId.isBlank() || appSecret == null || appSecret.isBlank()
                 || externalId == null || externalId.isBlank())
             return result(Outcome.CONFIG_MISSING, -1);
@@ -99,14 +109,14 @@ final class ThreadsReplyGrant {
                 .timeout(Duration.ofSeconds(10)).GET().build();
         // Do not send a credential-bearing query through a redirect.
         if (http.followRedirects() != HttpClient.Redirect.NEVER) return result(Outcome.CONFIG_MISSING, -1);
-        Verification attempt = send(http, json, request, appId, externalId);
+        Verification attempt = send(http, json, request, appId, externalId, requireReply);
         if (retryTransient && attempt.outcome() == Outcome.TEMPORARY_UNAVAILABLE)
-            return send(http, json, request, appId, externalId);
+            return send(http, json, request, appId, externalId, requireReply);
         return attempt;
     }
 
     private static Verification send(HttpClient http, ObjectMapper json, HttpRequest request,
-                                     String appId, String externalId) {
+                                     String appId, String externalId, boolean requireReply) {
         final HttpResponse<String> response;
         try {
             response = http.send(request, HttpResponse.BodyHandlers.ofString());
@@ -132,7 +142,7 @@ final class ThreadsReplyGrant {
             outcome = Outcome.TEMPORARY_UNAVAILABLE;
         else if (status != 200 || error != null && !error.isMissingNode() && !error.isNull())
             outcome = Outcome.PROVIDER_REJECTED;
-        else outcome = classify(body, appId, externalId);
+        else outcome = classify(body, appId, externalId, requireReply);
         return new Verification(outcome, status, code, subcode);
     }
 

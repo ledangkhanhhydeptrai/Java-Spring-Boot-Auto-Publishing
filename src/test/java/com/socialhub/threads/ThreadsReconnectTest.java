@@ -32,13 +32,12 @@ class ThreadsReconnectTest {
     private final ThreadsOAuthPermission permission = mock(ThreadsOAuthPermission.class);
     private final ThreadsTokenStorage storage = mock(ThreadsTokenStorage.class);
     private final ObjectMapper json = new ObjectMapper();
+    private final ThreadsAppRegistry apps = new ThreadsAppRegistry("123", "test-secret", "456", "other-secret", "123");
     private ThreadsOAuthController controller;
 
     @BeforeEach
     void setup() {
-        controller = new ThreadsOAuthController(access, accounts, json, permission, storage);
-        ReflectionTestUtils.setField(controller, "appId", "test-app");
-        ReflectionTestUtils.setField(controller, "appSecret", "test-secret");
+        controller = new ThreadsOAuthController(access, accounts, json, permission, storage, apps);
         ReflectionTestUtils.setField(controller, "redirectUri", "https://example.test/api/threads/oauth/callback");
         ReflectionTestUtils.setField(controller, "stateSecret", "test-state-secret");
         ReflectionTestUtils.setField(controller, "tokenKey", "test-key");
@@ -108,15 +107,16 @@ class ThreadsReconnectTest {
 
     @Test void updateExistingIdOnlyAndRejectMismatchOrMissing() throws Exception {
         ThreadsPrivacyService privacy = mock(ThreadsPrivacyService.class);
-        when(privacy.beforeGrant(anyString(), anyLong())).thenReturn("123");
-        ThreadsTokenStorage real = new ThreadsTokenStorage(accounts, mock(WorkspaceRepository.class), privacy);
+        when(privacy.beforeGrant(eq("123"), anyString(), anyLong())).thenReturn("123");
+        ThreadsTokenStorage real = new ThreadsTokenStorage(accounts, mock(WorkspaceRepository.class), privacy, apps);
         ReflectionTestUtils.setField(real, "tokenKey", Base64.getEncoder().encodeToString(new byte[32]));
         SocialAccount selected = account();
         when(accounts.findThreadsForReconnect(workspace, accountId)).thenReturn(Optional.of(selected));
-        assertFalse(real.reconnect(workspace, accountId, "wrong-id", "name", "new-token", 3600, 1L));
+        assertFalse(real.reconnect(workspace, accountId, "123", "wrong-id", "name", "new-token", 3600, 1L));
+        assertFalse(real.reconnect(workspace, accountId, "456", "12345", "name", "new-token", 3600, 1L));
         assertEquals("old-token", selected.accessTokenEncrypted);
         verify(accounts, never()).save(any());
-        assertTrue(real.reconnect(workspace, accountId, "12345", "name", "new-token", 3600, 1L));
+        assertTrue(real.reconnect(workspace, accountId, "123", "12345", "name", "new-token", 3600, 1L));
         assertEquals(accountId, selected.id);
         assertEquals("12345", selected.externalAccountId);
         assertEquals("CONNECTED", selected.status);
@@ -125,8 +125,49 @@ class ThreadsReconnectTest {
         assertTrue(selected.accessTokenEncrypted.startsWith("aesgcm:v1:"));
         verify(accounts).save(same(selected));
         when(accounts.findThreadsForReconnect(workspace, accountId)).thenReturn(Optional.empty());
-        assertFalse(real.reconnect(workspace, accountId, "12345", "name", "token2", 3600, 1L));
+        assertFalse(real.reconnect(workspace, accountId, "123", "12345", "name", "token2", 3600, 1L));
         verify(accounts, times(1)).save(any());
+    }
+
+    @Test void ordinaryConnectCannotCreateCompetingIdentityInLegacyWorkspace() throws Exception {
+        var privacy = mock(ThreadsPrivacyService.class);
+        var workspaces = mock(WorkspaceRepository.class);
+        var real = new ThreadsTokenStorage(accounts, workspaces, privacy, apps);
+        when(workspaces.findForThreadsOAuth(workspace)).thenReturn(Optional.of(new com.socialhub.workspace.entity.Workspace()));
+        when(accounts.findThreadsIssuers(workspace)).thenReturn(java.util.Collections.singletonList(null));
+        assertFalse(real.save(workspace, "456", "99999", "new-name", "token", 3600, 1L));
+        verifyNoInteractions(privacy);
+        verify(accounts, never()).save(any());
+    }
+
+    @Test void reconnectUsesProvenIssuerAndLegacyUsesExplicitIssuer() {
+        SocialAccount linked = account();
+        linked.threadsOauthAppId = "456";
+        when(accounts.findByIdAndWorkspaceIdAndPlatform(accountId, workspace, "THREADS"))
+                .thenReturn(Optional.of(linked));
+        URI url = controller.reconnectStart(workspace, accountId).getHeaders().getLocation();
+        String state = URLDecoder.decode(url.getRawQuery().substring("state=".length()), StandardCharsets.UTF_8);
+        assertTrue(controller.bridge(state, new MockHttpServletResponse()).getHeaders().getLocation().toString().contains("client_id=456"));
+        assertTrue(controller.bridge(state(), new MockHttpServletResponse()).getHeaders().getLocation().toString().contains("client_id=123"));
+    }
+
+    @Test void newAppCannotBeSelectedInsideLegacyWorkspace() {
+        when(accounts.findByWorkspaceIdAndPlatform(workspace, "THREADS")).thenReturn(java.util.List.of(account()));
+        var result = controller.start(workspace, "secondary", new MockHttpServletResponse());
+        assertTrue(result.getHeaders().getLocation().toString().contains("account_app_mismatch"));
+        verifyNoInteractions(storage);
+    }
+
+    @Test void appIssuerChangeBeforeCallbackCannotReplaceTarget() {
+        String state = state();
+        var target = account();
+        target.threadsOauthAppId = "456";
+        when(accounts.findByIdAndWorkspaceIdAndPlatform(accountId, workspace, "THREADS")).thenReturn(Optional.of(target));
+        var request = new MockHttpServletRequest();
+        request.setCookies(new Cookie("threads_oauth_state", state));
+        assertTrue(controller.callback("code", state, null, request, new MockHttpServletResponse())
+                .getHeaders().getLocation().toString().contains("account_app_mismatch"));
+        verifyNoInteractions(storage);
     }
 
     @Test void verifiedGrantRequiresAllScopesAndExactIdentity() throws Exception {
@@ -142,5 +183,6 @@ class ThreadsReconnectTest {
                 "scopes":["threads_basic","threads_content_publish"]}}
                 """);
         assertFalse(ThreadsReplyGrant.hasReplyGrant(missing,"test-app","12345"));
+        assertEquals(ThreadsReplyGrant.Outcome.VERIFIED, ThreadsReplyGrant.classify(missing,"test-app","12345",false));
     }
 }

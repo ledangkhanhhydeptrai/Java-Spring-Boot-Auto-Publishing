@@ -485,6 +485,10 @@ public class ThreadsSheetAutoService {
                 } catch (ApiException ex) {
                     // The claim transaction rolls back on this exact local admission denial,
                     // before an attempt is recorded or any Threads publish request is sent.
+                    if (ex.status == HttpStatus.CONFLICT && ThreadsAppAvailability.HOLD.equals(ex.getMessage())) {
+                        update(r, "RUNNING", "App Threads đang chờ xác minh kỹ thuật; giữ nguyên lịch và job, không chuyển tài khoản.");
+                        return;
+                    }
                     if (ex.status == HttpStatus.CONFLICT && "Threads admission blocked: COOLDOWN".equals(ex.getMessage())) {
                         update(r, "RUNNING", "Đang chờ hết COOLDOWN; không gửi lại bài đã đăng.");
                         return;

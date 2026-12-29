@@ -195,11 +195,6 @@ public class ThreadsPublishingService {
     @Value("${app.threads.token-key:}")
     private String tokenKey;
 
-    @Value("${app.threads.app-id:}")
-    private String longTextAppId;
-    @Value("${app.threads.app-secret:}")
-    private String longTextAppSecret;
-
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
     private final AccessService access;
@@ -207,6 +202,8 @@ public class ThreadsPublishingService {
     private final ObjectMapper json;
 
     private final ThreadsEgressRoutes routes;
+    private final ThreadsAppRegistry apps;
+    private final ThreadsAppAvailability availability;
 
     /**
      * Scheduler and manual endpoints share the same atomic claim and publish path.
@@ -214,6 +211,7 @@ public class ThreadsPublishingService {
     public int processDueBatch() {
         int count = 0;
         for (int i = 0; i < Math.max(0, Math.min(batchSize, 20)); i++) {
+            var gate = availability.claimGate();
             var due = db.query("""
                     SELECT j.id FROM publishing_jobs j
                     JOIN social_accounts a ON a.id=j.social_account_id
@@ -265,9 +263,15 @@ public class ThreadsPublishingService {
                            OR EXISTS (SELECT 1 FROM campaign_jobs cj JOIN campaigns c ON c.id=cj.campaign_id
                                       WHERE cj.publishing_job_id=j.id AND c.status='RUNNING'))
                     ORDER BY j.scheduled_at,j.created_at LIMIT 1
-                    """, (rs, n) -> rs.getObject(1, UUID.class));
+                    """.replace("AND a.token_expires_at>now()", gate.sql() + " AND a.token_expires_at>now()"),
+                    (rs, n) -> rs.getObject(1, UUID.class), gate.args());
             if (due.isEmpty()) break;
-            var result = publishDue(due.getFirst());
+            ThreadsPublishingController.Result result;
+            try { result = publishDue(due.getFirst()); }
+            catch (ApiException e) {
+                if (e.status == HttpStatus.CONFLICT && ThreadsAppAvailability.HOLD.equals(e.getMessage())) break;
+                throw e;
+            }
             if (result == null) break;
             count++;
         }
@@ -319,6 +323,10 @@ public class ThreadsPublishingService {
      * Read the account's actual Meta publishing quota; never infer it from a local cap.
      */
     public boolean companyQuotaAvailable(UUID workspace, UUID accountId) {
+        return companyQuotaAvailable(workspace, accountId, true);
+    }
+
+    private boolean companyQuotaAvailable(UUID workspace, UUID accountId, boolean checkApp) {
         access.admin(workspace);
         if (!Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM social_accounts WHERE id=? AND workspace_id=? AND platform='THREADS'
@@ -329,6 +337,7 @@ public class ThreadsPublishingService {
                 """, Boolean.class, accountId, workspace))) return false;
         try {
             SocialAccount a = accounts.findById(accountId).orElseThrow();
+            if (checkApp && !availability.allows(a)) return false;
             if (a.tokenExpiresAt == null || !a.tokenExpiresAt.isAfter(OffsetDateTime.now()) || !a.externalAccountId.matches("[0-9]+"))
                 return false;
             var request = HttpRequest.newBuilder(URI.create(GRAPH_BASE + a.externalAccountId + "/threads_publishing_limit?fields=quota_usage,config"))
@@ -380,12 +389,12 @@ public class ThreadsPublishingService {
     }
 
     private boolean companyReplyPermission(UUID accountId) {
-        if (longTextAppId == null || longTextAppId.isBlank() || longTextAppSecret == null || longTextAppSecret.isBlank())
-            return false;
         try {
             SocialAccount account = accounts.findById(accountId).orElseThrow();
+            var app = apps.forAccount(account).orElse(null);
+            if (app == null) return false;
             String token = decrypt(account.accessTokenEncrypted);
-            var grant = ThreadsReplyGrant.verify(routes.forAccount(accountId), json, longTextAppId, longTextAppSecret,
+            var grant = ThreadsReplyGrant.verify(routes.forAccount(accountId), json, app.id(), app.secret(),
                     account.externalAccountId, token, false);
             if (!grant.verified()) {
                 log.warn("[THREADS] Reply permission verification accountId={} outcome={} http={} code={} subcode={}",
@@ -678,6 +687,14 @@ public class ThreadsPublishingService {
         Claim claim = tx.execute(status -> {
             if (company != null) company.lockForClaim(jobId);
             routes.lockJobAccount(jobId);
+            // The gate is checked before any attempt is recorded. A closure after
+            // admission does not interrupt or replay an in-flight publication.
+            var appGate = availability.claimGate();
+            if (!appGate.sql().isEmpty() && !Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM publishing_jobs j JOIN social_accounts a ON a.id=j.social_account_id
+                        WHERE j.id=?
+                    """ + appGate.sql() + ")", Boolean.class, append(new Object[]{jobId}, appGate.args()))))
+                throw new ApiException(HttpStatus.CONFLICT, ThreadsAppAvailability.HOLD);
             String sql = """
                     UPDATE publishing_jobs j
                     SET status='PROCESSING', attempt_count=attempt_count+1,
@@ -732,7 +749,8 @@ public class ThreadsPublishingService {
                                       WHERE cj.publishing_job_id=j.id AND c.status='RUNNING'))
                     RETURNING j.id, j.attempt_count, j.social_account_id, p.content, p.topic
                     """;
-            Object[] args = new Object[]{jobId};
+            sql = sql.replace("AND a.token_expires_at>now()", appGate.sql() + " AND a.token_expires_at>now()");
+            Object[] args = append(new Object[]{jobId}, appGate.args());
             if (dependency != null) {
                 if (sheetRunId == null) {
                     sql = sql.replace("AND COALESCE(j.scheduled_at,j.created_at)<=NOW()",
@@ -840,7 +858,7 @@ public class ThreadsPublishingService {
             settleContainerForPublish(http, creationId, token, claim.jobId());
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             if (company != null) {
-                if (!companyQuotaAvailable((UUID) info.getFirst().get("workspaceId"), claim.accountId()))
+                if (!companyQuotaAvailable((UUID) info.getFirst().get("workspaceId"), claim.accountId(), false))
                     throw new IllegalStateException("Company Meta quota unavailable before publish");
                 String verifiedSubject = company.verifyClaimedJob(claim.jobId(), claim.text(), claim.topic(), mediaSnapshot(media), userId);
                 if (!java.util.Objects.equals(subject, verifiedSubject))

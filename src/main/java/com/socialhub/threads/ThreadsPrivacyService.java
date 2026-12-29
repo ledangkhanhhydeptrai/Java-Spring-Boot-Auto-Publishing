@@ -19,17 +19,15 @@ import java.util.UUID;
 public class ThreadsPrivacyService {
     private final JdbcTemplate db;
     private final ObjectMapper json;
-    private final String appId;
-    private final String secret;
+    private final ThreadsAppRegistry apps;
     private final String redirect;
     private final boolean enabled;
 
     public ThreadsPrivacyService(JdbcTemplate db, ObjectMapper json,
-            @Value("${app.threads.app-id:}") String appId,
-            @Value("${app.threads.app-secret:}") String secret,
+            ThreadsAppRegistry apps,
             @Value("${app.threads.redirect-uri:}") String redirect,
             @Value("${app.threads.privacy-callbacks-enabled:false}") boolean enabled) {
-        this.db = db; this.json = json; this.appId = appId; this.secret = secret;
+        this.db = db; this.json = json; this.apps = apps;
         this.redirect = redirect; this.enabled = enabled;
     }
 
@@ -41,10 +39,21 @@ public class ThreadsPrivacyService {
     public Receipt receive(Kind kind, String signed) {
         requireEnabled();
         URI base = publicBase();
-        ThreadsPrivacySignature.Verified event;
-        try { event = ThreadsPrivacySignature.verify(json, signed, appId, secret, Instant.now()); }
-        catch (IllegalArgumentException e) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid signed request"); }
-        lock(event.userId());
+        // Match a callback to exactly one configured issuer using its HMAC.
+        // Never select an issuer using the unverified payload's app_id.
+        ThreadsPrivacySignature.Verified event = null;
+        String appId = null;
+        Instant now = Instant.now();
+        for (var app : apps.configured()) {
+            ThreadsPrivacySignature.Verified candidate;
+            try { candidate = ThreadsPrivacySignature.verify(json, signed, app.id(), app.secret(), now); }
+            catch (IllegalArgumentException e) { continue; }
+            if (event != null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ambiguous signed request");
+            event = candidate;
+            appId = app.id();
+        }
+        if (event == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid signed request");
+        lock(appId, event.userId());
         var previous = db.query("""
             SELECT confirmation_code FROM threads_privacy_requests
              WHERE app_id=? AND event_kind=? AND fingerprint=?
@@ -78,10 +87,10 @@ public class ThreadsPrivacyService {
 
     /** Called from the token storage transaction. Serialize grants with privacy callbacks. */
     @Transactional(propagation=Propagation.MANDATORY)
-    public String beforeGrant(String user, long flowIssuedAt) {
-        if (!appId.matches("[0-9]{1,64}") || !user.matches("[0-9]{1,255}"))
+    public String beforeGrant(String appId, String user, long flowIssuedAt) {
+        if (apps.byId(appId).isEmpty() || !user.matches("[0-9]{1,255}"))
             throw new IllegalStateException("Invalid OAuth grant identity");
-        lock(user);
+        lock(appId, user);
         // Preserve the deletion tombstone even after an operator completes review.
         // A future fresh-consent policy must be approved separately; never reopen automatically.
         Boolean blocked = db.queryForObject("""
@@ -110,12 +119,12 @@ public class ThreadsPrivacyService {
         };
     }
 
-    private void lock(String user) {
+    private void lock(String appId, String user) {
         db.query("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", (rs,n) -> 1, "threads-privacy:"+appId+":"+user);
     }
 
     private void requireEnabled() {
-        if (!enabled || !appId.matches("[0-9]{1,64}") || secret.isBlank())
+        if (!enabled || apps.configured().isEmpty())
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Privacy callback unavailable");
     }
 

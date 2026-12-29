@@ -1,0 +1,93 @@
+package com.socialhub.threads;
+
+import com.socialhub.socialaccount.entity.SocialAccount;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * Credentials are deployment configuration, never business/account identifiers.
+ * Legacy rows have no proven issuer until a successful, identity-checked OAuth grant.
+ * The explicit legacy app setting routes requests but does not backfill provenance.
+ */
+@Component
+public final class ThreadsAppRegistry {
+    static final class App {
+        private final String id;
+        private final String secret;
+        private App(String id, String secret) {
+            this.id = id;
+            this.secret = secret;
+        }
+        String id() { return id; }
+        String secret() { return secret; }
+    }
+
+    private final App primary;
+    private final App secondary;
+    private final String legacyAppId;
+    private final List<App> configured;
+
+    public ThreadsAppRegistry(
+            @Value("${app.threads.app-id:}") String primaryId,
+            @Value("${app.threads.app-secret:}") String primarySecret,
+            @Value("${app.threads.secondary-app-id:}") String secondaryId,
+            @Value("${app.threads.secondary-app-secret:}") String secondarySecret,
+            @Value("${app.threads.legacy-app-id:}") String legacyAppId) {
+        primary = validate(primaryId, primarySecret);
+        secondary = validate(secondaryId, secondarySecret);
+        this.legacyAppId = legacyAppId.trim();
+        var apps = new ArrayList<App>();
+        if (primary != null) apps.add(primary);
+        if (secondary != null) {
+            if (primary == null || secondary.id().equals(primary.id()) || secondary.secret().equals(primary.secret()))
+                throw new IllegalArgumentException("Threads apps must have distinct IDs and secrets");
+            apps.add(secondary);
+        }
+        configured = List.copyOf(apps);
+        if (!this.legacyAppId.isEmpty() && byId(this.legacyAppId).isEmpty())
+            throw new IllegalArgumentException("Configured legacy Threads app is unavailable");
+    }
+
+    private static App validate(String id, String secret) {
+        if (id.isBlank() && secret.isBlank()) return null;
+        if (!id.matches("[0-9]{1,64}") || secret.isBlank())
+            throw new IllegalArgumentException("Incomplete or invalid Threads app configuration");
+        return new App(id, secret);
+    }
+
+    List<App> configured() { return configured; }
+    String legacyId() { return legacyAppId; }
+    Optional<App> byId(String id) {
+        return configured.stream().filter(app -> app.id().equals(id)).findFirst();
+    }
+    Optional<App> forNewGrant(String key) {
+        if (key == null || "primary".equals(key)) return Optional.ofNullable(primary);
+        if ("secondary".equals(key)) return Optional.ofNullable(secondary);
+        return Optional.empty();
+    }
+    Optional<App> forAccount(SocialAccount account) {
+        if (account == null) return Optional.empty();
+        return forIssuer(account.threadsOauthAppId);
+    }
+    Optional<App> forIssuer(String issuer) {
+        return byId(issuer == null ? legacyAppId : issuer);
+    }
+    boolean matches(SocialAccount account, String appId) {
+        return forAccount(account).map(app -> Objects.equals(app.id(), appId)).orElse(false);
+    }
+    // Phase 1 intentionally isolates app identities by workspace. There is no
+    // provider-proven cross-app subject mapping; never import a competing identity
+    // into a workspace that already uses a different (or unknown) issuer.
+    boolean workspaceAllows(List<SocialAccount> rows, String appId) {
+        return workspaceAllowsIssuers(rows.stream().map(row -> row.threadsOauthAppId).toList(), appId);
+    }
+    boolean workspaceAllowsIssuers(List<String> issuers, String appId) {
+        return byId(appId).isPresent() && issuers.stream()
+                .allMatch(issuer -> forIssuer(issuer).map(app -> app.id().equals(appId)).orElse(false));
+    }
+}

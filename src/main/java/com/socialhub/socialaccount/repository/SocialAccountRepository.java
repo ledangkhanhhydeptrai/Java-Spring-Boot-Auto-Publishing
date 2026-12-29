@@ -41,6 +41,19 @@ public interface SocialAccountRepository
     Optional<SocialAccount> findThreadsForReconnect(
             @Param("workspaceId") UUID workspaceId, @Param("id") UUID id);
 
+    // Query issuers without loading mutable token entities into the persistence context.
+    @Query("SELECT a.threadsOauthAppId FROM SocialAccount a WHERE a.workspace.id = :workspaceId AND a.platform = 'THREADS'")
+    List<String> findThreadsIssuers(@Param("workspaceId") UUID workspaceId);
+
+    @Query(value = """
+            SELECT a.* FROM social_accounts a
+            WHERE a.workspace_id = :workspaceId AND a.platform = 'THREADS'
+              AND a.external_account_id = :externalId
+            FOR UPDATE
+            """, nativeQuery = true)
+    Optional<SocialAccount> findThreadsForGrant(@Param("workspaceId") UUID workspaceId,
+                                               @Param("externalId") String externalId);
+
     List<SocialAccount> findByWorkspaceId(UUID workspaceId);
 
     boolean existsByWorkspaceIdAndPlatformAndExternalAccountId(

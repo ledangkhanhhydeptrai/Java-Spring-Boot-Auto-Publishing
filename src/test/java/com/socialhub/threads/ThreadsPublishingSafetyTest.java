@@ -48,7 +48,8 @@ class ThreadsPublishingSafetyTest {
                 access,
                 accounts,
                 new ObjectMapper(),
-                mock(ThreadsEgressRoutes.class)
+                mock(ThreadsEgressRoutes.class), new ThreadsAppRegistry("123", "test-secret", "", "", "123"),
+                new ThreadsAppAvailability(new ThreadsAppRegistry("123", "test-secret", "", "", "123"), db, new ObjectMapper(), mock(ThreadsEgressRoutes.class))
         );
 
         // Chỉ bật manual publishing trong Unit Test.
@@ -181,6 +182,25 @@ class ThreadsPublishingSafetyTest {
                         && sql.contains("ACCESS_DENIED")
                         && !sql.contains("h.changed_at>=a.last_connected_at")),
                 any(RowMapper.class), eq(jobId));
+    }
+
+    @Test
+    void appHoldBeforeClaimDoesNotConsumeAttemptOrContactAccount() {
+        mockJobInfo("THREADS", "CONNECTED");
+        ThreadsAppAvailability health=(ThreadsAppAvailability)ReflectionTestUtils.getField(service,"availability");
+        ReflectionTestUtils.setField(health,"enabled",true);
+        // No current verified probe: all issuers are held. Run the claim callback.
+        doAnswer(invocation -> {
+            TransactionCallback<?> callback=invocation.getArgument(0);
+            return callback.doInTransaction(null);
+        }).when(tx).execute(any(TransactionCallback.class));
+        when(db.queryForObject(contains("SELECT EXISTS(SELECT 1 FROM publishing_jobs"),eq(Boolean.class),eq(jobId)))
+                .thenReturn(false);
+        ApiException error=assertThrows(ApiException.class,()->service.publishNow(jobId));
+        assertEquals(ThreadsAppAvailability.HOLD,error.getMessage());
+        verify(db,never()).query(contains("UPDATE publishing_jobs j"),any(RowMapper.class),any(Object[].class));
+        verify(db,never()).update(contains("INSERT INTO publishing_attempts"),any(Object[].class));
+        verifyNoInteractions(accounts);
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
