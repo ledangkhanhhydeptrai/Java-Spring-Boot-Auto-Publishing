@@ -119,7 +119,7 @@ public class GoogleSheetsPreviewService {
     }
 
     /** Reject oversized bodies before buffering them in memory. */
-    private static HttpResponse.BodySubscriber<byte[]> boundedCompanyBody(int limit) {
+    public static HttpResponse.BodySubscriber<byte[]> boundedCompanyBody(int limit) {
         var delegate=HttpResponse.BodySubscribers.ofByteArray();
         return new HttpResponse.BodySubscriber<>() {
             private java.util.concurrent.Flow.Subscription subscription;
@@ -321,7 +321,7 @@ public class GoogleSheetsPreviewService {
     }
 
     /** Trust only a structured, explicit quota-limit name. Never log provider body. */
-    static Quota quotaKind(ObjectMapper mapper, Object body) {
+    public static Quota quotaKind(ObjectMapper mapper, Object body) {
         try {
             JsonNode root;
             if (body instanceof String text && text.length() <= 16_384) root = mapper.readTree(text);

@@ -90,8 +90,10 @@ final class CompanySheetFailureWriteback {
                     if(!select(workspace,source,row,job,group,false).equals(targets)) return;
                     if(plan==CompanySheetApprovalRules.FailurePlan.WRITE) {
                         // Never modify L or M, never overwrite an unapproved or edited row.
-                        google.write(target.spreadsheet(),target.gid(),row,Map.of("G"+row,CompanySheetApprovalRules.FAILURE_LABEL),grid.formulas(),token);
+                        google.write(workspace,target.spreadsheet(),target.gid(),row,Map.of("G"+row,CompanySheetApprovalRules.FAILURE_LABEL),grid,token);
+                        var priorLayout=grid.layout();
                         grid=google.read(target.spreadsheet(),target.gid(),row,token);
+                        if(!priorLayout.equals(grid.layout())) return;
                         CompanySheetRows.validateHeader(grid.header());
                         if(CompanySheetApprovalRules.failurePlan(row,target.fingerprint(),grid.row(),grid.unsafePublishResultFormula())
                                 !=CompanySheetApprovalRules.FailurePlan.ALREADY_WRITTEN) return;

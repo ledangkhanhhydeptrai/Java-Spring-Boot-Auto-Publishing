@@ -1,6 +1,5 @@
 package com.socialhub.googlesheets.company;
 
-import com.socialhub.googlesheets.dto.GoogleSheetsDto;
 import com.socialhub.googlesheets.service.GoogleSheetsPreviewService;
 import com.socialhub.maintenance.MaintenanceGate;
 import com.socialhub.security.AccessService;
@@ -16,10 +15,16 @@ public class CompanySheetAccountMapping {
     private final JdbcTemplate db;
     private final AccessService access;
     private final boolean strict;
+    private final CompanySheetWritebackGoogle google;
+    CompanySheetAccountMapping(GoogleSheetsPreviewService sheets,CompanySheetSourceService sources,
+            JdbcTemplate db,AccessService access,boolean strict) {
+        this(sheets,sources,db,access,strict,null);
+    }
+    @org.springframework.beans.factory.annotation.Autowired
     public CompanySheetAccountMapping(GoogleSheetsPreviewService sheets,CompanySheetSourceService sources,
             JdbcTemplate db,AccessService access,
-            @Value("${app.company-sheet.threads-account-mapping.enabled:false}") boolean strict) {
-        this.sheets=sheets;this.sources=sources;this.db=db;this.access=access;this.strict=strict;
+            @Value("${app.company-sheet.threads-account-mapping.enabled:false}") boolean strict,CompanySheetWritebackGoogle google) {
+        this.sheets=sheets;this.sources=sources;this.db=db;this.access=access;this.strict=strict;this.google=google;
     }
     public enum AccountSource { STANDARD, SHEET_MAPPING, WORKSPACE_POOL }
     boolean strict(){return strict;} // Legacy deployment-wide flag, retained for compatibility.
@@ -78,16 +83,13 @@ public class CompanySheetAccountMapping {
                 return new Report(source,false,page.startRow(),page.endRow(),page.nextRow(),findings,mode,pool);
             }
             var lookup=lookup(w,s.spreadsheetUrl());
-            String range="'"+page.tabName()+"'!I"+page.startRow()+":J"+page.endRow();
-            var values=sheets.preview(w,new GoogleSheetsDto.PreviewRequest(s.spreadsheetUrl(),range));
-            if(!s.spreadsheetId().equals(values.spreadsheetId()) || values.rows().size()>page.endRow()-page.startRow()+1)
-                throw CompanySheetDispatchGuard.conflict("ACCOUNT_SETTINGS_INVALID");
+            CompanySheetWritebackGrid.Page values;
+            try {values=google.readPage(w,s.spreadsheetId(),Integer.parseInt(s.gid()),page.startRow(),page.endRow());}
+            catch(InterruptedException e){Thread.currentThread().interrupt();throw CompanySheetDispatchGuard.conflict("ACCOUNT_SETTINGS_INVALID");}
+            catch(java.io.IOException|IllegalArgumentException e){throw CompanySheetDispatchGuard.conflict("ACCOUNT_SETTINGS_INVALID");}
             Map<Integer,List<String>> keys=new HashMap<>();
-            int expected=page.startRow();
-            for(var row:values.rows()) {
-                if(row.rowNumber()!=expected++) throw CompanySheetDispatchGuard.conflict("ACCOUNT_SETTINGS_INVALID");
-                keys.put(row.rowNumber(),row.cells());
-            }
+            int number=page.startRow();
+            for(var row:values.rows()) keys.put(number++,List.of(row.get(8),row.get(9)));
             var accounts=new HashMap<String,Boolean>();
             db.query("""
                 SELECT external_account_id, bool_or(status='CONNECTED' AND token_expires_at>now()
