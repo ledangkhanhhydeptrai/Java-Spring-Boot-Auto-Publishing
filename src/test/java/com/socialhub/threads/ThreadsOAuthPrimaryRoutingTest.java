@@ -133,7 +133,7 @@ class ThreadsOAuthPrimaryRoutingTest {
     @Test void readOnlyOptionsReportWorkspaceConflictAndQuarantine() {
         var registry=new ThreadsAppRegistry("123","primary-secret","456","secondary-secret","456","456");
         rows(row(null));
-        var api=new ThreadsAppAvailabilityController(access,accounts,registry,health);
+        var api=new ThreadsAppAvailabilityController(access,accounts,registry,new ThreadsAppAvailability(registry,null,new ObjectMapper(),null));
         var options=api.connectOptions(workspace);
         assertEquals("primary",options.defaultAppKey());
         assertEquals(1,options.threadsAccountCount());

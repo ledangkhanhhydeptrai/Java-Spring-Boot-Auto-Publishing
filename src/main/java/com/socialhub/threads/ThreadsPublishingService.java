@@ -323,10 +323,7 @@ public class ThreadsPublishingService {
      * Read the account's actual Meta publishing quota; never infer it from a local cap.
      */
     public boolean companyQuotaAvailable(UUID workspace, UUID accountId) {
-        return companyQuotaAvailable(workspace, accountId, true);
-    }
 
-    private boolean companyQuotaAvailable(UUID workspace, UUID accountId, boolean checkApp) {
         access.admin(workspace);
         if (!Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM social_accounts WHERE id=? AND workspace_id=? AND platform='THREADS'
@@ -337,7 +334,7 @@ public class ThreadsPublishingService {
                 """, Boolean.class, accountId, workspace))) return false;
         try {
             SocialAccount a = accounts.findById(accountId).orElseThrow();
-            if (checkApp && !availability.allows(a)) return false;
+            if (!availability.allows(a) || !availability.eligibleForAllocation(workspace,accountId)) return false;
             if (a.tokenExpiresAt == null || !a.tokenExpiresAt.isAfter(OffsetDateTime.now()) || !a.externalAccountId.matches("[0-9]+"))
                 return false;
             var request = HttpRequest.newBuilder(URI.create(GRAPH_BASE + a.externalAccountId + "/threads_publishing_limit?fields=quota_usage,config"))
@@ -834,6 +831,7 @@ public class ThreadsPublishingService {
                 throw new IllegalStateException("Approved media snapshot changed; no Threads request");
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             String subject = company == null ? null : company.verifyClaimedJob(claim.jobId(), claim.text(), claim.topic(), mediaSnapshot(media), userId);
+            if (!availability.stillAllowed(claim.accountId(),claim.appGate())) throw new IllegalStateException(ThreadsAppAvailability.HOLD);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
             var part = claim.part();
@@ -860,7 +858,7 @@ public class ThreadsPublishingService {
             settleContainerForPublish(http, creationId, token, claim.jobId());
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             if (company != null) {
-                if (!companyQuotaAvailable((UUID) info.getFirst().get("workspaceId"), claim.accountId(), false))
+                if (!companyQuotaAvailable((UUID) info.getFirst().get("workspaceId"), claim.accountId()))
                     throw new IllegalStateException("Company Meta quota unavailable before publish");
                 String verifiedSubject = company.verifyClaimedJob(claim.jobId(), claim.text(), claim.topic(), mediaSnapshot(media), userId);
                 if (!java.util.Objects.equals(subject, verifiedSubject))
@@ -873,6 +871,7 @@ public class ThreadsPublishingService {
                 recoveryProof = CompanyThreadsPublishRecovery.proof(creationId, userId,
                         OffsetDateTime.now(), claim.text(), mediaSnapshot(media));
             }
+            if (!availability.stillAllowed(claim.accountId(),claim.appGate())) throw new IllegalStateException(ThreadsAppAvailability.HOLD);
             publishStarted = true; // Any error after this point remains uncertain.
             JsonNode published = post(http, base + "/threads_publish", "creation_id=" + enc(creationId), token, claim.jobId(), claim.attempt());
             String postId = published.path("id").asText("");

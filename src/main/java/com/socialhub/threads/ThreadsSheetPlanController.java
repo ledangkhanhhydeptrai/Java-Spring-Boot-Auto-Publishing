@@ -26,8 +26,9 @@ public class ThreadsSheetPlanController {
     private final GoogleSheetsSyncService sync;
     private final ExcelThreadsBridgeService bridge;
     private final boolean enabled;
+    private final ThreadsAppAvailability availability;
     public ThreadsSheetPlanController(JdbcTemplate db, AccessService access, GoogleSheetsSyncService sync,
-        ExcelThreadsBridgeService bridge,
+        ExcelThreadsBridgeService bridge, ThreadsAppAvailability availability,
         @Value("${app.threads.sheet-pilot.enabled:false}") boolean pilot,
         @Value("${app.threads.publisher-enabled:false}") boolean scheduled,
         @Value("${app.automation.live.enabled:false}") boolean live,
@@ -36,7 +37,7 @@ public class ThreadsSheetPlanController {
         @Value("${APP_EXCEL_ORCHESTRATOR_WORKER_ENABLED:false}") boolean excel,
         @Value("${app.google-sheets.auto-sync-worker-enabled:false}") boolean syncWorker,
         @Value("${app.automation.queue.enabled:false}") boolean queue) {
-        this.db=db;this.access=access;this.sync=sync;this.bridge=bridge;
+        this.db=db;this.access=access;this.sync=sync;this.bridge=bridge;this.availability=availability;
         this.enabled=pilot&&!scheduled&&!live&&!facebook&&!planner&&!excel&&!syncWorker&&!queue;
     }
     public record Request(String spreadsheetUrl,String anchor,String token,Boolean confirm) {}
@@ -83,7 +84,7 @@ public class ThreadsSheetPlanController {
           SELECT id,display_name FROM social_accounts WHERE workspace_id=? AND platform='THREADS' AND status='CONNECTED' AND token_expires_at>now()
           ORDER BY id
           """,(rs,n)->new Account(rs.getObject(1,UUID.class),rs.getString(2)),workspace);
-        Account account=accounts.size()==1?accounts.getFirst():null;
+        Account account=accounts.size()==1 && availability.eligibleForAllocation(workspace,accounts.getFirst().id())?accounts.getFirst():null;
         List<Row> rows=db.query("""
           WITH linked AS (
             SELECT e.id AS import_id,r.source_row_number AS local_row,p.id AS post_id,p.content,p.status,p.approval_status,

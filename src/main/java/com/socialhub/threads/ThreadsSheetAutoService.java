@@ -50,6 +50,7 @@ public class ThreadsSheetAutoService {
     private final ConfirmedLinkSyncService links;
     private final ExcelThreadsBridgeService bridge;
     private final ThreadsPublishingService publisher;
+    private final ThreadsAppAvailability availability;
     private final TransactionTemplate tx;
     private final boolean configured;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -59,7 +60,7 @@ public class ThreadsSheetAutoService {
 
     public ThreadsSheetAutoService(JdbcTemplate db, AccessService access, GoogleSheetsSyncService sync,
                                    ConfirmedLinkSyncService links, ExcelThreadsBridgeService bridge, ThreadsPublishingService publisher,
-                                   TransactionTemplate tx,
+                                   TransactionTemplate tx, ThreadsAppAvailability availability,
                                    @Value("${app.threads.sheet-auto.enabled:false}") boolean enabled,
                                    @Value("${app.runtime.role:api}") String role,
                                    @Value("${app.threads.publisher-enabled:false}") boolean global,
@@ -74,6 +75,7 @@ public class ThreadsSheetAutoService {
         this.links = links;
         this.bridge = bridge;
         this.publisher = publisher;
+        this.availability = availability;
         this.tx = tx;
         this.configured = enabled && "api".equalsIgnoreCase(role) && !global && !manual && !pilot && !planner && !live && !orchestrator;
     }
@@ -162,7 +164,7 @@ public class ThreadsSheetAutoService {
 
     public List<Target> accounts(UUID w) {
         access.admin(w);
-        return db.query("SELECT a.id,a.display_name FROM social_accounts a WHERE a.workspace_id=? AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')) ORDER BY a.display_name,a.id", (r, n) -> new Target(r.getObject(1, UUID.class), r.getString(2)), w);
+        return db.query("SELECT a.id,a.display_name FROM social_accounts a WHERE a.workspace_id=? AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now() AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id AND h.state IN ('AUTH_INVALID','ACCESS_DENIED')) ORDER BY a.display_name,a.id", (r, n) -> new Target(r.getObject(1, UUID.class), r.getString(2)), w).stream().filter(a->availability.eligibleForAllocation(w,a.id())).toList();
     }
 
     private boolean exists(String sql, Object... args) {
@@ -653,7 +655,7 @@ public class ThreadsSheetAutoService {
                   AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
                       AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))
                 GROUP BY r.account_id ORDER BY r.account_id
-                """, (rs, n) -> new AccountLoad(rs.getObject(1, UUID.class), rs.getLong(2)), r.workspace(), r.connection());
+                """, (rs, n) -> new AccountLoad(rs.getObject(1, UUID.class), rs.getLong(2)), r.workspace(), r.connection()).stream().filter(a->availability.eligibleForAllocation(r.workspace(),a.account())).toList();
         if (loads.stream().noneMatch(a -> a.account().equals(r.account())))
             throw conflict("Tài khoản không còn đủ điều kiện.");
         var owned = allocateFor(valid, loads, r.account());

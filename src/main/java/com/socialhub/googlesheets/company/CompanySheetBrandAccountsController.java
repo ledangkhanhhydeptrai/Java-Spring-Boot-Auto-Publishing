@@ -3,6 +3,8 @@ package com.socialhub.googlesheets.company;
 import com.socialhub.common.ApiException;
 import com.socialhub.maintenance.MaintenanceGate;
 import com.socialhub.security.AccessService;
+import com.socialhub.threads.ThreadsAppAvailability;
+import com.socialhub.socialaccount.repository.SocialAccountRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -17,16 +19,19 @@ public class CompanySheetBrandAccountsController {
     private final TransactionTemplate tx;
     private final AccessService access;
     private final CompanySheetAccountMapping mapping;
+    private final ThreadsAppAvailability availability;
+    private final SocialAccountRepository socialAccounts;
 
     public CompanySheetBrandAccountsController(JdbcTemplate db, TransactionTemplate tx, AccessService access,
-                                               CompanySheetAccountMapping mapping) {
+                                               CompanySheetAccountMapping mapping, ThreadsAppAvailability availability, SocialAccountRepository socialAccounts) {
         this.db = db;
         this.tx = tx;
         this.access = access;
         this.mapping = mapping;
+        this.availability=availability; this.socialAccounts=socialAccounts;
     }
 
-    public record Account(UUID id, String name, boolean connectionReady, String assignedBrand, List<String> assignedBrands) {
+    public record Account(UUID id, String name, boolean connectionReady, String assignedBrand, List<String> assignedBrands, String appId, String appName, boolean provenIssuer, String eligibilityReason) {
     }
 
     public record Current(String brand, boolean isolationActive, boolean poolMode, boolean allPaused,
@@ -89,7 +94,16 @@ public class CompanySheetBrandAccountsController {
                     ORDER BY b.brand_name) AS brands
                 ) ba
                 WHERE a.workspace_id=? AND a.platform='THREADS' ORDER BY a.display_name,a.id
-                """, (r, n) -> new Account(r.getObject(1, UUID.class), r.getString(2), r.getBoolean(3), r.getString(4), List.of((String[]) r.getArray(5).getArray())), name, name, w);
+                """, (r, n) -> new Account(r.getObject(1, UUID.class), r.getString(2), r.getBoolean(3), r.getString(4), List.of((String[]) r.getArray(5).getArray()),null,null,false,"ACCOUNT_HELD"), name, name, w);
+        var byId=new HashMap<UUID,ThreadsAppAvailability.Eligibility>();
+        for(var a:socialAccounts.findByWorkspaceIdAndPlatform(w,"THREADS")) byId.put(a.id,availability.eligibility(w,a));
+        accounts=accounts.stream().map(a->{
+            var e=byId.get(a.id());
+            if(e==null) return a;
+            boolean ready=a.connectionReady() && e.eligible();
+            return new Account(a.id(),a.name(),ready,a.assignedBrand(),a.assignedBrands(),e.appId(),e.appName(),e.provenIssuer(),
+                    ready?"ELIGIBLE":e.eligible()?"ACCOUNT_HELD":e.reason());
+        }).toList();
         return new Current(name, CompanySheetBrandAccounts.configured(db, source),
                 mapping.accountSource(w) == CompanySheetAccountMapping.AccountSource.WORKSPACE_POOL,
                 paused(w, null), paused(w, name), List.copyOf(accounts), List.copyOf(reserved(w, name)));
@@ -252,16 +266,18 @@ public class CompanySheetBrandAccountsController {
                     var identities = db.query("""
                             SELECT a.external_account_id FROM social_accounts a WHERE a.id=? AND a.workspace_id=?
                               AND a.platform='THREADS' AND a.external_account_id ~ '^[0-9]+$'
-                              AND (EXISTS(SELECT 1 FROM company_sheet_brand_accounts b WHERE b.workspace_id=a.workspace_id
-                                    AND b.external_account_id=a.external_account_id AND b.brand_name=?)
-                                OR (a.status='CONNECTED' AND a.token_expires_at>now()
-                                  AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
-                                  AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
-                                    AND h.state IN ('AUTH_INVALID','ACCESS_DENIED'))))
                             FOR UPDATE OF a
-                            """, (r, n) -> r.getString(1), id, w, name);
-                    if (identities.size() != 1 || !selected.add(identities.getFirst()))
+                            """, (r, n) -> r.getString(1), id, w);
+                    if (identities.size() != 1 || !availability.eligibleForAllocation(w,id) || !selected.add(identities.getFirst()))
                         throw conflict("Tài khoản không khả dụng");
+                }
+                // Retain blocked or missing existing mappings exactly as stored. Never
+                // require the operator to reselect an ineligible identity or silently delete it.
+                var previous=reserved(w,name);
+                for(String external:previous) {
+                    var ids=db.query("SELECT id FROM social_accounts WHERE workspace_id=? AND platform='THREADS' AND external_account_id=? FOR UPDATE",
+                            (r,n)->r.getObject(1,UUID.class),w,external);
+                    if(ids.size()!=1 || !availability.eligibleForAllocation(w,ids.getFirst())) selected.add(external);
                 }
                 // Pending and ambiguous jobs remain bound to their original account. Never rewrite them here.
                 var pending = db.query("""
@@ -275,8 +291,9 @@ public class CompanySheetBrandAccountsController {
                     if (pendingConflicts(isolationActive, name, selected, job.getKey(), job.getValue()))
                         throw conflict("Có job chưa hoàn tất xung đột nhóm tài khoản; đối soát hoặc hoàn tất trước");
                 }
-                db.update("DELETE FROM company_sheet_brand_accounts WHERE workspace_id=? AND brand_name=?", w, name);
-                for (String external : selected)
+                for(String external:previous) if(!selected.contains(external))
+                    db.update("DELETE FROM company_sheet_brand_accounts WHERE workspace_id=? AND brand_name=? AND external_account_id=?",w,name,external);
+                for (String external : selected) if(!previous.contains(external))
                     db.update("INSERT INTO company_sheet_brand_accounts(workspace_id,brand_name,external_account_id,assigned_by) VALUES(?,?,?,?)",
                             w, name, external, access.userId());
                 return current(w, source, name);

@@ -47,9 +47,9 @@ class ThreadsAppAvailabilityTest {
         health.observe(appId,ThreadsAppAvailability.State.HEALTHY);
     }
 
-    @Test void featureOffPreservesExistingAdmission() {
-        assertTrue(health.allows(account(null)));
-        assertEquals("",health.claimGate().sql());
+    @Test void featureOffFailsClosed() {
+        assertFalse(health.allows(account(null)));
+        assertEquals(" AND FALSE ",health.claimGate().sql());
         verifyNoInteractions(db);
     }
     @Test void legacyUsesOnlyConfiguredIssuerAndDoesNotBackfillOrAuthorizeOtherAccounts() {
@@ -59,21 +59,25 @@ class ThreadsAppAvailabilityTest {
         verified(legacy,"123"); // wrong issuer; even a success is rejected
         assertFalse(health.allows(legacy));
         verified(legacy,"456");
-        assertTrue(health.allows(legacy));
+        assertFalse(health.allows(legacy));
         assertFalse(health.allows(otherLegacy));
         assertFalse(health.allows(account("456")));
         assertNull(legacy.threadsOauthAppId);
         assertNull(legacy.threadsOauthGrantStartedAt);
+        assertEquals(" AND FALSE ",health.claimGate().sql());
+        var proven=account("456");
+        verified(proven,"456");
         var gate=health.claimGate();
-        assertTrue(gate.matches(legacy));
+        assertTrue(gate.matches(proven));
+        assertFalse(gate.matches(legacy));
         assertFalse(gate.matches(otherLegacy));
         assertTrue(gate.sql().contains("IS NOT DISTINCT FROM v.issuer"));
         assertTrue(gate.sql().contains("sha256"));
         assertTrue(gate.sql().contains("threads_privacy_requests"));
         assertTrue(gate.sql().contains("threads_account_health_alerts"));
         assertTrue(gate.sql().contains("a.threads_oauth_grant_started_at IS NULL"));
-        assertEquals(legacy.id,gate.args()[0]);
-        assertNull(gate.args()[1]);
+        assertEquals(proven.id,gate.args()[0]);
+        assertEquals("456",gate.args()[1]);
         assertEquals("456",gate.args()[4]);
         assertEquals(8,gate.args().length);
         assertNotEquals(legacy.accessTokenEncrypted,gate.args()[3]);
@@ -81,7 +85,7 @@ class ThreadsAppAvailabilityTest {
     }
     @Test void credentialOrIdentityChangeInvalidatesProofIncludingAlreadyAdmittedSnapshot() {
         enabled();
-        var legacy=account(null);
+        var legacy=account("456");
         verified(legacy,"456");
         var gate=health.claimGate();
         legacy.accessTokenEncrypted="new-ciphertext";
@@ -92,13 +96,13 @@ class ThreadsAppAvailabilityTest {
         legacy.externalAccountId="888";
         assertFalse(health.allows(legacy));
         legacy.externalAccountId="777";
-        legacy.threadsOauthAppId="456";
+        legacy.threadsOauthAppId="123";
         assertFalse(health.allows(legacy));
     }
     @Test void appRateLimitClearsOnlyItsOwnProofsAndRequiresNewVerificationAfterCooldown() {
         enabled();
         var primary=account("123");
-        var old=account(null);
+        var old=account("456");
         verified(primary,"123");
         verified(old,"456");
         health.recordProbe("456",sample(old),v(ThreadsReplyGrant.Outcome.RATE_LIMITED,429,4,0));
@@ -114,8 +118,8 @@ class ThreadsAppAvailabilityTest {
     }
     @Test void technicalAndPolicyFailureHoldOnlyAffectedGrantWithoutReassignment() {
         enabled();
-        var a=account(null);
-        var b=account(null);
+        var a=account("456");
+        var b=account("456");
         verified(a,"456");
         verified(b,"456");
         health.recordProbe("456",sample(a),v(ThreadsReplyGrant.Outcome.TEMPORARY_UNAVAILABLE,503,-1,-1));
@@ -127,8 +131,37 @@ class ThreadsAppAvailabilityTest {
         verified(b,"456");
         assertFalse(health.allows(b)); // A valid debugger response alone cannot clear policy hold.
         assertEquals(" AND FALSE ",health.claimGate().sql());
-        assertNull(a.threadsOauthAppId);
-        assertNull(b.threadsOauthAppId);
+        assertEquals("456",a.threadsOauthAppId);
+        assertEquals("456",b.threadsOauthAppId);
+    }
+    @Test void eligibilityRequiresExactGrantAndDatabaseAdmission() {
+        class AdmissionDb extends JdbcTemplate {
+            boolean permitted=true;
+            @Override public <T> T queryForObject(String sql, Class<T> type, Object... args) {
+                assertTrue(sql.contains("sha256"));
+                assertTrue(sql.contains("threads_privacy_requests"));
+                assertTrue(sql.contains("threads_account_health_alerts"));
+                return type.cast(permitted);
+            }
+        }
+        var admissionDb=new AdmissionDb();
+        var worker=new ThreadsAppAvailability(apps,admissionDb,new ObjectMapper(),mock(ThreadsEgressRoutes.class),clock);
+        ReflectionTestUtils.setField(worker,"enabled",true);
+        var a=account("123");
+        UUID workspace=UUID.randomUUID();
+        assertFalse(worker.eligibleForAllocation(workspace,a.id));
+        worker.recordProbe("123",sample(a),v(ThreadsReplyGrant.Outcome.VERIFIED,200,-1,-1));
+        worker.observe("123",ThreadsAppAvailability.State.HEALTHY);
+        var claim=worker.claimGate();
+        assertTrue(worker.eligibility(workspace,a).eligible());
+        assertTrue(worker.stillAllowed(a.id,claim));
+        admissionDb.permitted=false;
+        assertEquals("ACCOUNT_HELD",worker.eligibility(workspace,a).reason());
+        assertFalse(worker.stillAllowed(a.id,claim));
+        admissionDb.permitted=true;
+        a.accessTokenEncrypted="new-token";
+        assertFalse(worker.eligibleForAllocation(workspace,a.id));
+        assertFalse(claim.matches(a));
     }
     @Test void unknownAndStaleDoNotPermitNewClaims() {
         enabled();

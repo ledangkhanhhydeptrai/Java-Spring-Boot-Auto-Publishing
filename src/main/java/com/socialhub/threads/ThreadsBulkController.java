@@ -22,6 +22,7 @@ import java.util.UUID;
 public class ThreadsBulkController {
     private final AccessService access;
     private final JdbcTemplate db;
+    private final ThreadsAppAvailability availability;
 
     public record BulkRequest(List<UUID> jobIds, boolean confirmPublish) {
     }
@@ -59,14 +60,20 @@ public class ThreadsBulkController {
                            OR EXISTS (SELECT 1 FROM campaign_jobs cj JOIN campaigns c ON c.id=cj.campaign_id
                                       WHERE cj.publishing_job_id=j.id AND c.status='RUNNING'))
                     """, Integer.class, jobId, workspaceId, workspaceId);
-            if (valid == null || valid != 1)
+            var accountIds=db.query("SELECT social_account_id FROM publishing_jobs WHERE id=?", (rs,n)->rs.getObject(1,UUID.class),jobId);
+            if (valid == null || valid != 1 || accountIds.size()!=1 || !availability.eligibleForAllocation(workspaceId,accountIds.getFirst()))
                 throw new ApiException(HttpStatus.CONFLICT, "Job not eligible for bulk-run: " + jobId);
         }
         for (UUID jobId : request.jobIds()) {
+            var gate=availability.claimGate();
+            var args=new java.util.ArrayList<Object>();
+            args.add(jobId); args.add(workspaceId);
+            java.util.Collections.addAll(args,gate.args());
             int changed = db.update("""
-                    UPDATE publishing_jobs SET scheduled_at=NOW()
-                    WHERE id=? AND status='PENDING' AND attempt_count=0
-                    """, jobId);
+                    UPDATE publishing_jobs j SET scheduled_at=NOW()
+                    WHERE j.id=? AND j.status='PENDING' AND j.attempt_count=0
+                      AND EXISTS(SELECT 1 FROM social_accounts a WHERE a.id=j.social_account_id AND a.workspace_id=?
+                    """ + gate.sql() + ")", args.toArray());
             if (changed != 1) throw new ApiException(HttpStatus.CONFLICT, "Concurrent job update: " + jobId);
         }
         return new BulkResult(request.jobIds().size(), request.jobIds(),

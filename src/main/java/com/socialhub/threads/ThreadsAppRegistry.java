@@ -98,6 +98,15 @@ public final class ThreadsAppRegistry {
         return new App(id, secret);
     }
 
+    @Value("${app.threads.primary-app-name:Primary}") private String primaryName = "Primary";
+    @Value("${app.threads.secondary-app-name:Secondary}") private String secondaryName = "Secondary";
+
+    String appName(String id) {
+        if (primary != null && primary.id().equals(id)) return primaryName;
+        if (secondary != null && secondary.id().equals(id)) return secondaryName;
+        return null;
+    }
+
     List<App> configured() { return configured; }
     String legacyId() { return legacyAppId; }
     Set<String> quarantinedIds() { return quarantined; }

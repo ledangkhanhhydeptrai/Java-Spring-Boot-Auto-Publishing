@@ -37,8 +37,7 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
     record ClaimGate(String sql, Object[] args, Map<UUID,Grant> admissions,
                      boolean requireProof, ThreadsAppRegistry apps) {
         boolean matches(SocialAccount account) {
-            if (account == null || apps.isQuarantined(account.threadsOauthAppId)) return false;
-            if (!requireProof) return true;
+            if (account == null || !apps.mayUse(account.threadsOauthAppId) || account.threadsOauthGrantStartedAt == null || !requireProof) return false;
             var grant=admissions.get(account.id);
             return grant!=null && "THREADS".equals(account.platform) && "CONNECTED".equals(account.status)
                     && grant.matches(new Sample(account.id,account.threadsOauthAppId,account.externalAccountId,
@@ -309,7 +308,8 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
 
     boolean allows(SocialAccount account) {
         var state=grantStatus(account).state();
-        return state==State.DISABLED || (state==State.HEALTHY && status(account.threadsOauthAppId).state()==State.HEALTHY);
+        return account!=null && apps.mayUse(account.threadsOauthAppId) && account.threadsOauthGrantStartedAt!=null
+                && state==State.HEALTHY && status(account.threadsOauthAppId).state()==State.HEALTHY;
     }
 
     /**
@@ -353,18 +353,10 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
     }
 
     ClaimGate claimGate() {
-        if(!enabled) {
-            var quarantined = apps.quarantinedIds().stream().sorted().toList();
-            if(quarantined.isEmpty()) return new ClaimGate("",new Object[0],Map.of(),false,apps);
-            var args = new ArrayList<Object>();
-            args.add(apps.legacyId());
-            args.addAll(quarantined);
-            return new ClaimGate(" AND COALESCE(a.threads_oauth_app_id,CAST(? AS varchar)) NOT IN ("
-                    + String.join(",",Collections.nCopies(quarantined.size(),"?")) + ") ",
-                    args.toArray(),Map.of(),false,apps);
-        }
+        if(!enabled) return new ClaimGate(" AND FALSE ",new Object[0],Map.of(),true,apps);
         var eligible=grants.values().stream()
-                .filter(g->!rateHeld(g.appId()) && status(g.issuer()).state()==State.HEALTHY
+                .filter(g->g.issuer()!=null && g.issuer().equals(g.appId()) && apps.mayUse(g.issuer())
+                        && g.grantStartedAt()!=null && !rateHeld(g.appId()) && status(g.issuer()).state()==State.HEALTHY
                         && fresh(g.observation()).state()==State.HEALTHY
                         && g.expiresAt()!=null && g.expiresAt().toInstant().isAfter(clock.instant()))
                 .sorted(Comparator.comparing(Grant::id)).toList();
@@ -391,6 +383,48 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
                    AND a.threads_oauth_grant_started_at IS NOT DISTINCT FROM v.grant_started_at
                    AND v.valid_until>now()
                  """+privacyGuard("v.app_id")+") ",args.toArray(),Map.copyOf(admissions),true,apps);
+    }
+
+    public record Eligibility(String appId, String appName, boolean provenIssuer,
+                              boolean eligible, String reason, boolean canReconnect) {}
+
+    public Eligibility eligibility(UUID workspace, SocialAccount account) {
+        String issuer=account.threadsOauthAppId;
+        String appId=issuer==null ? apps.legacyId() : issuer;
+        if (appId!=null && appId.isBlank()) appId=null;
+        boolean reconnect=apps.mayUse(appId);
+        String reason;
+        if (apps.isQuarantined(issuer)) reason="APP_QUARANTINED";
+        else if (issuer==null || account.threadsOauthGrantStartedAt==null) reason="ISSUER_UNVERIFIED";
+        else if (!reconnect) reason="APP_NOT_CONFIGURED";
+        else if (grantStatus(account).state()!=State.HEALTHY) reason="GRANT_" + grantStatus(account).state().name();
+        else if (status(issuer).state()!=State.HEALTHY) reason="APP_" + status(issuer).state().name();
+        else if (!eligibleForAllocation(workspace,account.id)) reason="ACCOUNT_HELD";
+        else reason="ELIGIBLE";
+        return new Eligibility(appId,apps.appName(appId),issuer!=null && account.threadsOauthGrantStartedAt!=null,
+                "ELIGIBLE".equals(reason),reason,reconnect);
+    }
+
+    public boolean eligibleForAllocation(UUID workspace, UUID accountId) {
+        var gate=claimGate();
+        if (!gate.admissions().containsKey(accountId)) return false;
+        var args=new ArrayList<Object>();
+        Collections.addAll(args,accountId,workspace);
+        Collections.addAll(args,gate.args());
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM social_accounts a WHERE a.id=? AND a.workspace_id=?"
+                +gate.sql()+")",Boolean.class,args.toArray()));
+    }
+
+    // Revalidate both the claimed credential and the current admission before remote writes.
+    boolean stillAllowed(UUID accountId, ClaimGate original) {
+        var current=claimGate();
+        if (!original.admissions().containsKey(accountId) || !current.admissions().containsKey(accountId)) return false;
+        var args=new ArrayList<Object>();
+        args.add(accountId);
+        Collections.addAll(args,original.args());
+        Collections.addAll(args,current.args());
+        return Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM social_accounts a WHERE a.id=?"
+                +original.sql()+current.sql()+")",Boolean.class,args.toArray()));
     }
 
     private String decrypt(String value) throws Exception {

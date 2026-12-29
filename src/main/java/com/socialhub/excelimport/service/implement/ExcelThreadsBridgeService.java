@@ -5,6 +5,7 @@ import com.socialhub.response.ViDisplayTextSerializer;
 import com.socialhub.common.ApiException;
 import com.socialhub.publishingjob.service.interfaces.PublishingJobService;
 import com.socialhub.security.AccessService;
+import com.socialhub.threads.ThreadsAppAvailability;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -32,6 +33,7 @@ public class ExcelThreadsBridgeService {
     private final AccessService access;
     private final PublishingJobService publishingJobs;
     private final TransactionTemplate transactions;
+    private final ThreadsAppAvailability availability;
 
     public record Request(UUID threadsAccountId, LocalDate startDate, LocalTime startTime,
                           Integer intervalMinutes, Integer maxRows, Boolean dryRun,
@@ -160,8 +162,8 @@ public class ExcelThreadsBridgeService {
                 SELECT EXISTS (SELECT 1 FROM social_accounts a
                 WHERE a.id=? AND a.workspace_id=? AND a.platform='THREADS' AND a.status='CONNECTED')
                 """, Boolean.class, threadsAccountId, workspaceId);
-        if (!Boolean.TRUE.equals(goodAccount)) {
-            throw new ApiException(HttpStatus.CONFLICT, "Connected Threads account required in same workspace");
+        if (!Boolean.TRUE.equals(goodAccount) || !availability.eligibleForAllocation(workspaceId,threadsAccountId)) {
+            throw new ApiException(HttpStatus.CONFLICT, "Verified and eligible Threads account required in same workspace");
         }
     }
 

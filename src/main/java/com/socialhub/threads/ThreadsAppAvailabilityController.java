@@ -24,7 +24,7 @@ public class ThreadsAppAvailabilityController {
                           String appHealth, Instant checkedAt, String grantHealth, Instant grantCheckedAt,
                           boolean appHealthGateOpen, boolean workerRunning, Instant workerLastCycleAt,
                           String grantOutcome, Integer grantHttp, Integer providerCode, Integer providerSubcode,
-                          Instant appLastCycleAt) {}
+                          Instant appLastCycleAt, String appName, boolean publishingEligible, String eligibilityReason, boolean canReconnect) {}
     @GetMapping
     public List<Account> snapshot(@PathVariable UUID workspaceId) {
         access.admin(workspaceId);
@@ -32,16 +32,17 @@ public class ThreadsAppAvailabilityController {
             var observation=availability.status(a.threadsOauthAppId);
             var grant=availability.grantStatus(a);
             var diagnostic=availability.grantDiagnostic(a);
-            return new Account(a.id,a.displayName,apps.forAccount(a).map(ThreadsAppRegistry.App::id).orElse(null),
-                    a.threadsOauthAppId!=null,observation.state().name(),observation.checkedAt(),
-                    grant.state().name(),grant.checkedAt(),availability.allows(a),availability.isRunning(),availability.lastCycleAt(),
+            var eligibility=availability.eligibility(workspaceId,a);
+            return new Account(a.id,a.displayName,eligibility.appId(),
+                    eligibility.provenIssuer(),observation.state().name(),observation.checkedAt(),
+                    grant.state().name(),grant.checkedAt(),eligibility.eligible(),availability.isRunning(),availability.lastCycleAt(),
                     diagnostic==null?null:diagnostic.outcome().name(),
                     diagnostic==null?null:diagnostic.http(),diagnostic==null?null:diagnostic.code(),
-                    diagnostic==null?null:diagnostic.subcode(),availability.lastCycleAt(a.threadsOauthAppId));
+                    diagnostic==null?null:diagnostic.subcode(),availability.lastCycleAt(a.threadsOauthAppId),eligibility.appName(),eligibility.eligible(),eligibility.reason(),eligibility.canReconnect());
         }).toList();
     }
 
-    public record ConnectOption(String appKey, String appId, String decision, boolean canStartOAuth) {}
+    public record ConnectOption(String appKey, String appId, String decision, boolean canStartOAuth, String appName, String appHealth) {}
     public record ConnectOptions(String defaultAppKey, int threadsAccountCount,
                                  long unprovenIssuerCount, List<ConnectOption> apps) {}
 
@@ -52,12 +53,12 @@ public class ThreadsAppAvailabilityController {
         var rows=accounts.findByWorkspaceIdAndPlatform(workspaceId,"THREADS");
         var options=List.of("primary","secondary").stream().map(key->{
             var app=apps.forNewGrant(key).orElse(null);
-            if (app==null) return new ConnectOption(key,null,"APP_NOT_CONFIGURED",false);
-            if (apps.isQuarantined(app.id())) return new ConnectOption(key,app.id(),"APP_QUARANTINED",false);
+            if (app==null) return new ConnectOption(key,null,"APP_NOT_CONFIGURED",false,null,"UNKNOWN");
+            if (apps.isQuarantined(app.id())) return new ConnectOption(key,app.id(),"APP_QUARANTINED",false,apps.appName(app.id()),"QUARANTINED");
             if (!apps.workspaceAllowsNewGrant(workspaceId,rows,app.id()))
-                return new ConnectOption(key,app.id(),"WORKSPACE_ISSUER_CONFLICT",false);
+                return new ConnectOption(key,app.id(),"WORKSPACE_ISSUER_CONFLICT",false,apps.appName(app.id()),availability.status(app.id()).state().name());
             return new ConnectOption(key,app.id(),apps.workspaceAllows(rows,app.id())
-                    ? "READY_FOR_OAUTH" : "READY_FOR_APPROVED_NEW_GRANT",true);
+                    ? "READY_FOR_OAUTH" : "READY_FOR_APPROVED_NEW_GRANT",true,apps.appName(app.id()),availability.status(app.id()).state().name());
         }).toList();
         return new ConnectOptions("primary",rows.size(),
                 rows.stream().filter(a->a.threadsOauthAppId==null).count(),options);

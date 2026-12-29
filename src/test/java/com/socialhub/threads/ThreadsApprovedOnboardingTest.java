@@ -164,16 +164,16 @@ class ThreadsApprovedOnboardingTest {
     @Test void optionsAndReconnectRemainSeparate() {
         var old=row(null,"777"); rows(old);
         var c=controller(mock(ThreadsTokenStorage.class));
-        var options=new ThreadsAppAvailabilityController(access,accounts,apps,null).connectOptions(workspace);
+        var health=new ThreadsAppAvailability(apps,null,new ObjectMapper(),null);
+        var options=new ThreadsAppAvailabilityController(access,accounts,apps,health).connectOptions(workspace);
         assertEquals("READY_FOR_APPROVED_NEW_GRANT",options.apps().getFirst().decision());
         assertFalse(options.apps().getLast().canStartOAuth());
         when(accounts.findByIdAndWorkspaceIdAndPlatform(old.id,workspace,"THREADS")).thenReturn(Optional.of(old));
         assertTrue(c.reconnectStart(workspace,old.id,"primary").getHeaders().getLocation().toString().contains("cross_app_identity_review_required"));
         assertTrue(c.reconnectStart(workspace,old.id).getHeaders().getLocation().toString().contains("app_quarantined"));
         verifyNoInteractions(http);
-        var health=new ThreadsAppAvailability(apps,null,new ObjectMapper(),null);
         assertFalse(health.allows(old));
         assertFalse(health.claimGate().matches(old));
-        assertTrue(health.claimGate().sql().contains("NOT IN"));
+        assertEquals(" AND FALSE ",health.claimGate().sql());
     }
 }

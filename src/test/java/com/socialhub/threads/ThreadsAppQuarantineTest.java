@@ -66,10 +66,10 @@ class ThreadsAppQuarantineTest {
         var old=account("456");
         var other=account("123");
         var gate=health.claimGate();
-        assertTrue(gate.sql().contains("COALESCE(a.threads_oauth_app_id,CAST(? AS varchar)) NOT IN"));
-        assertArrayEquals(new Object[]{"456","456"},gate.args());
-        assertFalse(gate.matches(legacy)); assertFalse(gate.matches(old)); assertTrue(gate.matches(other));
-        assertFalse(health.allows(legacy)); assertFalse(health.allows(old)); assertTrue(health.allows(other));
+        assertEquals(" AND FALSE ",gate.sql());
+        assertEquals(0,gate.args().length);
+        assertFalse(gate.matches(legacy)); assertFalse(gate.matches(old)); assertFalse(gate.matches(other));
+        assertFalse(health.allows(legacy)); assertFalse(health.allows(old)); assertFalse(health.allows(other));
         assertEquals(ThreadsAppAvailability.State.QUARANTINED,health.status(null).state());
         assertEquals(ThreadsAppAvailability.State.QUARANTINED,health.grantStatus(old).state());
         verifyNoInteractions(db);

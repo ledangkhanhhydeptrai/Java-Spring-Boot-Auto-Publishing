@@ -142,7 +142,7 @@ class ThreadsPublishingSafetyTest {
     }
 
     @Test
-    void publishNow_claimReturnsNoRows_doesNotContactAccount() {
+    void publishNow_disabledHealthDoesNotClaimOrContactAccount() {
 
         mockJobInfo(
                 "THREADS",
@@ -176,12 +176,8 @@ class ThreadsPublishingSafetyTest {
         );
 
         verifyNoInteractions(accounts);
-        verify(db).query(argThat(sql -> sql.contains("UPDATE publishing_jobs j")
-                        && sql.contains("threads_account_health_alerts")
-                        && sql.contains("AUTH_INVALID")
-                        && sql.contains("ACCESS_DENIED")
-                        && !sql.contains("h.changed_at>=a.last_connected_at")),
-                any(RowMapper.class), eq(jobId));
+        verify(db,never()).query(contains("UPDATE publishing_jobs j"),any(RowMapper.class),any(Object[].class));
+        verify(db,never()).update(contains("INSERT INTO publishing_attempts"),any(Object[].class));
     }
 
     @Test
