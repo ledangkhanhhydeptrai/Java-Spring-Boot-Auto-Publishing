@@ -83,6 +83,9 @@ public class ThreadsOAuthController {
     @Value("${app.threads.long-text.reply-scope-enabled:false}")
     private boolean replyScopeEnabled;
 
+    @Value("${app.threads.analytics.oauth-app-ids:}")
+    private String analyticsOAuthAppIds;
+
     private final ThreadsAppRegistry apps;
     private final ThreadsAppAvailability availability;
     @Value("${app.threads.new-oauth-technical-fallback.enabled:false}")
@@ -187,7 +190,7 @@ public class ThreadsOAuthController {
         addStateCookie(response, state, 600);
         String url = UriComponentsBuilder.fromUriString("https://threads.net/oauth/authorize")
                 .queryParam("client_id", app.id()).queryParam("redirect_uri", redirectUri)
-                .queryParam("scope", replyScopeEnabled ? "threads_basic,threads_content_publish,threads_manage_replies" : "threads_basic,threads_content_publish")
+                .queryParam("scope", ThreadsAnalyticsMetrics.oauthScope(app.id(), analyticsOAuthAppIds, replyScopeEnabled))
                 .queryParam("response_type", "code").queryParam("state", state)
                 .build().encode().toUriString();
         return ResponseEntity.status(HttpStatus.FOUND).location(URI.create(url)).build();
