@@ -31,6 +31,7 @@ public class ThreadsTokenStorage {
     @Transactional(rollbackFor = Exception.class)
     public boolean save(UUID workspaceId, String appId, String externalId, String name,
                         String token, long expiresIn, long flowIssuedAt) throws Exception {
+        if (!apps.mayUse(appId)) return false;
         // Serialize all ordinary connects in this workspace. Do not guess a
         // relationship between app-scoped IDs or create a parallel pool identity.
         var workspace = workspaces.findForThreadsOAuth(workspaceId).orElseThrow();
@@ -55,6 +56,7 @@ public class ThreadsTokenStorage {
     @Transactional(rollbackFor = Exception.class)
     public boolean reconnect(UUID workspaceId, UUID accountId, String appId, String externalId,
                              String name, String token, long expiresIn, long flowIssuedAt, String expectedFingerprint) throws Exception {
+        if (!apps.mayUse(appId)) return false;
         String issuingApp = privacy.beforeGrant(appId, externalId, flowIssuedAt);
         SocialAccount account = accounts.findThreadsForReconnect(workspaceId, accountId).orElse(null);
         if (!appId.equals(issuingApp) || !validTarget(account, appId, externalId, flowIssuedAt)

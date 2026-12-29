@@ -37,8 +37,17 @@ public class ThreadsOAuthController {
     @org.springframework.beans.factory.annotation.Autowired
     public ThreadsOAuthController(AccessService access, SocialAccountRepository accounts,
                                   ObjectMapper json, ThreadsOAuthPermission permission,
+                                  ThreadsTokenStorage storage, ThreadsAppRegistry apps,
+                                  ThreadsAppAvailability availability) {
+        this(access, accounts, json, permission, storage, apps, availability,
+                HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(10))
+                        .followRedirects(HttpClient.Redirect.NEVER).build());
+    }
+
+    public ThreadsOAuthController(AccessService access, SocialAccountRepository accounts,
+                                  ObjectMapper json, ThreadsOAuthPermission permission,
                                   ThreadsTokenStorage storage, ThreadsAppRegistry apps) {
-        this(access, accounts, json, permission, storage, apps,
+        this(access, accounts, json, permission, storage, apps, null,
                 HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(10))
                         .followRedirects(HttpClient.Redirect.NEVER).build());
     }
@@ -46,6 +55,13 @@ public class ThreadsOAuthController {
     ThreadsOAuthController(AccessService access, SocialAccountRepository accounts,
                            ObjectMapper json, ThreadsOAuthPermission permission,
                            ThreadsTokenStorage storage, ThreadsAppRegistry apps, HttpClient http) {
+        this(access, accounts, json, permission, storage, apps, null, http);
+    }
+
+    ThreadsOAuthController(AccessService access, SocialAccountRepository accounts,
+                           ObjectMapper json, ThreadsOAuthPermission permission,
+                           ThreadsTokenStorage storage, ThreadsAppRegistry apps,
+                           ThreadsAppAvailability availability, HttpClient http) {
         this.http = http;
         this.access = access;
         this.accounts = accounts;
@@ -53,6 +69,7 @@ public class ThreadsOAuthController {
         this.permission = permission;
         this.storage = storage;
         this.apps = apps;
+        this.availability = availability;
     }
 
     private static final String STATE_COOKIE = "threads_oauth_state";
@@ -67,6 +84,9 @@ public class ThreadsOAuthController {
     private boolean replyScopeEnabled;
 
     private final ThreadsAppRegistry apps;
+    private final ThreadsAppAvailability availability;
+    @Value("${app.threads.new-oauth-technical-fallback.enabled:false}")
+    private boolean newOAuthFallbackEnabled;
     @Value("${app.threads.redirect-uri:}")
     private String redirectUri;
     @Value("${app.threads.state-secret:}")
@@ -120,10 +140,19 @@ public class ThreadsOAuthController {
             // Explicit new-app selection must not fork existing local identities.
             var rows = accounts.findByWorkspaceIdAndPlatform(workspaceId, "THREADS");
             if (appKey == null && !rows.isEmpty()) app = apps.forAccount(rows.getFirst()).orElse(null);
+            // Only an empty workspace's initial OAuth admission may choose a
+            // backup app. Never reroute an existing account or retry a rejected callback.
+            if (appKey == null && rows.isEmpty() && newOAuthFallbackEnabled && availability != null && app != null) {
+                var backup=apps.forNewGrant("secondary").orElse(null);
+                if (backup != null && availability.canFallbackNewOAuth(app.id(),backup.id()))
+                    app=backup;
+            }
+            if (app != null && apps.isQuarantined(app.id())) return back("app_quarantined", workspaceId);
             if (app != null && !apps.workspaceAllows(rows, app.id()))
                 return back("account_app_mismatch", workspaceId);
         }
         if (app == null) return back("account_app_unavailable", workspaceId);
+        if (!apps.mayUse(app.id())) return back("app_quarantined", workspaceId);
         String nonce = randomString(32);
         String payload = workspaceId + ":" + access.userId() + ":" + Instant.now().getEpochSecond() + ":" + nonce
                 + ":" + app.id() + ":" + targetFingerprint + ":" + (reconnectAccountId == null ? "" : reconnectAccountId);
@@ -149,6 +178,7 @@ public class ThreadsOAuthController {
                 return back("reconnect_target_changed", flow.workspaceId());
         }
         var app = apps.byId(flow.appId()).orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown OAuth app"));
+        if (!apps.mayUse(app.id())) return back("app_quarantined", flow.workspaceId());
         addStateCookie(response, state, 600);
         String url = UriComponentsBuilder.fromUriString("https://threads.net/oauth/authorize")
                 .queryParam("client_id", app.id()).queryParam("redirect_uri", redirectUri)
@@ -208,6 +238,7 @@ public class ThreadsOAuthController {
                 return back("account_app_mismatch", workspaceId);
             if (target != null && !ThreadsReconnectIdentity.matches(target, flow.targetFingerprint()))
                 return back("reconnect_target_changed", workspaceId);
+            if (!apps.mayUse(app.id())) return back("app_quarantined", workspaceId);
             String appId = app.id(), appSecret = app.secret();
             String form = "client_id=" + enc(appId) + "&client_secret=" + enc(appSecret) + "&grant_type=authorization_code&redirect_uri=" + enc(redirectUri) + "&code=" + enc(code);
             HttpRequest exchange = HttpRequest.newBuilder(URI.create("https://graph.threads.net/oauth/access_token"))

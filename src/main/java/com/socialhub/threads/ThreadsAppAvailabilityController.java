@@ -23,7 +23,8 @@ public class ThreadsAppAvailabilityController {
     public record Account(UUID accountId, String displayName, String appId, boolean provenIssuer,
                           String appHealth, Instant checkedAt, String grantHealth, Instant grantCheckedAt,
                           boolean appHealthGateOpen, boolean workerRunning, Instant workerLastCycleAt,
-                          String grantOutcome, Integer grantHttp, Integer providerCode, Integer providerSubcode) {}
+                          String grantOutcome, Integer grantHttp, Integer providerCode, Integer providerSubcode,
+                          Instant appLastCycleAt) {}
     @GetMapping
     public List<Account> snapshot(@PathVariable UUID workspaceId) {
         access.admin(workspaceId);
@@ -36,7 +37,7 @@ public class ThreadsAppAvailabilityController {
                     grant.state().name(),grant.checkedAt(),availability.allows(a),availability.isRunning(),availability.lastCycleAt(),
                     diagnostic==null?null:diagnostic.outcome().name(),
                     diagnostic==null?null:diagnostic.http(),diagnostic==null?null:diagnostic.code(),
-                    diagnostic==null?null:diagnostic.subcode());
+                    diagnostic==null?null:diagnostic.subcode(),availability.lastCycleAt(a.threadsOauthAppId));
         }).toList();
     }
 
@@ -56,7 +57,9 @@ public class ThreadsAppAvailabilityController {
             var source=apps.forAccount(a).orElse(null);
             var diagnostic=availability.grantDiagnostic(a);
             String decision=requested==null ? "TARGET_APP_UNAVAILABLE"
+                    : apps.isQuarantined(requested.id()) ? "TARGET_APP_QUARANTINED"
                     : source==null ? "SOURCE_ISSUER_UNRESOLVED"
+                    : apps.isQuarantined(source.id()) ? "SOURCE_APP_QUARANTINED"
                     : source.id().equals(requested.id()) ? "SAME_APP_REAUTHORIZATION"
                     : "CROSS_APP_IDENTITY_REVIEW_REQUIRED";
             return new ReconnectPlan(a.id,a.displayName,source==null?null:source.id(),

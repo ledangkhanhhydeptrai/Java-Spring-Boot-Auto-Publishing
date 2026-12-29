@@ -27,6 +27,7 @@ public class ThreadsEgressRoutes {
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final String configFile;
+    private final ThreadsAppRegistry apps;
     private final HttpClient direct = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
             .followRedirects(HttpClient.Redirect.NEVER).build();
     private final Map<String, HttpClient> clients = new LinkedHashMap<>();
@@ -42,11 +43,18 @@ public class ThreadsEgressRoutes {
         return capacity > 0 && assigned < capacity;
     }
 
+    public ThreadsEgressRoutes(JdbcTemplate db, ObjectMapper json, String configFile) {
+        this(db, json, configFile, new ThreadsAppRegistry("", "", "", "", ""));
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
     public ThreadsEgressRoutes(JdbcTemplate db, ObjectMapper json,
-                               @Value("${app.threads.egress.config-file:}") String configFile) {
+                               @Value("${app.threads.egress.config-file:}") String configFile,
+                               ThreadsAppRegistry apps) {
         this.db = db;
         this.json = json;
         this.configFile = configFile;
+        this.apps = apps;
     }
 
     @PostConstruct
@@ -107,6 +115,14 @@ public class ThreadsEgressRoutes {
     }
 
     public HttpClient forAccount(UUID account) {
+        // This catches account-bound quota, receipt, recovery and publish reads
+        // even when the optional app-health admission worker is disabled.
+        if (!apps.quarantinedIds().isEmpty()) {
+            var issuers = db.query("SELECT threads_oauth_app_id FROM social_accounts WHERE id=? AND platform='THREADS'",
+                    (r, n) -> r.getString(1), account);
+            if (issuers.size() != 1 || apps.isQuarantined(issuers.getFirst()))
+                throw new IllegalStateException("Threads account app unavailable");
+        }
         var keys = db.query("SELECT proxy_key FROM threads_egress_bindings WHERE account_id=?", (r, n) -> r.getString(1), account);
         if (keys.isEmpty()) return direct;
         if (keys.size() != 1 || !known(keys.getFirst()))

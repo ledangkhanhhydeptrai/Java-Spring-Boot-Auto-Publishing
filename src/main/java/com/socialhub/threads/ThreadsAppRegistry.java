@@ -8,6 +8,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+import org.springframework.beans.factory.annotation.Autowired;
 
 /**
  * Credentials are deployment configuration, never business/account identifiers.
@@ -31,13 +34,21 @@ public final class ThreadsAppRegistry {
     private final App secondary;
     private final String legacyAppId;
     private final List<App> configured;
+    private final Set<String> quarantined;
 
+    public ThreadsAppRegistry(String primaryId, String primarySecret, String secondaryId,
+                              String secondarySecret, String legacyAppId) {
+        this(primaryId, primarySecret, secondaryId, secondarySecret, legacyAppId, "");
+    }
+
+    @Autowired
     public ThreadsAppRegistry(
             @Value("${app.threads.app-id:}") String primaryId,
             @Value("${app.threads.app-secret:}") String primarySecret,
             @Value("${app.threads.secondary-app-id:}") String secondaryId,
             @Value("${app.threads.secondary-app-secret:}") String secondarySecret,
-            @Value("${app.threads.legacy-app-id:}") String legacyAppId) {
+            @Value("${app.threads.legacy-app-id:}") String legacyAppId,
+            @Value("${app.threads.quarantined-app-ids:}") String quarantinedAppIds) {
         primary = validate(primaryId, primarySecret);
         secondary = validate(secondaryId, secondarySecret);
         this.legacyAppId = legacyAppId.trim();
@@ -51,6 +62,15 @@ public final class ThreadsAppRegistry {
         configured = List.copyOf(apps);
         if (!this.legacyAppId.isEmpty() && byId(this.legacyAppId).isEmpty())
             throw new IllegalArgumentException("Configured legacy Threads app is unavailable");
+        var ids = new TreeSet<String>();
+        if (!quarantinedAppIds.isBlank()) {
+            for (String value : quarantinedAppIds.split(",", -1)) {
+                String id = value.trim();
+                if (byId(id).isEmpty() || !ids.add(id))
+                    throw new IllegalArgumentException("Invalid Threads app quarantine configuration");
+            }
+        }
+        quarantined = Set.copyOf(ids);
     }
 
     private static App validate(String id, String secret) {
@@ -62,6 +82,13 @@ public final class ThreadsAppRegistry {
 
     List<App> configured() { return configured; }
     String legacyId() { return legacyAppId; }
+    Set<String> quarantinedIds() { return quarantined; }
+    boolean isQuarantined(String issuer) {
+        return quarantined.contains(issuer == null ? legacyAppId : issuer);
+    }
+    boolean mayUse(String appId) {
+        return appId != null && byId(appId).isPresent() && !isQuarantined(appId);
+    }
     Optional<App> byId(String id) {
         return configured.stream().filter(app -> app.id().equals(id)).findFirst();
     }
@@ -87,7 +114,7 @@ public final class ThreadsAppRegistry {
         return workspaceAllowsIssuers(rows.stream().map(row -> row.threadsOauthAppId).toList(), appId);
     }
     boolean workspaceAllowsIssuers(List<String> issuers, String appId) {
-        return byId(appId).isPresent() && issuers.stream()
+        return mayUse(appId) && issuers.stream()
                 .allMatch(issuer -> forIssuer(issuer).map(app -> app.id().equals(appId)).orElse(false));
     }
 }
