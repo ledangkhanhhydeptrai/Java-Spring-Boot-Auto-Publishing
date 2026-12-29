@@ -47,7 +47,7 @@ public final class CompanySheetFormulaHeaderSmoke {
         check(CompanySheetWritebackGrid.writeRequest(123,6,Map.of("G6","Hoàn thành","L6",URL),grid(error).formulas()).containsKey("requests"));
         var other=response(FORMULA,"wrong","");rejected(()->valid(other));
         var wrongEffective=response(FORMULA,"Thời gian đăng","");cell(wrongEffective,0,12).putObject("effectiveValue").put("stringValue","wrong");rejected(()->valid(wrongEffective));
-        var wrongFormula=response("=NOW()","#REF!","");rejected(()->valid(wrongFormula));check(grid(wrongFormula).unsafePublishResultFormula());
+        var wrongFormula=response("=NOW()","#REF!","");rejected(()->valid(wrongFormula));rejected(()->grid(wrongFormula));
         var wrongG=response(FORMULA,"#REF!","");cell(wrongG,0,6).put("formattedValue","wrong");rejected(()->valid(wrongG));
         var override=response(FORMULA,"#REF!","");cell(override,1,12).putObject("userEnteredValue").put("stringValue","manual");check(grid(override).unsafePublishResultFormula());
         var rowError=response(FORMULA,"#REF!","");cell(rowError,1,12).putObject("effectiveValue").putObject("errorValue").put("type","REF");check(grid(rowError).unsafePublishResultFormula());

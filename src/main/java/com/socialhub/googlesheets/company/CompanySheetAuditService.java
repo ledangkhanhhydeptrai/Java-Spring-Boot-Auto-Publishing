@@ -1,7 +1,6 @@
 package com.socialhub.googlesheets.company;
 
 import com.socialhub.common.ApiException;
-import com.socialhub.googlesheets.dto.GoogleSheetsDto;
 import com.socialhub.googlesheets.service.GoogleSheetsPreviewService;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -46,22 +45,12 @@ public class CompanySheetAuditService {
         if (tab == null || tab.isBlank() || tab.length() > 80 || tab.contains("'") || tab.contains("\r") || tab.contains("\n"))
             throw bad("Tên tab chưa được hỗ trợ bởi Google Sheets reader hiện tại");
         var bounds = tabGrid.bounds();
-        if (bounds.columnCount() < CompanySheetRows.COLUMN_COUNT) throw bad("Sheet phải có đủ A:Y");
-        String prefix = "'" + tab + "'!";
-        var header = sheets.preview(workspace, new GoogleSheetsDto.PreviewRequest(url, prefix + "A1:Y1"));
-        if (!spreadsheetId.equals(header.spreadsheetId()) || header.rows().size() != 1 || header.rows().getFirst().rowNumber() != 1)
-            throw bad("Không đọc được header đúng tab");
-        try { CompanySheetRows.validateHeader(header.rows().getFirst().cells()); }
-        catch (IllegalArgumentException ex) {
-            if(!"HEADER_MISMATCH_M".equals(CompanySheetDiagnostics.headerCode(ex.getMessage()))) throw bad(ex.getMessage());
-            // The values API cannot prove formula ownership. Re-read the exact gid
-            // through a read-only grid request and validate all columns again.
-            try { CompanySheetRows.validateHeader(google.readHeader(workspace,spreadsheetId,Integer.parseInt(gid))); }
-            catch(IllegalArgumentException invalid){ throw bad(invalid.getMessage()); }
-            catch(InterruptedException interrupted){ Thread.currentThread().interrupt();
-                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Đọc header Google Sheets bị gián đoạn"); }
-            catch(java.io.IOException unavailable){
-                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Không đọc được công thức header Google Sheets"); }
+        if(bounds.columnCount()>CompanySheetColumnLayout.MAX_COLUMNS) throw bad("Sheet hỗ trợ tối đa 128 cột");
+        if(start>bounds.rowCount()) {
+            try {CompanySheetColumnLayout.resolve(google.readHeader(workspace,spreadsheetId,Integer.parseInt(gid)));}
+            catch(IllegalArgumentException e){throw bad(e.getMessage());}
+            catch(InterruptedException e){Thread.currentThread().interrupt();throw unavailable();}
+            catch(java.io.IOException e){throw unavailable();}
         }
         int last = bounds.rowCount();
         var counts = new EnumMap<CompanySheetRows.Reason, Integer>(CompanySheetRows.Reason.class);
@@ -69,16 +58,17 @@ public class CompanySheetAuditService {
         if (start > last) return new Page(spreadsheetId, gid, tab, bounds.rowCount(), start, start - 1,
                 null, false, Map.copyOf(counts), List.of());
         int end = pageEnd(start, last);
-        var values = sheets.preview(workspace, new GoogleSheetsDto.PreviewRequest(url, prefix + "A" + start + ":Y" + end));
-        if (!spreadsheetId.equals(values.spreadsheetId()) || values.returnedRows() != values.rows().size()
-                || values.rows().size() > end - start + 1) throw bad("Phản hồi Google Sheets không đúng phạm vi");
+        CompanySheetWritebackGrid.Page values;
+        try {values=google.readPage(workspace,spreadsheetId,Integer.parseInt(gid),start,end);}
+        catch(IllegalArgumentException e){throw bad(e.getMessage());}
+        catch(InterruptedException e){Thread.currentThread().interrupt();throw unavailable();}
+        catch(java.io.IOException e){throw unavailable();}
         List<CompanySheetRows.Row> rows = new ArrayList<>();
-        long i = start;
-        for (var value : values.rows()) {
-            if (value.rowNumber() != i++) throw bad("Số dòng phản hồi không liên tục");
-            var row = CompanySheetRows.parse(value.rowNumber(), value.cells(),allowMixedThreads);
-            counts.merge(row.reason(), 1, Integer::sum);
-            if (row.reason() != CompanySheetRows.Reason.EMPTY) rows.add(row);
+        int i=start;
+        for(var cells:values.rows()){
+            var row=CompanySheetRows.parse(i++,cells,allowMixedThreads);
+            counts.merge(row.reason(),1,Integer::sum);
+            if(row.reason()!=CompanySheetRows.Reason.EMPTY) rows.add(row);
         }
         counts.merge(CompanySheetRows.Reason.EMPTY, Math.toIntExact(end - i + 1), Integer::sum);
         // Empty intermediate pages must not stop the scan. Use the current tab grid bounds.
@@ -91,12 +81,23 @@ public class CompanySheetAuditService {
     List<List<String>> approvalRows(UUID workspace,String url,String gid,String expectedTab) {
         String tab=sheets.tabNameForGid(workspace,url,gid);
         if(!expectedTab.equals(tab)) throw bad("Tên tab nguồn thay đổi");
-        return sheets.companyApprovalColumn(workspace,url,tab);
+        return orderColumns(workspace,url,gid,0,true);
     }
     List<List<String>> orderPrefix(UUID workspace,String url,String gid,String expectedTab,int beforeRow) {
         String tab=sheets.tabNameForGid(workspace,url,gid);
         if(!expectedTab.equals(tab)) throw bad("Tên tab nguồn thay đổi");
-        return sheets.companyOrderPrefix(workspace,url,tab,beforeRow);
+        return orderColumns(workspace,url,gid,beforeRow,false);
+    }
+    private List<List<String>> orderColumns(UUID workspace,String url,String gid,int beforeRow,boolean approvalOnly){
+        var match=URL.matcher(url);
+        if(!match.matches()||(!approvalOnly&&beforeRow<3)) throw bad("Invalid source");
+        try {return google.readOrderColumns(workspace,match.group(1),Integer.parseInt(gid),beforeRow,approvalOnly);}
+        catch(IllegalArgumentException e){throw bad(e.getMessage());}
+        catch(InterruptedException e){Thread.currentThread().interrupt();throw unavailable();}
+        catch(java.io.IOException e){throw unavailable();}
+    }
+    private static ApiException unavailable(){
+        return new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Không đọc được Google Sheet");
     }
     String documentTitle(UUID workspace, CompanySheetSourceRules.Identity identity, String expectedTab) {
         return sheets.documentTitleForTab(workspace, identity.url(), identity.gid(), expectedTab);

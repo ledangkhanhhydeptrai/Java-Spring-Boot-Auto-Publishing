@@ -32,6 +32,12 @@ public final class TikTokDraftController {
         access.admin(workspaceId);
         return ApiResponse.success("OK",service.creatorInfo(workspaceId,accountId));
     }
+    @PostMapping(value="/media-preflight",consumes="multipart/form-data")
+    public ApiResponse<TikTokMediaValidator.Metadata> preflight(@PathVariable UUID workspaceId,
+        @RequestParam("file") MultipartFile file) {
+        access.admin(workspaceId);
+        return ApiResponse.success("OK",service.preflight(file));
+    }
     @PostMapping(value="/direct-posts",consumes="multipart/form-data")
     public ApiResponse<TikTokDraftService.Job> directPost(@PathVariable UUID workspaceId,
         @RequestParam UUID accountId,@RequestParam boolean consent,@RequestParam String expectedNickname,

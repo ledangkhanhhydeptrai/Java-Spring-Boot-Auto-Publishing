@@ -210,6 +210,19 @@ public class TikTokDraftService {
      * nor a UI timeout trigger another upload. A digest is unique for that account.
      */
 
+    public TikTokMediaValidator.Metadata preflight(MultipartFile file) {
+        settings.requireDirectPost();
+        return inspectDirectVideo(readVideo(file));
+    }
+
+    private static TikTokMediaValidator.Metadata inspectDirectVideo(byte[] bytes) {
+        try {
+            return TikTokMediaValidator.inspect(bytes);
+        } catch (IllegalArgumentException ex) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ex.getMessage());
+        }
+    }
+
     public Job upload(
             UUID ws,
             UUID account,
@@ -261,6 +274,8 @@ public class TikTokDraftService {
         }
 
         byte[] bytes = readVideo(file);
+        // Server-side revalidation before DB reservation or provider calls.
+        TikTokMediaValidator.Metadata metadata = direct ? inspectDirectVideo(bytes) : null;
         String name = safeName(file.getOriginalFilename());
         String digest = sha256(bytes);
 
@@ -338,6 +353,9 @@ public class TikTokDraftService {
                 validateVideoDuration(
                         bytes,
                         creator.maxVideoDurationSeconds());
+                if (metadata == null || metadata.durationSeconds() > creator.maxVideoDurationSeconds())
+                    throw new ApiException(HttpStatus.BAD_REQUEST,
+                            "Video vượt quá thời lượng TikTok cho phép: " + creator.maxVideoDurationSeconds() + " giây");
             }
 
             UUID job = UUID.randomUUID();

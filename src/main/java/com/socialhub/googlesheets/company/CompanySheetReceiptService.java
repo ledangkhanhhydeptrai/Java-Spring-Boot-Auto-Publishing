@@ -2,7 +2,6 @@ package com.socialhub.googlesheets.company;
 
 import com.socialhub.common.ApiException;
 import com.socialhub.security.AccessService;
-import com.socialhub.googlesheets.dto.GoogleSheetsDto;
 import com.socialhub.googlesheets.service.GoogleSheetsPreviewService;
 import com.socialhub.maintenance.MaintenanceGate;
 import org.springframework.http.HttpStatus;
@@ -19,9 +18,10 @@ public class CompanySheetReceiptService {
     private final AccessService access;
     private final CompanySheetSourceService sources;
     private final GoogleSheetsPreviewService sheets;
+    private final CompanySheetWritebackGoogle google;
     private final Semaphore slots=new Semaphore(2);
-    public CompanySheetReceiptService(JdbcTemplate db,AccessService access,CompanySheetSourceService sources,GoogleSheetsPreviewService sheets){
-        this.db=db;this.access=access;this.sources=sources;this.sheets=sheets;
+    public CompanySheetReceiptService(JdbcTemplate db,AccessService access,CompanySheetSourceService sources,GoogleSheetsPreviewService sheets,CompanySheetWritebackGoogle google){
+        this.db=db;this.access=access;this.sources=sources;this.sheets=sheets;this.google=google;
     }
     private record Job(UUID jobId,String fingerprint,String status,String platform,UUID accountWorkspace,
                        String externalId,String url,OffsetDateTime at,String groupId) {}
@@ -44,21 +44,17 @@ public class CompanySheetReceiptService {
             String tab=sheets.tabNameForGid(workspace,source.spreadsheetUrl(),source.gid());
             if(tab==null || tab.isBlank() || tab.length()>80 || tab.contains("'") || tab.contains("\\n") || tab.contains("\\r"))
                 throw new ApiException(HttpStatus.CONFLICT,"Tên tab không hợp lệ");
-            String prefix="'"+tab+"'!";
-            var header=sheets.preview(workspace,new GoogleSheetsDto.PreviewRequest(source.spreadsheetUrl(),prefix+"A1:Y1"));
-            if(!source.spreadsheetId().equals(header.spreadsheetId()) || header.rows().size()!=1 || header.rows().getFirst().rowNumber()!=1)
-                throw new ApiException(HttpStatus.CONFLICT,"Không xác minh được header");
-            try {CompanySheetRows.validateHeader(header.rows().getFirst().cells());}
-            catch(IllegalArgumentException e){throw new ApiException(HttpStatus.CONFLICT,"Header công ty đã thay đổi");}
-            var live=sheets.preview(workspace,new GoogleSheetsDto.PreviewRequest(source.spreadsheetUrl(),prefix+"A"+row+":Y"+row));
-            if(!source.spreadsheetId().equals(live.spreadsheetId()) || live.rows().size()!=1 || live.rows().getFirst().rowNumber()!=row
-                    || !tab.equals(sheets.tabNameForGid(workspace,source.spreadsheetUrl(),source.gid())))
+            CompanySheetWritebackGrid.Page live;
+            try {live=google.readPage(workspace,source.spreadsheetId(),Integer.parseInt(source.gid()),row,row);}
+            catch(InterruptedException e){Thread.currentThread().interrupt();return new Preview(sourceId,row,j.jobId(),"REVIEW_SOURCE",Map.of(),false);}
+            catch(java.io.IOException|IllegalArgumentException e){return new Preview(sourceId,row,j.jobId(),"REVIEW_SOURCE",Map.of(),false);}
+            if(live.rows().size()!=1||!tab.equals(sheets.tabNameForGid(workspace,source.spreadsheetUrl(),source.gid())))
                 return new Preview(sourceId,row,j.jobId(),"REVIEW_SOURCE",Map.of(),false);
             // Detect changed DB receipt while Google read was in flight. Preview is not write permission.
             if(!jobs.equals(jobs(workspace,sourceId,row,group))) return new Preview(sourceId,row,j.jobId(),"REVIEW_RECEIPT",Map.of(),false);
-            var plan=group?CompanySheetReceiptRules.planGroup(row,j.fingerprint(),live.rows().getFirst().cells(),j.groupId(),j.url(),j.at())
-                :CompanySheetReceiptRules.plan(j.platform(),row,j.fingerprint(),live.rows().getFirst().cells(),j.externalId(),j.url(),j.at());
-            return new Preview(sourceId,row,j.jobId(),plan.state().name(),plan.proposedCells(),false);
+            var plan=group?CompanySheetReceiptRules.planGroup(row,j.fingerprint(),live.rows().getFirst(),j.groupId(),j.url(),j.at())
+                :CompanySheetReceiptRules.plan(j.platform(),row,j.fingerprint(),live.rows().getFirst(),j.externalId(),j.url(),j.at());
+            return new Preview(sourceId,row,j.jobId(),plan.state().name(),live.layout().physicalCells(row,plan.proposedCells()),false);
         } finally {slots.release();}
     }
     private List<Job> jobs(UUID workspace,UUID source,int row,boolean group){

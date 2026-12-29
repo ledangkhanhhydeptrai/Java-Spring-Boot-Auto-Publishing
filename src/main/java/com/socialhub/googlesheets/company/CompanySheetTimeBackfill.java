@@ -75,11 +75,11 @@ final class CompanySheetTimeBackfill {
                 try{
                     var fresh=google.read(r.spreadsheet(),r.gid(),r.number(),token);
                     if(!fresh.equals(before) || !candidate(r,fresh)) return false;
-                    google.write(r.spreadsheet(),r.gid(),r.number(),Map.of("M"+r.number(),value),fresh.formulas(),token);
+                    google.write(r.workspace(),r.spreadsheet(),r.gid(),r.number(),Map.of("M"+r.number(),value),fresh,token);
                     var after=google.read(r.spreadsheet(),r.gid(),r.number(),token);
                     var expected=new ArrayList<>(fresh.row());
                     expected.set(12,value);
-                    return expected.equals(after.row()) && fresh.header().equals(after.header())
+                    return expected.equals(after.row()) && fresh.layout().equals(after.layout()) && fresh.header().equals(after.header())
                             && fresh.formulas().equals(after.formulas());
                 }catch(InterruptedException e){Thread.currentThread().interrupt();return false;}
                 catch(java.io.IOException e){return false;}

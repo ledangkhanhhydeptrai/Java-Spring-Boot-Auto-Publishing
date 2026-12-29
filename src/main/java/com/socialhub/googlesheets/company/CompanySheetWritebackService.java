@@ -200,10 +200,11 @@ public class CompanySheetWritebackService implements DisposableBean {
             if (plan.proposedCells().keySet().stream().anyMatch(key ->
                     grid.formulas().contains(key.charAt(0)-'A'))) return review(t,"RESULT_CELL_FORMULA");
             stage="WRITE_GRID";
-            google.write(t.spreadsheet(),t.gid(),t.row(),plan.proposedCells(),grid.formulas(),token);
+            google.write(t.workspace(),t.spreadsheet(),t.gid(),t.row(),plan.proposedCells(),grid,token);
             stage="VERIFY_GRID";
             var check=google.readReceipt(t.workspace(),t.spreadsheet(),t.gid(),t.row(),token);
             CompanySheetRows.validateHeader(check.header());
+            if(!check.layout().equals(grid.layout())) return review(t,"LAYOUT_CHANGED");
             if(check.timeMode()!=grid.timeMode()) return review(t,"TIME_MODE_CHANGED");
             var verified=plan(t,check);
             if(verified.state()==CompanySheetReceiptRules.State.WAIT_FORMULA_TIME) return save(t,"RETRY");

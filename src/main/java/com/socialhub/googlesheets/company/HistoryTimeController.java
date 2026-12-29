@@ -81,10 +81,10 @@ public class HistoryTimeController {
                     access.admin(w);
                     if(!target(scope,true).filter(checked.tab()::equals).isPresent())return status(row,"SCOPE");
                     try{
-                        google.write(checked.tab().spreadsheet(),checked.tab().gid(),row,Map.of("M"+row,checked.time()),fresh.formulas(),token);
+                        google.write(w,checked.tab().spreadsheet(),checked.tab().gid(),row,Map.of("M"+row,checked.time()),fresh,token);
                         Grid after=google.read(checked.tab().spreadsheet(),checked.tab().gid(),row,token);
                         var expected=new ArrayList<>(fresh.row());expected.set(12,checked.time());
-                        if(expected.equals(after.row()) && fresh.header().equals(after.header()) && after.formulas().equals(fresh.formulas()))
+                        if(expected.equals(after.row()) && fresh.layout().equals(after.layout()) && fresh.header().equals(after.header()) && after.formulas().equals(fresh.formulas()))
                             return new Result(row,"WRITTEN",checked.time(),null);
                     }catch(InterruptedException ex){Thread.currentThread().interrupt();}
                     catch(Exception ex){return status(row,"VERIFY");}

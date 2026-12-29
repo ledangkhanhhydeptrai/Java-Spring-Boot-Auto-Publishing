@@ -16,7 +16,7 @@ public class CompanySheetWritebackGridSmoke {
         check(read.path("dataFilters").size()==2);
         check(read.at("/dataFilters/0/gridRange/sheetId").asInt()==42);
         check(read.at("/dataFilters/1/gridRange/startRowIndex").asInt()==6);
-        check(read.at("/dataFilters/1/gridRange/endColumnIndex").asInt()==25);
+        check(read.at("/dataFilters/1/gridRange/endColumnIndex").isMissingNode());
         var header=mapper.createArrayNode();
         CompanySheetRows.HEADER.forEach(h->header.addObject().put("formattedValue",h));
         var data=mapper.createArrayNode();

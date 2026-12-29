@@ -149,7 +149,7 @@ public final class GoogleSheetsReadGuard {
         while (!stamps.isEmpty() && now - stamps.getFirst() >= WINDOW) stamps.removeFirst();
     }
 
-    static long retryAfterMillis(String value, Instant wallTime) {
+    public static long retryAfterMillis(String value, Instant wallTime) {
         if (value == null || value.isBlank()) return 0;
         try {
             if (value.matches("[0-9]{1,10}")) return Math.min(86_400L, Long.parseLong(value)) * 1000;
