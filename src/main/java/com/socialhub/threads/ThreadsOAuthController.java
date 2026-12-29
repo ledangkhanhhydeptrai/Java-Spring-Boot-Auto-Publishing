@@ -136,10 +136,10 @@ public class ThreadsOAuthController {
             if (targetFingerprint == null) return back("account_missing", workspaceId);
         } else {
             app = apps.forNewGrant(appKey).orElse(null);
-            // An ordinary connect keeps using the workspace's existing app.
-            // Explicit new-app selection must not fork existing local identities.
+            // Ordinary Connect defaults to the configured primary, not the issuer
+            // of whichever legacy row happens to be first. Explicit app selection
+            // remains available, but it can never override workspace issuer isolation.
             var rows = accounts.findByWorkspaceIdAndPlatform(workspaceId, "THREADS");
-            if (appKey == null && !rows.isEmpty()) app = apps.forAccount(rows.getFirst()).orElse(null);
             // Only an empty workspace's initial OAuth admission may choose a
             // backup app. Never reroute an existing account or retry a rejected callback.
             if (appKey == null && rows.isEmpty() && newOAuthFallbackEnabled && availability != null && app != null) {
@@ -179,6 +179,11 @@ public class ThreadsOAuthController {
         }
         var app = apps.byId(flow.appId()).orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown OAuth app"));
         if (!apps.mayUse(app.id())) return back("app_quarantined", flow.workspaceId());
+        // The workspace may have acquired a different issuer after start.
+        // Recheck before redirecting to Meta; never mint a new conflicting grant.
+        if (flow.reconnectAccountId() == null
+                && !apps.workspaceAllowsIssuers(accounts.findThreadsIssuers(flow.workspaceId()), app.id()))
+            return back("account_app_mismatch", flow.workspaceId());
         addStateCookie(response, state, 600);
         String url = UriComponentsBuilder.fromUriString("https://threads.net/oauth/authorize")
                 .queryParam("client_id", app.id()).queryParam("redirect_uri", redirectUri)
@@ -239,6 +244,11 @@ public class ThreadsOAuthController {
             if (target != null && !ThreadsReconnectIdentity.matches(target, flow.targetFingerprint()))
                 return back("reconnect_target_changed", workspaceId);
             if (!apps.mayUse(app.id())) return back("app_quarantined", workspaceId);
+            // Recheck before exchanging an authorization code. Storage also
+            // rechecks issuer compatibility under the existing workspace lock.
+            if (reconnectAccountId == null
+                    && !apps.workspaceAllowsIssuers(accounts.findThreadsIssuers(workspaceId), app.id()))
+                return back("account_app_mismatch", workspaceId);
             String appId = app.id(), appSecret = app.secret();
             String form = "client_id=" + enc(appId) + "&client_secret=" + enc(appSecret) + "&grant_type=authorization_code&redirect_uri=" + enc(redirectUri) + "&code=" + enc(code);
             HttpRequest exchange = HttpRequest.newBuilder(URI.create("https://graph.threads.net/oauth/access_token"))

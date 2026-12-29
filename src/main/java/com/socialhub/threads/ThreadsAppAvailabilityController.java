@@ -41,6 +41,27 @@ public class ThreadsAppAvailabilityController {
         }).toList();
     }
 
+    public record ConnectOption(String appKey, String appId, String decision, boolean canStartOAuth) {}
+    public record ConnectOptions(String defaultAppKey, int threadsAccountCount,
+                                 long unprovenIssuerCount, List<ConnectOption> apps) {}
+
+    /** Read-only new-connection options, not approval for migration or posting. */
+    @GetMapping("/connect-options")
+    public ConnectOptions connectOptions(@PathVariable UUID workspaceId) {
+        access.admin(workspaceId);
+        var rows=accounts.findByWorkspaceIdAndPlatform(workspaceId,"THREADS");
+        var options=List.of("primary","secondary").stream().map(key->{
+            var app=apps.forNewGrant(key).orElse(null);
+            if (app==null) return new ConnectOption(key,null,"APP_NOT_CONFIGURED",false);
+            if (apps.isQuarantined(app.id())) return new ConnectOption(key,app.id(),"APP_QUARANTINED",false);
+            if (!apps.workspaceAllows(rows,app.id()))
+                return new ConnectOption(key,app.id(),"WORKSPACE_ISSUER_CONFLICT",false);
+            return new ConnectOption(key,app.id(),"READY_FOR_OAUTH",true);
+        }).toList();
+        return new ConnectOptions("primary",rows.size(),
+                rows.stream().filter(a->a.threadsOauthAppId==null).count(),options);
+    }
+
     public record ReconnectPlan(UUID accountId, String displayName, String sourceAppId,
                                 boolean sourceIssuerProven, String targetAppId, String decision,
                                 String sourceGrantHealth, String grantOutcome,
