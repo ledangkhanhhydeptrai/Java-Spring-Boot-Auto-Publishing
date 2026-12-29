@@ -14,6 +14,9 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -34,10 +37,12 @@ class ThreadsReconnectTest {
     private final ObjectMapper json = new ObjectMapper();
     private final ThreadsAppRegistry apps = new ThreadsAppRegistry("123", "test-secret", "456", "other-secret", "123");
     private ThreadsOAuthController controller;
+    private final HttpClient http = mock(HttpClient.class);
 
     @BeforeEach
     void setup() {
-        controller = new ThreadsOAuthController(access, accounts, json, permission, storage, apps);
+        controller = new ThreadsOAuthController(access, accounts, json, permission, storage, apps, http);
+        lenient().when(http.followRedirects()).thenReturn(HttpClient.Redirect.NEVER);
         ReflectionTestUtils.setField(controller, "redirectUri", "https://example.test/api/threads/oauth/callback");
         ReflectionTestUtils.setField(controller, "stateSecret", "test-state-secret");
         ReflectionTestUtils.setField(controller, "tokenKey", "test-key");
@@ -112,11 +117,12 @@ class ThreadsReconnectTest {
         ReflectionTestUtils.setField(real, "tokenKey", Base64.getEncoder().encodeToString(new byte[32]));
         SocialAccount selected = account();
         when(accounts.findThreadsForReconnect(workspace, accountId)).thenReturn(Optional.of(selected));
-        assertFalse(real.reconnect(workspace, accountId, "123", "wrong-id", "name", "new-token", 3600, 1L));
-        assertFalse(real.reconnect(workspace, accountId, "456", "12345", "name", "new-token", 3600, 1L));
+        String fingerprint = ThreadsReconnectIdentity.fingerprint(selected);
+        assertFalse(real.reconnect(workspace, accountId, "123", "wrong-id", "name", "new-token", 3600, 1L, fingerprint));
+        assertFalse(real.reconnect(workspace, accountId, "456", "12345", "name", "new-token", 3600, 1L, fingerprint));
         assertEquals("old-token", selected.accessTokenEncrypted);
         verify(accounts, never()).save(any());
-        assertTrue(real.reconnect(workspace, accountId, "123", "12345", "name", "new-token", 3600, 1L));
+        assertTrue(real.reconnect(workspace, accountId, "123", "12345", "name", "new-token", 3600, 1L, fingerprint));
         assertEquals(accountId, selected.id);
         assertEquals("12345", selected.externalAccountId);
         assertEquals("CONNECTED", selected.status);
@@ -124,8 +130,11 @@ class ThreadsReconnectTest {
         assertEquals(java.time.Instant.ofEpochSecond(1), selected.threadsOauthGrantStartedAt.toInstant());
         assertTrue(selected.accessTokenEncrypted.startsWith("aesgcm:v1:"));
         verify(accounts).save(same(selected));
+        String currentToken = selected.accessTokenEncrypted;
+        assertFalse(real.reconnect(workspace, accountId, "123", "12345", "name", "late-token", 3600, 1L, fingerprint));
+        assertEquals(currentToken, selected.accessTokenEncrypted);
         when(accounts.findThreadsForReconnect(workspace, accountId)).thenReturn(Optional.empty());
-        assertFalse(real.reconnect(workspace, accountId, "123", "12345", "name", "token2", 3600, 1L));
+        assertFalse(real.reconnect(workspace, accountId, "123", "12345", "name", "token2", 3600, 1L, fingerprint));
         verify(accounts, times(1)).save(any());
     }
 
@@ -184,5 +193,107 @@ class ThreadsReconnectTest {
                 """);
         assertFalse(ThreadsReplyGrant.hasReplyGrant(missing,"test-app","12345"));
         assertEquals(ThreadsReplyGrant.Outcome.VERIFIED, ThreadsReplyGrant.classify(missing,"test-app","12345",false));
+    }
+
+    private MockHttpServletRequest request(String state) {
+        var request = new MockHttpServletRequest();
+        request.setCookies(new Cookie("threads_oauth_state", state));
+        return request;
+    }
+    @SuppressWarnings("unchecked")
+    private HttpResponse<String> response(int status, String body) {
+        HttpResponse<String> result = mock(HttpResponse.class);
+        when(result.statusCode()).thenReturn(status);
+        when(result.body()).thenReturn(body);
+        return result;
+    }
+    private static HttpResponse.BodyHandler<String> anyBodyHandler() {
+        return org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<String>>any();
+    }
+    private String callback(String state) {
+        return controller.callback("auth-code", state, null, request(state), new MockHttpServletResponse())
+                .getHeaders().getLocation().toString();
+    }
+
+    @Test void explicitlySelectingOtherAppDoesNotStartOAuthEvenWithSameUsernameOrId() throws Exception {
+        when(accounts.findByIdAndWorkspaceIdAndPlatform(accountId, workspace, "THREADS"))
+                .thenReturn(Optional.of(account()));
+        var result = controller.reconnectStart(workspace, accountId, "secondary");
+        assertTrue(result.getHeaders().getLocation().toString().contains("cross_app_identity_review_required"));
+        verifyNoInteractions(storage);
+        verify(http, never()).send(any(HttpRequest.class), anyBodyHandler());
+    }
+
+    @Test void changedGrantBeforeCallbackCannotOverwriteNewCredentials() throws Exception {
+        String state = state();
+        var replacement = account();
+        replacement.accessTokenEncrypted = "rotated";
+        when(accounts.findByIdAndWorkspaceIdAndPlatform(accountId, workspace, "THREADS"))
+                .thenReturn(Optional.of(replacement));
+        assertTrue(callback(state).contains("reconnect_target_changed"));
+        verify(http, never()).send(any(HttpRequest.class), anyBodyHandler());
+        verifyNoInteractions(storage);
+    }
+
+    @Test void missingOrDifferentExchangeSubjectNeverWrites() throws Exception {
+        String state = state();
+        doReturn(response(200, "{\"access_token\":\"fixture\",\"user_id\":\"99999\"}"))
+                .when(http).send(any(HttpRequest.class), anyBodyHandler());
+        assertTrue(callback(state).contains("account_mismatch"));
+        verify(http, times(1)).send(any(HttpRequest.class), anyBodyHandler());
+        verifyNoInteractions(storage);
+    }
+
+    @Test void providerRejectsLongExchangeNoFallbackOrCrossApp() throws Exception {
+        String state = state();
+        doReturn(
+                response(200, "{\"access_token\":\"short\",\"user_id\":\"12345\"}"),
+                response(400, "{\"error\":{\"code\":200}}")).when(http).send(any(HttpRequest.class), anyBodyHandler());
+        assertTrue(callback(state).contains("long_token_exchange_failed"));
+        verify(http, times(2)).send(any(HttpRequest.class), anyBodyHandler());
+        verifyNoInteractions(storage);
+    }
+
+    @Test void profileMustMatchExchangeBeforeGrantIsStored() throws Exception {
+        String state = state();
+        doReturn(
+                response(200, "{\"access_token\":\"short\",\"user_id\":\"12345\"}"),
+                response(200, "{\"access_token\":\"long\",\"expires_in\":3600}"),
+                response(200, "{\"id\":\"99999\",\"username\":\"same-name\"}")).when(http).send(any(HttpRequest.class), anyBodyHandler());
+        assertTrue(callback(state).contains("account_mismatch"));
+        verifyNoInteractions(storage);
+    }
+
+    @Test void freshSameAppExchangeProfileAndDebuggerMustAgree() throws Exception {
+        String state = state();
+        doReturn(
+                response(200, "{\"access_token\":\"short\",\"user_id\":\"12345\"}"),
+                response(200, "{\"access_token\":\"long\",\"expires_in\":3600}"),
+                response(200, "{\"id\":\"12345\",\"username\":\"new-name\"}"),
+                response(200, "{\"data\":{\"is_valid\":true,\"app_id\":\"123\",\"user_id\":\"12345\","
+                        + "\"scopes\":[\"threads_basic\",\"threads_content_publish\",\"threads_manage_replies\"]}}")).when(http).send(any(HttpRequest.class), anyBodyHandler());
+        when(storage.reconnect(eq(workspace), eq(accountId), eq("123"), eq("12345"), eq("new-name"), eq("long"),
+                eq(3600L), anyLong(), eq(ThreadsReconnectIdentity.fingerprint(account())))).thenReturn(true);
+        assertTrue(callback(state).contains("reauthorized"));
+        verify(storage).reconnect(eq(workspace), eq(accountId), eq("123"), eq("12345"), eq("new-name"), eq("long"),
+                eq(3600L), anyLong(), eq(ThreadsReconnectIdentity.fingerprint(account())));
+        verify(http, times(4)).send(any(HttpRequest.class), anyBodyHandler());
+    }
+
+    @Test void debuggerErrorDoesNotBecomeProofEvenWithValidLookingData() throws Exception {
+        var nested = json.readTree("""
+                {"data":{"is_valid":true,"app_id":"123","user_id":"12345",
+                "error":{"code":200},"scopes":["threads_basic","threads_content_publish","threads_manage_replies"]}}
+                """);
+        assertFalse(ThreadsReplyGrant.hasReplyGrant(nested,"123","12345"));
+    }
+
+    @Test void policyRejectionOn5xxMustNotRetryDebugger() throws Exception {
+        doReturn(response(503, "{\"error\":{\"code\":200,\"error_subcode\":5258006}}"))
+                .when(http).send(any(HttpRequest.class), anyBodyHandler());
+        var result = ThreadsReplyGrant.verify(http,json,"123","secret","12345","fixture",true);
+        assertEquals(ThreadsReplyGrant.Outcome.PROVIDER_REJECTED,result.outcome());
+        assertEquals(5258006,result.subcode());
+        verify(http,times(1)).send(any(HttpRequest.class),anyBodyHandler());
     }
 }

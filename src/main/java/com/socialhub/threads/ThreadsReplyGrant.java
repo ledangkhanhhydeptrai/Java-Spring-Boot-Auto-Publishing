@@ -55,8 +55,10 @@ final class ThreadsReplyGrant {
     static Outcome classify(JsonNode response, String appId, String externalId, boolean requireReply) {
         if (appId == null || appId.isBlank() || externalId == null || externalId.isBlank())
             return Outcome.CONFIG_MISSING;
-        if (response == null || !response.path("data").isObject()) return Outcome.UNEXPECTED_RESPONSE;
+        if (!ThreadsReconnectIdentity.successfulObject(response) || !response.path("data").isObject())
+            return Outcome.UNEXPECTED_RESPONSE;
         JsonNode data = response.path("data");
+        if (data.hasNonNull("error")) return Outcome.PROVIDER_REJECTED;
         JsonNode valid = data.path("is_valid");
         if (!valid.isBoolean()) return Outcome.UNEXPECTED_RESPONSE;
         if (!valid.booleanValue()) return Outcome.INVALID_TOKEN;
@@ -136,7 +138,11 @@ final class ThreadsReplyGrant {
         int code = error == null ? -1 : error.path("code").asInt(-1);
         int subcode = error == null ? -1 : error.path("error_subcode").asInt(-1);
         Outcome outcome;
-        if (status == 429 || code == 4 || code == 17 || code == 32 || code == 613)
+        // An explicit authorization/policy rejection must not become a retryable
+        // outage just because the HTTP status is 5xx.
+        if (code == 190 || code == 10 || code == 200 || subcode == 2207051)
+            outcome = Outcome.PROVIDER_REJECTED;
+        else if (status == 429 || code == 4 || code == 17 || code == 32 || code == 613)
             outcome = Outcome.RATE_LIMITED;
         else if (status == 408 || status >= 500 && status <= 599)
             outcome = Outcome.TEMPORARY_UNAVAILABLE;

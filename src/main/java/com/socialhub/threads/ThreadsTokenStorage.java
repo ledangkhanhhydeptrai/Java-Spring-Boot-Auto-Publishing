@@ -36,6 +36,7 @@ public class ThreadsTokenStorage {
         var workspace = workspaces.findForThreadsOAuth(workspaceId).orElseThrow();
         if (!apps.workspaceAllowsIssuers(accounts.findThreadsIssuers(workspaceId), appId)) return false;
         String issuingApp = privacy.beforeGrant(appId, externalId, flowIssuedAt);
+        if (!appId.equals(issuingApp)) return false;
         var existing = accounts.findThreadsForGrant(workspaceId, externalId);
         SocialAccount account;
         if (existing.isPresent()) {
@@ -53,10 +54,11 @@ public class ThreadsTokenStorage {
     /** Never create a row or change the issuer during reauthorization. */
     @Transactional(rollbackFor = Exception.class)
     public boolean reconnect(UUID workspaceId, UUID accountId, String appId, String externalId,
-                             String name, String token, long expiresIn, long flowIssuedAt) throws Exception {
+                             String name, String token, long expiresIn, long flowIssuedAt, String expectedFingerprint) throws Exception {
         String issuingApp = privacy.beforeGrant(appId, externalId, flowIssuedAt);
         SocialAccount account = accounts.findThreadsForReconnect(workspaceId, accountId).orElse(null);
-        if (!validTarget(account, appId, externalId, flowIssuedAt)) return false;
+        if (!appId.equals(issuingApp) || !validTarget(account, appId, externalId, flowIssuedAt)
+                || !ThreadsReconnectIdentity.matches(account, expectedFingerprint)) return false;
         update(account, issuingApp, name, token, expiresIn, flowIssuedAt);
         return true;
     }

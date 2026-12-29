@@ -164,4 +164,33 @@ class ThreadsAppAvailabilityTest {
         assertEquals(ThreadsAppAvailability.State.HEALTHY,ThreadsAppAvailability.classify(List.of(temporary,v(ThreadsReplyGrant.Outcome.VERIFIED,200,-1,-1))));
         assertEquals(ThreadsAppAvailability.State.NO_VERIFIED_GRANT,ThreadsAppAvailability.classify(List.of()));
     }
+
+    @Test void reconnectPlanIsReadOnlyAndNeverApprovesCrossAppMigration() {
+        enabled();
+        var old=account(null);
+        var primary=account("123");
+        health.recordProbe("456",sample(old),v(ThreadsReplyGrant.Outcome.PROVIDER_REJECTED,400,200,5258006));
+        var access=mock(com.socialhub.security.AccessService.class);
+        var accounts=mock(com.socialhub.socialaccount.repository.SocialAccountRepository.class);
+        UUID workspace=UUID.randomUUID();
+        when(accounts.findByWorkspaceIdAndPlatform(workspace,"THREADS")).thenReturn(List.of(old,primary));
+        var controller=new ThreadsAppAvailabilityController(access,accounts,apps,health);
+        var plans=controller.reconnectPlan(workspace,"primary");
+        assertEquals("CROSS_APP_IDENTITY_REVIEW_REQUIRED",plans.getFirst().decision());
+        assertEquals("456",plans.getFirst().sourceAppId());
+        assertFalse(plans.getFirst().sourceIssuerProven());
+        assertEquals("123",plans.getFirst().targetAppId());
+        assertEquals("PROVIDER_REJECTED",plans.getFirst().grantOutcome());
+        assertEquals(5258006,plans.getFirst().providerSubcode());
+        assertFalse(plans.getFirst().crossAppIdentityVerified());
+        assertFalse(plans.getFirst().automaticSwitchAllowed());
+        assertEquals("SAME_APP_REAUTHORIZATION",plans.getLast().decision());
+        assertFalse(plans.getLast().automaticSwitchAllowed());
+        verify(access).admin(workspace);
+        verify(accounts).findByWorkspaceIdAndPlatform(workspace,"THREADS");
+        verifyNoMoreInteractions(accounts);
+        verifyNoInteractions(db);
+        old.accessTokenEncrypted="replaced";
+        assertNull(health.grantDiagnostic(old));
+    }
 }

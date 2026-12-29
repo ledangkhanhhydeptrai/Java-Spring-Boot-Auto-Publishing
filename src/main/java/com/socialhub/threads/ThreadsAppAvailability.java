@@ -61,7 +61,8 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
                   OffsetDateTime grantStartedAt) {}
     // Never keep raw access tokens or ciphertext in the observation cache.
     record Grant(UUID id, String issuer, String appId, String subject, String digest,
-                 OffsetDateTime expiresAt, OffsetDateTime grantStartedAt, Observation observation) {
+                 OffsetDateTime expiresAt, OffsetDateTime grantStartedAt, Observation observation,
+                 ThreadsReplyGrant.Verification verification) {
         boolean matches(Sample s) {
             return Objects.equals(id,s.id()) && Objects.equals(issuer,s.issuer())
                     && Objects.equals(subject,s.subject()) && Objects.equals(digest,digest(s.encrypted()))
@@ -233,7 +234,7 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
         if(old!=null && old.appId().equals(appId) && old.matches(sample)
                 && old.observation().state()==State.CHECK_REQUIRED) return;
         var previous=grants.put(sample.id(),new Grant(sample.id(),sample.issuer(),appId,sample.subject(),
-                digest(sample.encrypted()),sample.expiresAt(),sample.grantStartedAt(),new Observation(state,clock.instant())));
+                digest(sample.encrypted()),sample.expiresAt(),sample.grantStartedAt(),new Observation(state,clock.instant()),result));
         if(previous==null || previous.observation().state()!=state)
             log.info("[THREADS APP HEALTH] appId={} accountId={} state={} http={} code={} subcode={}",
                     appId,sample.id(),state,result.http(),result.code(),result.subcode());
@@ -288,6 +289,17 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
             return new Observation(State.UNKNOWN,null);
         return fresh(g.observation());
     }
+    /** Read-only, sanitized evidence for the current exact credential only. */
+    ThreadsReplyGrant.Verification grantDiagnostic(SocialAccount account) {
+        if (!enabled || account == null || account.id == null) return null;
+        var app = apps.forAccount(account).orElse(null);
+        var g = grants.get(account.id);
+        if (app == null || g == null || !g.appId().equals(app.id())
+                || !g.matches(new Sample(account.id, account.threadsOauthAppId, account.externalAccountId,
+                    account.accessTokenEncrypted, account.tokenExpiresAt, account.threadsOauthGrantStartedAt))) return null;
+        return g.verification();
+    }
+
     boolean allows(SocialAccount account) {
         var state=grantStatus(account).state();
         return state==State.DISABLED || (state==State.HEALTHY && status(account.threadsOauthAppId).state()==State.HEALTHY);

@@ -34,9 +34,19 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/threads/oauth")
 public class ThreadsOAuthController {
+    @org.springframework.beans.factory.annotation.Autowired
     public ThreadsOAuthController(AccessService access, SocialAccountRepository accounts,
                                   ObjectMapper json, ThreadsOAuthPermission permission,
                                   ThreadsTokenStorage storage, ThreadsAppRegistry apps) {
+        this(access, accounts, json, permission, storage, apps,
+                HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(10))
+                        .followRedirects(HttpClient.Redirect.NEVER).build());
+    }
+
+    ThreadsOAuthController(AccessService access, SocialAccountRepository accounts,
+                           ObjectMapper json, ThreadsOAuthPermission permission,
+                           ThreadsTokenStorage storage, ThreadsAppRegistry apps, HttpClient http) {
+        this.http = http;
         this.access = access;
         this.accounts = accounts;
         this.json = json;
@@ -51,7 +61,7 @@ public class ThreadsOAuthController {
     private final SocialAccountRepository accounts;
     private final ObjectMapper json;
     private final SecureRandom random = new SecureRandom();
-    private final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
+    private final HttpClient http;
 
     @Value("${app.threads.long-text.reply-scope-enabled:false}")
     private boolean replyScopeEnabled;
@@ -74,19 +84,36 @@ public class ThreadsOAuthController {
 
     @GetMapping("/reconnect/start")
     public ResponseEntity<Void> reconnectStart(@RequestParam UUID workspaceId,
-                                               @RequestParam UUID reconnectAccountId) {
-        return startFlow(workspaceId, reconnectAccountId, null);
+                                               @RequestParam UUID reconnectAccountId,
+                                               @RequestParam(required = false) String appKey) {
+        return startFlow(workspaceId, reconnectAccountId, appKey);
+    }
+
+    // Preserve direct Java callers; only the annotated method is an HTTP endpoint.
+    public ResponseEntity<Void> reconnectStart(UUID workspaceId, UUID reconnectAccountId) {
+        return reconnectStart(workspaceId, reconnectAccountId, null);
     }
 
     private ResponseEntity<Void> startFlow(UUID workspaceId, UUID reconnectAccountId, String appKey) {
         access.admin(workspaceId);
         checkConfig();
         ThreadsAppRegistry.App app;
+        String targetFingerprint = "";
         if (reconnectAccountId != null) {
             if (!replyScopeEnabled) return back("reply_scope_disabled", workspaceId);
             var target = accounts.findByIdAndWorkspaceIdAndPlatform(reconnectAccountId, workspaceId, "THREADS").orElse(null);
             if (target == null) return back("account_missing", workspaceId);
             app = apps.forAccount(target).orElse(null);
+            if (appKey != null) {
+                var requested = apps.forNewGrant(appKey).orElse(null);
+                if (requested == null) return back("account_app_unavailable", workspaceId);
+                // App-scoped IDs are not evidence of cross-app identity. Never initiate
+                // a replacement grant to escape a source app's restriction.
+                if (app == null || !app.id().equals(requested.id()))
+                    return back("cross_app_identity_review_required", workspaceId);
+            }
+            targetFingerprint = ThreadsReconnectIdentity.fingerprint(target);
+            if (targetFingerprint == null) return back("account_missing", workspaceId);
         } else {
             app = apps.forNewGrant(appKey).orElse(null);
             // An ordinary connect keeps using the workspace's existing app.
@@ -99,7 +126,7 @@ public class ThreadsOAuthController {
         if (app == null) return back("account_app_unavailable", workspaceId);
         String nonce = randomString(32);
         String payload = workspaceId + ":" + access.userId() + ":" + Instant.now().getEpochSecond() + ":" + nonce
-                + ":" + app.id() + ":" + (reconnectAccountId == null ? "" : reconnectAccountId);
+                + ":" + app.id() + ":" + targetFingerprint + ":" + (reconnectAccountId == null ? "" : reconnectAccountId);
         String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(payload.getBytes(StandardCharsets.UTF_8));
         String state = encoded + "." + sign(encoded);
         String bridge = URI.create(redirectUri).resolve("/api/threads/oauth/bridge").toString();
@@ -113,6 +140,14 @@ public class ThreadsOAuthController {
         if (flow == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid OAuth state");
         if (flow.reconnectAccountId() != null && !replyScopeEnabled)
             return back("reply_scope_disabled", flow.workspaceId());
+        if (!permission.canAdmin(flow.workspaceId(), flow.userId())) return back("access_denied");
+        if (flow.reconnectAccountId() != null) {
+            var target = accounts.findByIdAndWorkspaceIdAndPlatform(flow.reconnectAccountId(), flow.workspaceId(), "THREADS").orElse(null);
+            if (target == null) return back("account_missing", flow.workspaceId());
+            if (!apps.matches(target, flow.appId())) return back("account_app_mismatch", flow.workspaceId());
+            if (!ThreadsReconnectIdentity.matches(target, flow.targetFingerprint()))
+                return back("reconnect_target_changed", flow.workspaceId());
+        }
         var app = apps.byId(flow.appId()).orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown OAuth app"));
         addStateCookie(response, state, 600);
         String url = UriComponentsBuilder.fromUriString("https://threads.net/oauth/authorize")
@@ -123,7 +158,7 @@ public class ThreadsOAuthController {
         return ResponseEntity.status(HttpStatus.FOUND).location(URI.create(url)).build();
     }
 
-    private record OAuthState(UUID workspaceId, UUID userId, UUID reconnectAccountId, long issuedAt, String appId) {}
+    private record OAuthState(UUID workspaceId, UUID userId, UUID reconnectAccountId, long issuedAt, String appId, String targetFingerprint) {}
 
     private OAuthState readState(String state) {
         try {
@@ -131,12 +166,14 @@ public class ThreadsOAuthController {
             if (parts.length != 2 || !MessageDigest.isEqual(sign(parts[0]).getBytes(StandardCharsets.UTF_8), parts[1].getBytes(StandardCharsets.UTF_8)))
                 return null;
             String[] values = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8).split(":", -1);
-            if (values.length != 6 || values[3].isBlank() || apps.byId(values[4]).isEmpty()) return null;
+            if (values.length != 7 || values[3].isBlank() || apps.byId(values[4]).isEmpty()) return null;
             long issued = Long.parseLong(values[2]);
             long now = Instant.now().getEpochSecond();
             if (issued < now - STATE_TTL_SECONDS || issued > now + STATE_TTL_SECONDS) return null;
+            UUID target = values[6].isEmpty() ? null : UUID.fromString(values[6]);
+            if (target == null ? !values[5].isEmpty() : !values[5].matches("[a-f0-9]{64}")) return null;
             return new OAuthState(UUID.fromString(values[0]), UUID.fromString(values[1]),
-                    values[5].isEmpty() ? null : UUID.fromString(values[5]), issued, values[4]);
+                    target, issued, values[4], values[5]);
         } catch (Exception e) {
             return null;
         }
@@ -169,30 +206,40 @@ public class ThreadsOAuthController {
             var app = apps.byId(flow.appId()).orElse(null);
             if (app == null || target != null && !apps.matches(target, app.id()))
                 return back("account_app_mismatch", workspaceId);
+            if (target != null && !ThreadsReconnectIdentity.matches(target, flow.targetFingerprint()))
+                return back("reconnect_target_changed", workspaceId);
             String appId = app.id(), appSecret = app.secret();
             String form = "client_id=" + enc(appId) + "&client_secret=" + enc(appSecret) + "&grant_type=authorization_code&redirect_uri=" + enc(redirectUri) + "&code=" + enc(code);
             HttpRequest exchange = HttpRequest.newBuilder(URI.create("https://graph.threads.net/oauth/access_token"))
                     .header("Content-Type", "application/x-www-form-urlencoded")
+                    .timeout(java.time.Duration.ofSeconds(20))
                     .POST(HttpRequest.BodyPublishers.ofString(form)).build();
             HttpResponse<String> result = http.send(exchange, HttpResponse.BodyHandlers.ofString());
             if (result.statusCode() / 100 != 2) return back("token_exchange_failed", workspaceId);
             JsonNode token = json.readTree(result.body());
-            String accessToken = token.path("access_token").asText("");
-            if (accessToken.isBlank()) return back("token_missing", workspaceId);
-            long expiresIn = token.path("expires_in").asLong(3600);
-            // Exchange short-lived token for a long-lived token when supported.
+            String accessToken = ThreadsReconnectIdentity.token(token);
+            String exchangeSubject = ThreadsReconnectIdentity.subject(token, "user_id");
+            long expiresIn = ThreadsReconnectIdentity.lifetime(token, 3600);
+            if (accessToken == null) return back("token_missing", workspaceId);
+            if (exchangeSubject == null) return back("token_subject_missing", workspaceId);
+            if (expiresIn <= 0) return back("reply_token_invalid", workspaceId);
+            if (target != null && !exchangeSubject.equals(target.externalAccountId))
+                return back("account_mismatch", workspaceId);
+            // Exchange only under this app. Do not fall back after an explicit provider rejection.
             String longUrl = UriComponentsBuilder.fromUriString("https://graph.threads.net/access_token")
                     .queryParam("grant_type", "th_exchange_token")
                     .queryParam("client_secret", appSecret)
                     .queryParam("access_token", accessToken).build().encode().toUriString();
-            HttpResponse<String> longer = http.send(HttpRequest.newBuilder(URI.create(longUrl)).GET().build(), HttpResponse.BodyHandlers.ofString());
-            if (longer.statusCode() / 100 == 2) {
-                JsonNode longJson = json.readTree(longer.body());
-                if (!longJson.path("access_token").asText("").isBlank()) {
-                    accessToken = longJson.path("access_token").asText();
-                    expiresIn = longJson.path("expires_in").asLong(5184000);
-                }
-            }
+            HttpResponse<String> longer = http.send(HttpRequest.newBuilder(URI.create(longUrl)).timeout(java.time.Duration.ofSeconds(20)).GET().build(), HttpResponse.BodyHandlers.ofString());
+            if (longer.statusCode() / 100 != 2) return back("long_token_exchange_failed", workspaceId);
+            JsonNode longJson = json.readTree(longer.body());
+            String longToken = ThreadsReconnectIdentity.token(longJson);
+            long expiresLong = ThreadsReconnectIdentity.lifetime(longJson, -1);
+            if (longToken == null || expiresLong <= 0) return back("reply_token_invalid", workspaceId);
+            if (longJson.has("user_id") && !exchangeSubject.equals(ThreadsReconnectIdentity.subject(longJson, "user_id")))
+                return back("account_mismatch", workspaceId);
+            accessToken = longToken;
+            expiresIn = expiresLong;
             String meUrl = "https://graph.threads.net/v1.0/me"
                     + "?fields=id,username"
                     + "&access_token=" + enc(accessToken);
@@ -230,9 +277,10 @@ public class ThreadsOAuthController {
                 return back("profile_failed", workspaceId);
             }
             JsonNode me = json.readTree(profile.body());
-            String externalId = me.path("id").asText("");
-            if (externalId.isBlank()) return back("profile_missing_id", workspaceId);
-            String name = me.path("username").asText(externalId);
+            String externalId = ThreadsReconnectIdentity.subject(me, "id");
+            if (externalId == null) return back("profile_missing_id", workspaceId);
+            if (!exchangeSubject.equals(externalId)) return back("account_mismatch", workspaceId);
+            String name = me.path("username").isTextual() ? me.path("username").textValue() : externalId;
             if (reconnectAccountId != null) {
                 if (!externalId.equals(target.externalAccountId)) return back("account_mismatch", workspaceId);
                 if (expiresIn <= 0) return back("reply_token_invalid", workspaceId);
@@ -244,7 +292,7 @@ public class ThreadsOAuthController {
                     return back(grant.outcome().redirect, workspaceId);
                 }
                 if (!permission.canAdmin(workspaceId, flow.userId())) return back("access_denied");
-                if (!storage.reconnect(workspaceId, reconnectAccountId, appId, externalId, name, accessToken, expiresIn, flow.issuedAt()))
+                if (!storage.reconnect(workspaceId, reconnectAccountId, appId, externalId, name, accessToken, expiresIn, flow.issuedAt(), flow.targetFingerprint()))
                     return back("account_mismatch", workspaceId);
                 return back("reauthorized", workspaceId);
             }
