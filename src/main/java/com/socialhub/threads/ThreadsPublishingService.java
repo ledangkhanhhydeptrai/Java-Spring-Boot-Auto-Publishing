@@ -173,7 +173,7 @@ public class ThreadsPublishingService {
     }
 
     private record Claim(UUID jobId, int attempt, UUID accountId, String text, String topic,
-                         CompanyThreadsLongText.Part part) {
+                         CompanyThreadsLongText.Part part, ThreadsAppAvailability.ClaimGate appGate) {
     }
 
     public record MediaItem(UUID id, String publicUrl, String sourceType) {
@@ -786,7 +786,7 @@ public class ThreadsPublishingService {
             } else {
                 sql = sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs cd WHERE cd.job_id=j.id)");
             }
-            var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4), rs.getString(5), null), args);
+            var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4), rs.getString(5), null, appGate), args);
             if (rows.isEmpty()) return null;
             Claim c = rows.getFirst();
             var admission = PublishingClaimGuard.check(db, c.jobId());
@@ -797,7 +797,7 @@ public class ThreadsPublishingService {
             if (company != null) company.checkLocalClaim(c.jobId());
             db.update("INSERT INTO publishing_attempts (publishing_job_id,attempt_number,status) VALUES (?,?,'PROCESSING')", c.jobId(), c.attempt());
             var part = company == null ? null : CompanyThreadsLongText.claim(db, c.jobId(), c.attempt(), c.text());
-            return new Claim(c.jobId(), c.attempt(), c.accountId(), c.text(), c.topic(), part);
+            return new Claim(c.jobId(), c.attempt(), c.accountId(), c.text(), c.topic(), part, c.appGate());
         });
         if (claim == null)
             throw new ApiException(HttpStatus.CONFLICT, dependency == null ? "Job must be PENDING, eligible, due now, approved, and contain images or one video" : "Job or approved sheet snapshot is no longer eligible");
@@ -812,6 +812,8 @@ public class ThreadsPublishingService {
                 throw new IllegalArgumentException("Threads text must contain 1-500 characters unless a Company Sheet media post");
             SocialAccount account = accounts.findById(claim.accountId()).orElseThrow();
             attemptedAccount = account;
+            // Credentials may have changed after the locked claim. Never send an unverified grant.
+            if (!claim.appGate().matches(account)) throw new IllegalStateException(ThreadsAppAvailability.HOLD);
             HttpClient http = routes.forAccount(claim.accountId());
             if (account.tokenExpiresAt == null || !account.tokenExpiresAt.isAfter(OffsetDateTime.now()))
                 throw new IllegalStateException("Threads token expired; reconnect account");

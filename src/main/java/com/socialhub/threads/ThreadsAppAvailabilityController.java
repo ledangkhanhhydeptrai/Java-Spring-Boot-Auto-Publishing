@@ -21,14 +21,17 @@ public class ThreadsAppAvailabilityController {
         this.access=access; this.accounts=accounts; this.apps=apps; this.availability=availability;
     }
     public record Account(UUID accountId, String displayName, String appId, boolean provenIssuer,
-                          String appHealth, Instant checkedAt) {}
+                          String appHealth, Instant checkedAt, String grantHealth, Instant grantCheckedAt,
+                          boolean appHealthGateOpen, boolean workerRunning, Instant workerLastCycleAt) {}
     @GetMapping
     public List<Account> snapshot(@PathVariable UUID workspaceId) {
         access.admin(workspaceId);
         return accounts.findByWorkspaceIdAndPlatform(workspaceId,"THREADS").stream().map(a->{
             var observation=availability.status(a.threadsOauthAppId);
+            var grant=availability.grantStatus(a);
             return new Account(a.id,a.displayName,apps.forAccount(a).map(ThreadsAppRegistry.App::id).orElse(null),
-                    a.threadsOauthAppId!=null,observation.state().name(),observation.checkedAt());
+                    a.threadsOauthAppId!=null,observation.state().name(),observation.checkedAt(),
+                    grant.state().name(),grant.checkedAt(),availability.allows(a),availability.isRunning(),availability.lastCycleAt());
         }).toList();
     }
 }

@@ -16,6 +16,9 @@ import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -31,14 +34,51 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
     enum State { DISABLED, UNKNOWN, HEALTHY, TECHNICAL_UNAVAILABLE, RATE_LIMITED, CHECK_REQUIRED, NO_VERIFIED_GRANT, STALE }
     record Observation(State state, Instant checkedAt) {}
     /** SQL fragment only uses fixed syntax; all issuer IDs are bound parameters. */
-    record ClaimGate(String sql, Object[] args) {}
+    record ClaimGate(String sql, Object[] args, Map<UUID,Grant> admissions) {
+        boolean matches(SocialAccount account) {
+            if(sql.isEmpty()) return true;
+            var grant=admissions.get(account.id);
+            return grant!=null && "THREADS".equals(account.platform) && "CONNECTED".equals(account.status)
+                    && grant.matches(new Sample(account.id,account.threadsOauthAppId,account.externalAccountId,
+                        account.accessTokenEncrypted,account.tokenExpiresAt,account.threadsOauthGrantStartedAt));
+        }
+    }
     private final ThreadsAppRegistry apps;
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final ThreadsEgressRoutes routes;
     private final Clock clock;
     private final Map<String, Observation> observations = new ConcurrentHashMap<>();
+    private final Map<UUID, Grant> grants = new ConcurrentHashMap<>();
+    private final Map<String, Instant> rateHolds = new ConcurrentHashMap<>();
     private volatile ScheduledExecutorService executor;
+    private volatile Instant lastCycleAt;
+    private boolean maintenancePaused;
+    private static final long POLL_MS = 15000;
+    private static final int BATCH_PER_APP = 2;
+    private static final long RATE_HOLD_SECONDS = 900;
+    record Sample(UUID id, String issuer, String subject, String encrypted, OffsetDateTime expiresAt,
+                  OffsetDateTime grantStartedAt) {}
+    // Never keep raw access tokens or ciphertext in the observation cache.
+    record Grant(UUID id, String issuer, String appId, String subject, String digest,
+                 OffsetDateTime expiresAt, OffsetDateTime grantStartedAt, Observation observation) {
+        boolean matches(Sample s) {
+            return Objects.equals(id,s.id()) && Objects.equals(issuer,s.issuer())
+                    && Objects.equals(subject,s.subject()) && Objects.equals(digest,digest(s.encrypted()))
+                    && sameInstant(expiresAt,s.expiresAt()) && sameInstant(grantStartedAt,s.grantStartedAt());
+        }
+        private static String digest(String value) { return ThreadsAppAvailability.digest(value); }
+    }
+
+    private static boolean sameInstant(OffsetDateTime a, OffsetDateTime b) {
+        return a==null ? b==null : b!=null && a.toInstant().equals(b.toInstant());
+    }
+    private static String digest(String encrypted) {
+        if(encrypted==null) return null;
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                .digest(encrypted.getBytes(StandardCharsets.UTF_8))); }
+        catch(java.security.NoSuchAlgorithmException e) { throw new IllegalStateException("SHA-256 unavailable",e); }
+    }
 
     @Value("${app.threads.app-health.enabled:false}") private boolean enabled;
     @Value("${app.threads.app-health.interval-ms:300000}") private long intervalMs = 300000;
@@ -53,79 +93,150 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
         this.apps=apps; this.db=db; this.json=json; this.routes=routes; this.clock=clock;
     }
 
+    // Both the probe and atomic claim recheck the privacy and health exclusions.
+    static final String HEALTH_GUARD = """
+          AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
+              AND (h.state IN ('AUTH_INVALID','ACCESS_DENIED') OR h.provider_subcode='2207051'))
+        """;
+    private static String privacyGuard(String appExpression) {
+        return """
+          AND NOT EXISTS(SELECT 1 FROM threads_privacy_requests r
+              WHERE r.app_id=%s AND r.external_user_id=a.external_account_id
+              AND (r.event_kind='DATA_DELETION' OR (r.event_kind='DEAUTHORIZE'
+                   AND (a.threads_oauth_grant_started_at IS NULL OR r.issued_at>=a.threads_oauth_grant_started_at))))
+        """.formatted(appExpression);
+    }
     static final String SAMPLE_SQL = """
-        SELECT a.id,a.external_account_id,a.access_token_encrypted
+        SELECT a.id,a.threads_oauth_app_id,a.external_account_id,a.access_token_encrypted,
+               a.token_expires_at,a.threads_oauth_grant_started_at
         FROM social_accounts a
-        WHERE a.platform='THREADS' AND a.threads_oauth_app_id=?
+        WHERE a.platform='THREADS' AND (a.threads_oauth_app_id=? OR (a.threads_oauth_app_id IS NULL AND ?))
           AND a.status='CONNECTED' AND a.token_expires_at>now()
           AND a.external_account_id ~ '^[0-9]+$'
           AND nullif(btrim(a.access_token_encrypted),'') IS NOT NULL
-          AND NOT EXISTS(SELECT 1 FROM threads_account_health_alerts h WHERE h.account_id=a.id
-              AND (h.state IN ('AUTH_INVALID','ACCESS_DENIED') OR h.provider_subcode='2207051'))
-          AND NOT EXISTS(SELECT 1 FROM threads_privacy_requests r
-              WHERE r.app_id=a.threads_oauth_app_id AND r.external_user_id=a.external_account_id
-              AND (r.event_kind='DATA_DELETION' OR
-                   (r.event_kind='DEAUTHORIZE' AND r.issued_at>=a.threads_oauth_grant_started_at)))
-        ORDER BY a.last_connected_at DESC NULLS LAST,a.id LIMIT 2
-        """;
-
-    private static final class Sample {
-        final UUID id; final String externalId, encrypted;
-        Sample(UUID id, String externalId, String encrypted) {
-            this.id=id; this.externalId=externalId; this.encrypted=encrypted;
-        }
-    }
+        """ + HEALTH_GUARD + privacyGuard("?") + " ORDER BY a.id";
 
     private long interval() { return Math.max(60000, Math.min(intervalMs, 900000)); }
+    @Override public boolean isAutoStartup() { return true; }
     @Override public synchronized void start() {
         if (!enabled || isRunning()) return;
         executor=Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t=new Thread(r,"threads-app-health"); t.setDaemon(true); return t;
         });
-        executor.scheduleWithFixedDelay(this::tick, 1000, interval(), TimeUnit.MILLISECONDS);
+        // Maintenance may cover the initial startup. Poll promptly after release,
+        // but do not probe each grant more frequently than the configured interval.
+        executor.scheduleWithFixedDelay(this::tick, 1000, POLL_MS, TimeUnit.MILLISECONDS);
+        log.info("[THREADS APP HEALTH] worker started pollMs={} grantIntervalMs={} apps={}",POLL_MS,interval(),apps.configured().size());
     }
     @Override public synchronized void stop() {
         if (executor != null) { executor.shutdownNow(); executor=null; }
-        observations.clear();
+        observations.clear(); grants.clear(); rateHolds.clear(); lastCycleAt=null;
     }
     @Override public boolean isRunning() {
         var e=executor; return e!=null && !e.isShutdown();
     }
-    private void tick() {
+    Instant lastCycleAt() { return lastCycleAt; }
+
+    void tick() {
         try (var lease=MaintenanceGate.tryEnter()) {
-            if (lease==null) return;
+            if (lease==null) {
+                if(!maintenancePaused) log.info("[THREADS APP HEALTH] paused for maintenance");
+                maintenancePaused=true;
+                return;
+            }
+            if(maintenancePaused) log.info("[THREADS APP HEALTH] resumed after maintenance");
+            maintenancePaused=false;
             for (var app:apps.configured()) {
                 if (Thread.currentThread().isInterrupted()) return;
-                var last=observations.get(app.id());
-                if(last!=null && last.state()==State.RATE_LIMITED
-                        && last.checkedAt().plusSeconds(900).isAfter(clock.instant())) continue;
-                try { observe(app.id(), probe(app)); }
+                if(rateHeld(app.id())) continue;
+                try { probe(app); }
                 catch (RuntimeException e) {
+                    clearAppGrants(app.id());
                     observe(app.id(), State.CHECK_REQUIRED);
                     log.warn("[THREADS APP HEALTH] probe failed appId={} type={}",app.id(),e.getClass().getSimpleName());
                 }
             }
+            lastCycleAt=clock.instant();
         } catch (RuntimeException e) {
+            grants.clear();
             log.warn("[THREADS APP HEALTH] cycle failed type={}",e.getClass().getSimpleName());
         }
     }
-    private State probe(ThreadsAppRegistry.App app) {
-        var samples=db.query(SAMPLE_SQL,(rs,n)->new Sample(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3)),app.id());
-        if (samples.isEmpty()) return State.NO_VERIFIED_GRANT;
-        var results=new ArrayList<ThreadsReplyGrant.Verification>();
-        for(var sample:samples) {
-            if(Thread.currentThread().isInterrupted()) return State.CHECK_REQUIRED;
+    private boolean rateHeld(String appId) {
+        Instant until=rateHolds.get(appId);
+        return until!=null && until.isAfter(clock.instant());
+    }
+    private void clearAppGrants(String appId) {
+        grants.entrySet().removeIf(e->e.getValue().appId().equals(appId)
+                && e.getValue().observation().state()!=State.CHECK_REQUIRED);
+    }
+    void probe(ThreadsAppRegistry.App app) {
+        if(rateHeld(app.id())) return;
+        var samples=db.query(SAMPLE_SQL,(rs,n)->new Sample(rs.getObject(1,UUID.class),rs.getString(2),
+                rs.getString(3),rs.getString(4),rs.getObject(5,OffsetDateTime.class),
+                rs.getObject(6,OffsetDateTime.class)),app.id(),app.id().equals(apps.legacyId()),app.id());
+        var current=new HashMap<UUID,Sample>();
+        for(var sample:samples) current.put(sample.id(),sample);
+        grants.entrySet().removeIf(e->{
+            var g=e.getValue();
+            var sample=current.get(e.getKey());
+            return g.appId().equals(app.id()) && (sample==null || !g.matches(sample));
+        });
+        // Oldest observation first; never starve older grants behind a healthy sample.
+        var due=samples.stream().filter(s->{
+            var g=grants.get(s.id());
+            return g==null || !g.matches(s) || (g.observation().state()!=State.CHECK_REQUIRED
+                    && !g.observation().checkedAt().plusMillis(interval()).isAfter(clock.instant()));
+        }).sorted(Comparator.<Sample,Instant>comparing(s->{
+            var g=grants.get(s.id());
+            return g==null || !g.matches(s) ? Instant.MIN : g.observation().checkedAt();
+        }).thenComparing(Sample::id)).limit(BATCH_PER_APP).toList();
+        for(var sample:due) {
+            if(Thread.currentThread().isInterrupted()) return;
+            ThreadsReplyGrant.Verification result;
             try {
-                var result=ThreadsReplyGrant.verify(routes.forAccount(sample.id),json,app.id(),app.secret(),
-                        sample.externalId,decrypt(sample.encrypted),false,false);
-                results.add(result);
-                if(result.verified() || result.outcome()==ThreadsReplyGrant.Outcome.RATE_LIMITED) break;
+                result=ThreadsReplyGrant.verify(routes.forAccount(sample.id()),json,app.id(),app.secret(),
+                        sample.subject(),decrypt(sample.encrypted()),false,false);
             } catch(Exception e) {
                 if(e instanceof InterruptedException) Thread.currentThread().interrupt();
-                results.add(new ThreadsReplyGrant.Verification(ThreadsReplyGrant.Outcome.UNEXPECTED_RESPONSE,-1,-1,-1));
+                result=new ThreadsReplyGrant.Verification(ThreadsReplyGrant.Outcome.UNEXPECTED_RESPONSE,-1,-1,-1);
             }
+            if(Thread.currentThread().isInterrupted()) return;
+            recordProbe(app.id(),sample,result);
+            if(rateHeld(app.id())) return;
         }
-        return classify(results);
+        State overall=State.NO_VERIFIED_GRANT;
+        for(var sample:samples) {
+            var g=grants.get(sample.id());
+            if(g==null || !g.matches(sample)) continue;
+            var state=fresh(g.observation()).state();
+            if(state==State.HEALTHY) { overall=state; break; }
+            if(overall==State.NO_VERIFIED_GRANT || state==State.CHECK_REQUIRED) overall=state;
+        }
+        observe(app.id(),overall);
+    }
+
+    // A successful authenticated probe applies only to the exact grant sampled.
+    void recordProbe(String appId, Sample sample, ThreadsReplyGrant.Verification result) {
+        if(apps.forIssuer(sample.issuer()).filter(a->a.id().equals(appId)).isEmpty()) return;
+        State state=classify(List.of(result));
+        if(result.outcome()==ThreadsReplyGrant.Outcome.RATE_LIMITED) {
+            rateHolds.put(appId,clock.instant().plusSeconds(RATE_HOLD_SECONDS));
+            clearAppGrants(appId);
+            observe(appId,State.RATE_LIMITED);
+            return;
+        }
+        if(rateHeld(appId)) return;
+        var old=grants.get(sample.id());
+        // A successful debugger response alone does not prove that a policy/auth
+        // rejection was lifted. Hold the same grant until its credentials change.
+        if(old!=null && old.appId().equals(appId) && old.matches(sample)
+                && old.observation().state()==State.CHECK_REQUIRED) return;
+        var previous=grants.put(sample.id(),new Grant(sample.id(),sample.issuer(),appId,sample.subject(),
+                digest(sample.encrypted()),sample.expiresAt(),sample.grantStartedAt(),new Observation(state,clock.instant())));
+        if(previous==null || previous.observation().state()!=state)
+            log.info("[THREADS APP HEALTH] appId={} accountId={} state={} http={} code={} subcode={}",
+                    appId,sample.id(),state,result.http(),result.code(),result.subcode());
     }
 
     static State classify(List<ThreadsReplyGrant.Verification> results) {
@@ -149,31 +260,69 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
             log.info("[THREADS APP HEALTH] appId={} state={} previous={}",appId,state,previous==null?"UNKNOWN":previous.state());
     }
 
+    private Observation fresh(Observation o) {
+        if(o.state()!=State.CHECK_REQUIRED && !o.checkedAt().plusMillis(interval()*3).isAfter(clock.instant()))
+            return new Observation(State.STALE,o.checkedAt());
+        return o;
+    }
     Observation status(String issuer) {
         if(!enabled) return new Observation(State.DISABLED,null);
         var app=apps.forIssuer(issuer).orElse(null);
         if(app==null) return new Observation(State.CHECK_REQUIRED,null);
         var o=observations.get(app.id());
         if(o==null) return new Observation(State.UNKNOWN,null);
-        if(!o.checkedAt().plusMillis(interval()*3).isAfter(clock.instant()))
-            return new Observation(State.STALE,o.checkedAt());
-        return o;
+        if(rateHeld(app.id())) return new Observation(State.RATE_LIMITED,o.checkedAt());
+        return fresh(o);
+    }
+    Observation grantStatus(SocialAccount account) {
+        if(!enabled) return new Observation(State.DISABLED,null);
+        var app=apps.forAccount(account).orElse(null);
+        if(app==null || account.id==null || !"THREADS".equals(account.platform)
+                || !"CONNECTED".equals(account.status) || account.tokenExpiresAt==null
+                || !account.tokenExpiresAt.toInstant().isAfter(clock.instant()))
+            return new Observation(State.CHECK_REQUIRED,null);
+        if(rateHeld(app.id())) return status(account.threadsOauthAppId);
+        var g=grants.get(account.id);
+        if(g==null || !g.appId().equals(app.id()) || !g.matches(new Sample(account.id,account.threadsOauthAppId,
+                account.externalAccountId,account.accessTokenEncrypted,account.tokenExpiresAt,account.threadsOauthGrantStartedAt)))
+            return new Observation(State.UNKNOWN,null);
+        return fresh(g.observation());
     }
     boolean allows(SocialAccount account) {
-        var state=status(account.threadsOauthAppId).state();
-        return state==State.DISABLED || state==State.HEALTHY;
+        var state=grantStatus(account).state();
+        return state==State.DISABLED || (state==State.HEALTHY && status(account.threadsOauthAppId).state()==State.HEALTHY);
     }
 
     ClaimGate claimGate() {
-        if(!enabled) return new ClaimGate("",new Object[0]);
-        List<String> ids=apps.configured().stream().map(ThreadsAppRegistry.App::id)
-                .filter(id->status(id).state()==State.HEALTHY).toList();
-        if(ids.isEmpty()) return new ClaimGate(" AND FALSE ",new Object[0]);
+        if(!enabled) return new ClaimGate("",new Object[0],Map.of());
+        var eligible=grants.values().stream()
+                .filter(g->!rateHeld(g.appId()) && status(g.issuer()).state()==State.HEALTHY
+                        && fresh(g.observation()).state()==State.HEALTHY
+                        && g.expiresAt()!=null && g.expiresAt().toInstant().isAfter(clock.instant()))
+                .sorted(Comparator.comparing(Grant::id)).toList();
+        if(eligible.isEmpty()) return new ClaimGate(" AND FALSE ",new Object[0],Map.of());
         var args=new ArrayList<Object>();
-        args.add(apps.legacyId());
-        args.addAll(ids);
-        return new ClaimGate(" AND COALESCE(a.threads_oauth_app_id, CAST(? AS varchar)) IN ("+
-                String.join(",",Collections.nCopies(ids.size(),"?"))+") ",args.toArray());
+        var admissions=new HashMap<UUID,Grant>();
+        for(var g:eligible) {
+            admissions.put(g.id(),g);
+            Collections.addAll(args,g.id(),g.issuer(),g.subject(),g.digest(),g.appId(),g.expiresAt(),g.grantStartedAt(),
+                    OffsetDateTime.ofInstant(g.observation().checkedAt().plusMillis(interval()*3),ZoneOffset.UTC));
+        }
+        // Bound values; the claim checks the exact ciphertext digest, issuer and grant timestamps
+        // under the existing account lock. A later reconnect must obtain its own proof.
+        String values=String.join(",",Collections.nCopies(eligible.size(),
+                "(CAST(? AS uuid),CAST(? AS varchar),CAST(? AS varchar),CAST(? AS varchar),CAST(? AS varchar),CAST(? AS timestamptz),CAST(? AS timestamptz),CAST(? AS timestamptz))"));
+        return new ClaimGate(" AND a.platform='THREADS' AND a.status='CONNECTED' AND a.token_expires_at>now() "
+                +HEALTH_GUARD+" AND EXISTS(SELECT 1 FROM (VALUES "+values
+                +") AS v(account_id,issuer,subject,token_digest,app_id,expires_at,grant_started_at,valid_until)"
+                +"""
+                 WHERE a.id=v.account_id AND a.threads_oauth_app_id IS NOT DISTINCT FROM v.issuer
+                   AND a.external_account_id=v.subject
+                   AND encode(sha256(convert_to(a.access_token_encrypted,'UTF8')),'hex')=v.token_digest
+                   AND a.token_expires_at=v.expires_at
+                   AND a.threads_oauth_grant_started_at IS NOT DISTINCT FROM v.grant_started_at
+                   AND v.valid_until>now()
+                 """+privacyGuard("v.app_id")+") ",args.toArray(),Map.copyOf(admissions));
     }
 
     private String decrypt(String value) throws Exception {
