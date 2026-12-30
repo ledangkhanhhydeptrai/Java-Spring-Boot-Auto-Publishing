@@ -197,12 +197,10 @@ public class PublishingReviewServiceImpl implements PublishingReviewService {
 
         boolean terminal = "FAILED".equals(job.getStatus());
         if (terminal && !Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM publishing_jobs j WHERE j.id=? AND j.status='FAILED'
-                  AND j.attempt_count=3 AND j.locked_until IS NULL AND j.next_retry_at IS NULL
-                  AND j.last_error=? AND
-                """ + com.socialhub.threads.CompanyThreadsRetryPolicy.TERMINAL_HISTORY + ")", Boolean.class,
+                SELECT EXISTS(SELECT 1 FROM publishing_jobs j WHERE j.id=? AND
+                """ + com.socialhub.threads.CompanyThreadsRetryPolicy.TERMINAL_ELIGIBLE + ")", Boolean.class,
                 jobId, com.socialhub.threads.CompanyThreadsRetryPolicy.TERMINAL_ERROR))) {
-            throw new ApiException(HttpStatus.CONFLICT,"Not an eligible terminal pre-publish IMAGE job");
+            throw new ApiException(HttpStatus.CONFLICT,"Not an eligible terminal pre-publish Company Threads single-media job");
         }
         if (!terminal && !"NEEDS_REVIEW".equals(job.getStatus())) {
             throw new ApiException(
@@ -233,7 +231,8 @@ public class PublishingReviewServiceImpl implements PublishingReviewService {
 
         // Prevent unsafe negative confirmation for asynchronous Meta videos.
         // A video/reel may already be published even if permalink is unavailable.
-        Boolean hasVideoMedia = jdbc.queryForObject("""
+        // The sole exception is terminal history verified above under the job lock.
+        if (!terminal && Boolean.TRUE.equals(jdbc.queryForObject("""
                         SELECT EXISTS (
                             SELECT 1
                             FROM post_media pm
@@ -243,9 +242,7 @@ public class PublishingReviewServiceImpl implements PublishingReviewService {
                         """,
                 Boolean.class,
                 job.getPost().getId()
-        );
-
-        if (Boolean.TRUE.equals(hasVideoMedia)) {
+        ))) {
             throw new ApiException(
                     HttpStatus.CONFLICT,
                     "Cannot confirm VIDEO/REEL as NOT_PUBLISHED after "

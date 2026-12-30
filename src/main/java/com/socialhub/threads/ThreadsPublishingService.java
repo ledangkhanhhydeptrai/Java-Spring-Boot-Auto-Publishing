@@ -781,7 +781,7 @@ public class ThreadsPublishingService {
                 // Company posts must never escape their own dispatcher via a legacy/manual entry point.
                 sql = sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND NOT EXISTS (SELECT 1 FROM company_sheet_draft_rows cd WHERE cd.post_id=p.id)");
             } else {
-                sql = sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs cd WHERE cd.job_id=j.id)");
+                sql = sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND (j.next_retry_at IS NULL OR j.next_retry_at<=now()) AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs cd WHERE cd.job_id=j.id)");
             }
             var rows = db.query(sql, (rs, i) -> new Claim(rs.getObject(1, UUID.class), rs.getInt(2), rs.getObject(3, UUID.class), rs.getString(4), rs.getString(5), null, appGate), args);
             if (rows.isEmpty()) return null;
@@ -803,6 +803,7 @@ public class ThreadsPublishingService {
         boolean publishStarted = false;
         SocialAccount attemptedAccount = null;
         CompanyThreadsPublishRecovery.Proof recoveryProof = null;
+        var guardRecheck = new CompanyThreadsRetryPolicy.GuardRecheck();
         try {
             if (claim.text() == null || (claim.text().isBlank() && company == null)
                     || (claim.part() == null && claim.text().codePointCount(0, claim.text().length()) > 500))
@@ -830,7 +831,7 @@ public class ThreadsPublishingService {
             if (dependency != null && !mediaSnapshot(media).equals(dependency.mediaHash()))
                 throw new IllegalStateException("Approved media snapshot changed; no Threads request");
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
-            String subject = company == null ? null : company.verifyClaimedJob(claim.jobId(), claim.text(), claim.topic(), mediaSnapshot(media), userId);
+            String subject = company == null ? null : verifyCompanyGuard(company, claim, media, userId, guardRecheck);
             if (!availability.stillAllowed(claim.accountId(),claim.appGate())) throw new IllegalStateException(ThreadsAppAvailability.HOLD);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
@@ -860,7 +861,7 @@ public class ThreadsPublishingService {
             if (company != null) {
                 if (!companyQuotaAvailable((UUID) info.getFirst().get("workspaceId"), claim.accountId()))
                     throw new IllegalStateException("Company Meta quota unavailable before publish");
-                String verifiedSubject = company.verifyClaimedJob(claim.jobId(), claim.text(), claim.topic(), mediaSnapshot(media), userId);
+                String verifiedSubject = verifyCompanyGuard(company, claim, media, userId, guardRecheck);
                 if (!java.util.Objects.equals(subject, verifiedSubject))
                     throw new IllegalStateException("Approved Company Sheet subject changed; no publish");
             }
@@ -872,6 +873,7 @@ public class ThreadsPublishingService {
                         OffsetDateTime.now(), claim.text(), mediaSnapshot(media));
             }
             if (!availability.stillAllowed(claim.accountId(),claim.appGate())) throw new IllegalStateException(ThreadsAppAvailability.HOLD);
+            if (company != null) requireApprovedForPublish(claim.jobId(), claim.attempt());
             publishStarted = true; // Any error after this point remains uncertain.
             JsonNode published = post(http, base + "/threads_publish", "creation_id=" + enc(creationId), token, claim.jobId(), claim.attempt());
             String postId = published.path("id").asText("");
@@ -947,8 +949,7 @@ public class ThreadsPublishingService {
             }
             boolean safeFailure = isSafeSheetContainerFailure(sheetRunId != null, requestStarted, publishStarted, ex);
             boolean companySafe = company != null && !publishStarted && (
-                    (ex instanceof ApiException api && api.status == HttpStatus.CONFLICT
-                            && CompanyThreadsRetryPolicy.isRetryableGuardConflict(api.getMessage()))
+                    (ex instanceof ApiException api && CompanyThreadsRetryPolicy.isTransientGuard(api))
                             || (requestStarted && isTransientContainerFailure(ex)));
             if (claim.part() != null) {
                 var part = claim.part();
@@ -983,7 +984,7 @@ public class ThreadsPublishingService {
             String message = restrictedBeforePublish
                     ? CompanyThreadsRetryPolicy.RESTRICTION_ERROR
                     : companyRetry ? CompanyThreadsRetryPolicy.PROOF
-                    : companySafe ? "Company Threads pre-publish attempts exhausted; no publish request submitted."
+                    : companySafe ? CompanyThreadsRetryPolicy.TERMINAL_ERROR
                     : safeFailure
                     ? SAFE_CONTAINER_FAILURE + "Container preparation timed out or returned HTTP 5xx; no publish request submitted. No automatic job retry."
                     : requestStarted ? "Threads result uncertain. Review Backend logs and Threads before any retry."
@@ -1012,6 +1013,29 @@ public class ThreadsPublishingService {
             });
             return new ThreadsPublishingController.Result(jobId, jobStatus, null, null, message);
         }
+    }
+
+    private String verifyCompanyGuard(CompanySheetDispatchGuard company, Claim claim, List<MediaItem> media,
+                                      String userId, CompanyThreadsRetryPolicy.GuardRecheck recheck)
+            throws InterruptedException {
+        // A single extra read is permitted only with enough lease for that read
+        // plus the existing 65-second publish safety window. Multipart retains
+        // its own retry/part ledger and does not use this new recheck.
+        if (claim.part() != null)
+            return company.verifyClaimedJob(claim.jobId(), claim.text(), claim.topic(), mediaSnapshot(media), userId);
+        String subject = recheck.verify(
+                () -> company.verifyClaimedJob(claim.jobId(), claim.text(), claim.topic(), mediaSnapshot(media), userId),
+                () -> Boolean.TRUE.equals(db.queryForObject("""
+                        SELECT EXISTS(SELECT 1 FROM publishing_jobs
+                          WHERE id=? AND status='PROCESSING' AND attempt_count=?
+                            AND locked_until>now()+interval '100 seconds')
+                        """, Boolean.class, claim.jobId(), claim.attempt())),
+                () -> {
+                    log.info("[THREADS] Rechecking transient Company Sheet guard | jobId={}, attempt={}",claim.jobId(),claim.attempt());
+                    Thread.sleep(2000);
+                });
+        requireApprovedForPublish(claim.jobId(), claim.attempt());
+        return subject;
     }
 
     private record UncertainCompany(UUID account, String externalAccount, String text,

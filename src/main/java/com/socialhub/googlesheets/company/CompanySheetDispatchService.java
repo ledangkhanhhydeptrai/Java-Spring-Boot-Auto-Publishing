@@ -6,6 +6,7 @@ import com.socialhub.postapproval.service.interfaces.PostApprovalService;
 import com.socialhub.publishingjob.service.interfaces.PublishingJobService;
 import com.socialhub.security.AccessService;
 import com.socialhub.threads.ThreadsPublishingService;
+import com.socialhub.threads.CompanyThreadsRetryPolicy;
 import com.socialhub.publishingjob.engine.FanpageQueueProcessor;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
@@ -531,7 +532,11 @@ public class CompanySheetDispatchService implements DisposableBean {
             String code=message!=null && message.matches("[A-Z_]{1,45}")?message:"CHECK_REQUIRED";
             if(e.status==HttpStatus.FORBIDDEN||e.status==HttpStatus.UNAUTHORIZED)code="AUTH_REQUIRED";
             if("WAIT_BRAND_COOLDOWN".equals(code) && waitForBrandCooldown(s)) return;
-            state(s,code,60);
+            // Pre-claim guard failures do not consume a publishing attempt.
+            // Defer the same source head; no skip or approval override.
+            int delay = "THREADS".equals(s.platform()) && CompanyThreadsRetryPolicy.isTransientGuard(e)
+                    ? CompanyThreadsRetryPolicy.guardDeferSeconds(code) : 60;
+            state(s,code,delay);
         }catch(RuntimeException e){state(s,"CHECK_REQUIRED",60);LoggerFactory.getLogger(getClass()).warn("Company dispatch source {}: {}",s.source(),e.getClass().getSimpleName());}
         finally{SecurityContextHolder.setContext(previous);}
     }

@@ -97,6 +97,7 @@ final class CompanySheetStateLabels {
             case "REVIEW_ACCOUNT_BINDING" -> "Cần đối soát liên kết tài khoản";
             case "CHECK_FAILED" -> "Kiểm tra thất bại";
             case "GOOGLE_UNAVAILABLE" -> "Google chưa phản hồi";
+            case "GOOGLE_READ_DEFERRED" -> "Chờ Google Sheets sẵn sàng — chưa gửi bài đăng";
             case "GOOGLE_INTERRUPTED" -> "Kết nối Google bị gián đoạn";
             case "ACCOUNT_SETTINGS_INVALID" -> "Cài đặt tài khoản không hợp lệ";
             case "MAPPING_FAILED" -> "Ánh xạ tài khoản thất bại";

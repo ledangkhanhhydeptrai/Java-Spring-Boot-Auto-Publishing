@@ -167,12 +167,12 @@ public class CompanySheetDispatchGuard {
     /** Re-read actual tab before any external publishing request. No DB locks held here. */
     public void verifyJob(UUID job){
         Row r=row(" AND s.target_platform='THREADS'"+JOB_FILTER,job);
-        var verified=verifySourceTarget(r);
+        var verified=verifyThreadsJobSource(r);
         requireJobTarget(job,r,verified.targetExternalId());
     }
     public String verifyClaimedJob(UUID job,String expectedContent,String expectedTopic,String expectedMedia,String claimedExternalId){
         Row r=row(" AND s.target_platform='THREADS'"+JOB_FILTER,job);
-        var verified=verifySourceTarget(r);
+        var verified=verifyThreadsJobSource(r);
         if(!r.content().equals(expectedContent) || !Objects.equals(r.topic(),expectedTopic) || !verified.media().equals(expectedMedia)) throw conflict("CLAIM_SNAPSHOT_CHANGED");
         if(verified.targetExternalId()!=null && !verified.targetExternalId().equals(claimedExternalId)) throw conflict("CLAIM_ACCOUNT_CHANGED");
         // For the explicitly approved Workspace pool, the actual claimed identity must
@@ -201,6 +201,19 @@ public class CompanySheetDispatchGuard {
         }
         return r.subject();
     }
+    private VerifiedSource verifyThreadsJobSource(Row r) {
+        try {
+            return verifySourceTarget(r,false,ignored -> {},true)
+                .orElseThrow(() -> conflict("SOURCE_CHANGED_OR_INVALID"));
+        } catch (ApiException e) {
+            // Local read-budget refusals (503) are not authorization failures.
+            // Keep the sanitized machine reason; never retry 401/403 or content mismatches.
+            if (e.status == HttpStatus.SERVICE_UNAVAILABLE)
+                throw conflict("GOOGLE_READ_DEFERRED");
+            throw e;
+        }
+    }
+
     private void requireJobTarget(UUID job,Row r,String target) {
         CompanySheetBrandAccounts.requireJob(db,r.source(),job);
         if(target==null) return; // legacy single-brand mode remains unchanged

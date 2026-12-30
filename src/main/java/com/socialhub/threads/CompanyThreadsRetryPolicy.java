@@ -1,5 +1,10 @@
 package com.socialhub.threads;
 
+import com.socialhub.common.ApiException;
+import org.springframework.http.HttpStatus;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
+
 /**
  * Retry only when the server has durably recorded that no publish was submitted.
  */
@@ -38,8 +43,46 @@ public final class CompanyThreadsRetryPolicy {
      * Only explicitly classified temporary guard conflicts, never changed content or access errors.
      */
     public static boolean isRetryableGuardConflict(String reason) {
-        return "SOURCE_PAUSED_OR_NOT_READY".equals(reason) || "GOOGLE_UNAVAILABLE".equals(reason);
+        return "SOURCE_PAUSED_OR_NOT_READY".equals(reason) || "GOOGLE_UNAVAILABLE".equals(reason)
+                || "GOOGLE_READ_DEFERRED".equals(reason);
     }
+
+    public static boolean isTransientGuard(ApiException error) {
+        return error != null && error.status == HttpStatus.CONFLICT
+                && isRetryableGuardConflict(error.getMessage());
+    }
+
+    // Scheduler defers the same ordered head without a claim or attempt mutation.
+    public static int guardDeferSeconds(String reason) {
+        return "SOURCE_PAUSED_OR_NOT_READY".equals(reason) ? 60 : 120;
+    }
+
+    // At most one extra full guard read per durable publishing attempt, shared
+    // across both pre-container and pre-publish phases. Never retry a Meta POST.
+    // A read-budget refusal must wait for the scheduler, not poll Google again.
+    static final class GuardRecheck {
+        private boolean used;
+
+        <T> T verify(Supplier<T> check, BooleanSupplier enoughLease, Pause pause)
+                throws InterruptedException {
+            try {
+                return check.get();
+            } catch (ApiException failure) {
+                if (used || !isTransientGuard(failure)
+                        || "GOOGLE_READ_DEFERRED".equals(failure.getMessage())
+                        || Thread.currentThread().isInterrupted() || !enoughLease.getAsBoolean())
+                    throw failure;
+                used = true;
+                pause.waitBeforeRecheck();
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                if (!enoughLease.getAsBoolean()) throw failure;
+                return check.get(); // Full guard, not a cached approval or relaxed check.
+            }
+        }
+    }
+
+    @FunctionalInterface
+    interface Pause { void waitBeforeRecheck() throws InterruptedException; }
 
     // The enclosing queries already scope j to the company source/account. No human review is fabricated.
     // At claim: look up the last completed attempt. At verification: look up the previous attempt.
@@ -104,7 +147,7 @@ public final class CompanyThreadsRetryPolicy {
                 WHERE wb.job_id=j.id
             )
             """;
-    // A separate, one-time authorization for an exhausted, proven pre-publish IMAGE job.
+    // A separate, one-time authorization for an exhausted, proven pre-publish single-media job.
     public static final String TERMINAL_ERROR = "Company Threads pre-publish attempts exhausted; no publish request submitted.";
     public static final String TERMINAL_PROOF = "COMPANY_THREADS_TERMINAL_RECOVERY_V89";
     public static final String TERMINAL_HISTORY = """
@@ -114,15 +157,23 @@ public final class CompanyThreadsRetryPolicy {
               AND ((pa.attempt_number IN (1,2) AND pa.error_message='COMPANY_THREADS_PRE_PUBLISH_SAFE_V84')
                 OR (pa.attempt_number=3 AND pa.error_message='Company Threads pre-publish attempts exhausted; no publish request submitted.')))=3
             AND NOT EXISTS (SELECT 1 FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id
-              AND (pa.attempt_number NOT BETWEEN 1 AND 4 OR pa.status IN ('SUCCESS','UNKNOWN')
-                OR (pa.attempt_number=4 AND (j.status<>'PROCESSING' OR pa.status<>'PROCESSING'))))
+              AND (pa.attempt_number IS NULL OR pa.attempt_number NOT BETWEEN 1 AND 4 OR pa.status IS NULL
+                OR pa.status IN ('SUCCESS','UNKNOWN')
+                OR (pa.attempt_number=4 AND (j.status<>'PROCESSING' OR pa.status<>'PROCESSING' OR pa.finished_at IS NOT NULL))))
+            AND (SELECT count(*) FROM publishing_attempts pa WHERE pa.publishing_job_id=j.id)
+                = CASE WHEN j.status='PROCESSING' THEN 4 ELSE 3 END
             AND j.external_post_id IS NULL AND j.published_at IS NULL AND j.published_url IS NULL
             AND (SELECT count(*) FROM post_media pm WHERE pm.post_id=j.post_id)=1
-            AND EXISTS (SELECT 1 FROM post_media pm WHERE pm.post_id=j.post_id AND pm.media_type='IMAGE')
+            AND EXISTS (SELECT 1 FROM post_media pm WHERE pm.post_id=j.post_id
+                AND pm.media_type IN ('IMAGE','VIDEO','REEL')
+                AND nullif(btrim(pm.public_url),'') IS NOT NULL
+                AND ((pm.media_type='IMAGE' AND pm.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/image/upload/[^?#]+([?][^#]*)?$')
+                  OR (pm.media_type IN ('VIDEO','REEL') AND pm.public_url ~* '^https://res[.]cloudinary[.]com/[^/?#]+/video/upload/[^?#]+([?][^#]*)?$')))
             AND NOT EXISTS (SELECT 1 FROM company_sheet_threads_parts tp WHERE tp.job_id=j.id)
             AND NOT EXISTS (SELECT 1 FROM publishing_jobs other WHERE other.post_id=j.post_id AND other.id<>j.id)
             AND NOT EXISTS (SELECT 1 FROM group_publishing_tasks other WHERE other.post_id=j.post_id)
             AND NOT EXISTS (SELECT 1 FROM campaign_jobs c WHERE c.publishing_job_id=j.id)
+            AND NOT EXISTS (SELECT 1 FROM facebook_bulk_run_jobs b WHERE b.publishing_job_id=j.id)
             AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs t WHERE t.job_id=j.id)
             AND EXISTS (SELECT 1 FROM company_sheet_dispatch_jobs m
               JOIN company_sheet_sources s ON s.id=m.source_id AND s.target_platform='THREADS'
@@ -130,12 +181,23 @@ public final class CompanyThreadsRetryPolicy {
               JOIN posts p ON p.id=j.post_id AND p.workspace_id=s.workspace_id
               JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=s.workspace_id AND a.platform='THREADS'
               WHERE m.job_id=j.id AND d.hold_reason IS NULL
+              AND p.status IN ('READY','SCHEDULED') AND p.approval_status='APPROVED'
+              AND m.media_snapshot=coalesce((SELECT string_agg(pm.id::text||':'||pm.media_type||':'||pm.public_url,chr(10)
+                    ORDER BY pm.display_order,pm.id) FROM post_media pm WHERE pm.post_id=j.post_id),'')
               AND NOT EXISTS (SELECT 1 FROM company_sheet_receipt_writeback wb WHERE wb.job_id=j.id OR (wb.source_id=s.id AND wb.source_row_number=m.source_row_number)))
             """;
+    public static final String TERMINAL_ELIGIBLE = """
+            j.status='FAILED' AND j.attempt_count=3
+            AND j.locked_until IS NULL AND j.next_retry_at IS NULL
+            AND j.last_error=?
+            AND NOT EXISTS(SELECT 1 FROM publishing_reviews r WHERE r.publishing_job_id=j.id)
+            AND
+            """ + TERMINAL_HISTORY;
     public static final String TERMINAL_AUTHORIZED = """
             j.last_error='COMPANY_THREADS_TERMINAL_RECOVERY_V89'
-            AND ((j.status='PENDING' AND j.attempt_count=3 AND j.next_retry_at<=now())
-              OR (j.status='PROCESSING' AND j.attempt_count=4))
+            AND ((j.status='PENDING' AND j.attempt_count=3 AND j.next_retry_at<=now() AND j.locked_until IS NULL)
+              OR (j.status='PROCESSING' AND j.attempt_count=4 AND j.next_retry_at IS NULL AND j.locked_until>now()))
+            AND (SELECT count(*) FROM publishing_reviews r WHERE r.publishing_job_id=j.id)=1
             AND EXISTS (SELECT 1 FROM publishing_reviews r
               JOIN publishing_attempts pa ON pa.publishing_job_id=r.publishing_job_id AND pa.attempt_number=r.attempt_number
               JOIN company_sheet_dispatch_jobs m ON m.job_id=r.publishing_job_id

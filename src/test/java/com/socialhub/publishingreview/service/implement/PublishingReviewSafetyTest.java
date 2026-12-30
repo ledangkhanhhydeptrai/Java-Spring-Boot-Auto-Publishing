@@ -66,6 +66,7 @@ class PublishingReviewSafetyTest {
         Workspace workspace = mock(Workspace.class);
         when(workspace.getId()).thenReturn(workspaceId);
         Post post = new Post();
+        post.setId(UUID.randomUUID());
         post.setWorkspace(workspace);
         job = new PublishingJob();
         job.setPost(post);
@@ -233,5 +234,51 @@ class PublishingReviewSafetyTest {
         assertEquals("confirmed not published", result.note());
         verify(jobs, never()).save(any());
         verify(reviews).saveAndFlush(any(PublishingReview.class));
+    }
+
+    @Test
+    void terminalVideoCanBeAuthorizedOnceWithoutResettingAttempts() {
+        stubJob();
+        job.setStatus("FAILED");
+        job.setAttemptCount(3);
+        job.setId(jobId);
+        when(access.userId()).thenReturn(reviewerId);
+        User reviewer = mock(User.class);
+        when(reviewer.getId()).thenReturn(reviewerId);
+        when(entityManager.getReference(User.class, reviewerId)).thenReturn(reviewer);
+        when(reviews.saveAndFlush(any(PublishingReview.class))).thenAnswer(i -> i.getArgument(0));
+        when(jdbc.queryForObject(org.mockito.ArgumentMatchers.contains("j.attempt_count=3"),
+                eq(Boolean.class),eq(jobId),
+                eq(com.socialhub.threads.CompanyThreadsRetryPolicy.TERMINAL_ERROR))).thenReturn(true);
+        var result=service.confirmNotPublished(jobId,notPublishedRequest("verified pre-publish ledger","checked Threads"));
+        assertEquals("CONFIRM_NOT_PUBLISHED",result.decision());
+        assertEquals(3,result.attemptNumber());
+        assertEquals(3,job.getAttemptCount());
+        assertEquals("PENDING",job.getStatus());
+        assertEquals(com.socialhub.threads.CompanyThreadsRetryPolicy.TERMINAL_PROOF,job.getLastError());
+        assertNotNull(job.getNextRetryAt());
+        assertThrows(ApiException.class, () -> service.confirmNotPublished(jobId,notPublishedRequest("again","again")));
+        verify(reviews,times(1)).saveAndFlush(any());
+        verify(jobs,times(1)).saveAndFlush(job);
+    }
+
+    @Test void terminalHistoryDenialDoesNotAuthorizeVideo() {
+        stubJob();
+        job.setStatus("FAILED");
+        job.setAttemptCount(3);
+        assertThrows(ApiException.class, () -> service.confirmNotPublished(jobId,notPublishedRequest("evidence","note")));
+        assertEquals("FAILED",job.getStatus());
+        verify(reviews,never()).saveAndFlush(any());
+        verify(jobs,never()).saveAndFlush(any());
+    }
+
+    @Test void uncertainVideoStillCannotBeConfirmedNotPublished() {
+        stubJob();
+        when(jdbc.queryForObject(org.mockito.ArgumentMatchers.contains("pm.media_type IN ('VIDEO', 'REEL')"),
+                eq(Boolean.class),eq(job.getPost().getId()))).thenReturn(true);
+        assertThrows(ApiException.class, () -> service.confirmNotPublished(jobId,notPublishedRequest("evidence","note")));
+        assertEquals("NEEDS_REVIEW",job.getStatus());
+        verify(reviews,never()).saveAndFlush(any());
+        verify(jobs,never()).saveAndFlush(any());
     }
 }
