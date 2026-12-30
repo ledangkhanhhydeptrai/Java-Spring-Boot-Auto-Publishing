@@ -47,7 +47,7 @@ public class CompanySheetAuditService {
         var bounds = tabGrid.bounds();
         if(bounds.columnCount()>CompanySheetColumnLayout.MAX_COLUMNS) throw bad("Sheet hỗ trợ tối đa 128 cột");
         if(start>bounds.rowCount()) {
-            try {CompanySheetColumnLayout.resolve(google.readHeader(workspace,spreadsheetId,Integer.parseInt(gid)));}
+            try {CompanySheetColumnLayout.resolve(google.readHeader(workspace,spreadsheetId,Integer.parseInt(gid),tab));}
             catch(IllegalArgumentException e){throw bad(e.getMessage());}
             catch(InterruptedException e){Thread.currentThread().interrupt();throw unavailable();}
             catch(java.io.IOException e){throw unavailable();}
@@ -59,7 +59,7 @@ public class CompanySheetAuditService {
                 null, false, Map.copyOf(counts), List.of());
         int end = pageEnd(start, last);
         CompanySheetWritebackGrid.Page values;
-        try {values=google.readPage(workspace,spreadsheetId,Integer.parseInt(gid),start,end);}
+        try {values=google.readPage(workspace,spreadsheetId,Integer.parseInt(gid),tab,start,end);}
         catch(IllegalArgumentException e){throw bad(e.getMessage());}
         catch(InterruptedException e){Thread.currentThread().interrupt();throw unavailable();}
         catch(java.io.IOException e){throw unavailable();}
@@ -81,17 +81,17 @@ public class CompanySheetAuditService {
     List<List<String>> approvalRows(UUID workspace,String url,String gid,String expectedTab) {
         String tab=sheets.tabNameForGid(workspace,url,gid);
         if(!expectedTab.equals(tab)) throw bad("Tên tab nguồn thay đổi");
-        return orderColumns(workspace,url,gid,0,true);
+        return orderColumns(workspace,url,gid,tab,0,true);
     }
     List<List<String>> orderPrefix(UUID workspace,String url,String gid,String expectedTab,int beforeRow) {
         String tab=sheets.tabNameForGid(workspace,url,gid);
         if(!expectedTab.equals(tab)) throw bad("Tên tab nguồn thay đổi");
-        return orderColumns(workspace,url,gid,beforeRow,false);
+        return orderColumns(workspace,url,gid,tab,beforeRow,false);
     }
-    private List<List<String>> orderColumns(UUID workspace,String url,String gid,int beforeRow,boolean approvalOnly){
+    private List<List<String>> orderColumns(UUID workspace,String url,String gid,String tab,int beforeRow,boolean approvalOnly){
         var match=URL.matcher(url);
         if(!match.matches()||(!approvalOnly&&beforeRow<3)) throw bad("Invalid source");
-        try {return google.readOrderColumns(workspace,match.group(1),Integer.parseInt(gid),beforeRow,approvalOnly);}
+        try {return google.readOrderColumns(workspace,match.group(1),Integer.parseInt(gid),tab,beforeRow,approvalOnly);}
         catch(IllegalArgumentException e){throw bad(e.getMessage());}
         catch(InterruptedException e){Thread.currentThread().interrupt();throw unavailable();}
         catch(java.io.IOException e){throw unavailable();}

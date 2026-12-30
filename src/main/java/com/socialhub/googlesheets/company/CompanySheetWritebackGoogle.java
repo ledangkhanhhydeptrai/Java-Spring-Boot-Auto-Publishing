@@ -38,20 +38,25 @@ class CompanySheetWritebackGoogle {
         if(adc.getAccessToken()==null) adc.refresh();
         return adc.getAccessToken().getTokenValue();
     }
-    // A read-only credential for the Audit fallback, not write authorization.
-    List<String> readHeader(UUID workspace,String spreadsheet,int gid) throws IOException,InterruptedException {
-        return CompanySheetWritebackGrid.parseHeader(readOnlyGrid(workspace,spreadsheet,
-                CompanySheetWritebackGrid.headerRequest(gid)),spreadsheet,gid);
+    // DataFilter POST endpoints require a broader OAuth scope. Keep the read-only
+    // grant and use spreadsheets.get with exact, quoted A1 ranges instead.
+    List<String> readHeader(UUID workspace,String spreadsheet,int gid,String tab) throws IOException,InterruptedException {
+        return CompanySheetWritebackGrid.parseHeader(readOnlyGrid(workspace,spreadsheet,gid,tab,
+                List.of("1:1"),false,"HEADER"),spreadsheet,gid);
     }
-    CompanySheetWritebackGrid.Page readPage(UUID workspace,String spreadsheet,int gid,int start,int end)
+    CompanySheetWritebackGrid.Page readPage(UUID workspace,String spreadsheet,int gid,String tab,int start,int end)
             throws IOException,InterruptedException {
-        return CompanySheetWritebackGrid.parsePage(readOnlyGrid(workspace,spreadsheet,
-                CompanySheetWritebackGrid.pageRequest(gid,start,end)),spreadsheet,gid,start,end);
+        if(start<2||end<start||end-start>=200) throw new IllegalArgumentException("Invalid page");
+        return CompanySheetWritebackGrid.parsePage(readOnlyGrid(workspace,spreadsheet,gid,tab,
+                List.of("1:1",start+":"+end),false,"PAGE"),spreadsheet,gid,start,end);
     }
-    private JsonNode readOnlyGrid(UUID workspace,String spreadsheet,Map<String,Object> body)
-            throws IOException,InterruptedException {
-        String token;
+    private JsonNode readOnlyGrid(UUID workspace,String spreadsheet,int gid,String tab,List<String> ranges,
+                                  boolean sparse,String operation) throws IOException,InterruptedException {
+        var uri=readOnlyUri(spreadsheet,tab,ranges,sparse);
         boolean dedicated=identities.workspaceIdentityEnabled(workspace);
+        var scope=new GoogleSheetsReadGuard.Scope(workspace,dedicated);
+        readGuard.check(scope,GoogleSheetsReadGuard.Operation.VALUES);
+        String token;
         if(dedicated) token=identities.workspaceSheetToken(workspace,false);
         else {
             var credentials=GoogleCredentials.getApplicationDefault()
@@ -60,85 +65,48 @@ class CompanySheetWritebackGoogle {
             if(credentials.getAccessToken()==null) credentials.refresh();
             token=credentials.getAccessToken().getTokenValue();
         }
-        return request(spreadsheet,":getByDataFilter?fields="+URLEncoder.encode(GRID_FIELDS,StandardCharsets.UTF_8),
-                body,token,new GoogleSheetsReadGuard.Scope(workspace,dedicated));
+        var req=readOnlyRequest(uri,token);
+        var root=send(req,scope,operation);
+        // A1 uses a name: reject a rename, name reuse, incorrect tab or spreadsheet
+        // before returning any rows to mapping/discovery/receipt callers.
+        CompanySheetWritebackGrid.validateReadSheet(root,spreadsheet,gid,tab);
+        return root;
     }
-    /** Read sparse columns at the exact numeric gid, never by a mutable tab name. */
-    List<List<String>> readOrderColumns(UUID workspace,String spreadsheet,int gid,int beforeRow,boolean approvalOnly)
+    static HttpRequest readOnlyRequest(URI uri,String token) {
+        return HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(30))
+                .header("Authorization","Bearer "+token).header("Accept","application/json").GET().build();
+    }
+    static URI readOnlyUri(String spreadsheet,String tab,List<String> ranges,boolean sparse) {
+        if(spreadsheet==null||!spreadsheet.matches("[A-Za-z0-9_-]{20,200}")
+                ||tab==null||tab.isBlank()||tab.length()>80||tab.contains("'")||tab.contains("\r")||tab.contains("\n")
+                ||ranges.isEmpty()||ranges.size()>3) throw new IllegalArgumentException("Invalid read-only grid");
+        String fields="spreadsheetId,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)),data(startRow,startColumn,rowData(values("
+                +(sparse?"formattedValue":"formattedValue,userEnteredValue,effectiveValue")+"))))";
+        StringBuilder url=new StringBuilder("https://sheets.googleapis.com/v4/spreadsheets/").append(spreadsheet)
+                .append("?fields=").append(URLEncoder.encode(fields,StandardCharsets.UTF_8));
+        for(String range:ranges) {
+            if(!range.matches("[1-9][0-9]*:[1-9][0-9]*|[A-Z]{1,3}1:[A-Z]{1,3}([1-9][0-9]*)?"))
+                throw new IllegalArgumentException("Invalid read-only range");
+            url.append("&ranges=").append(URLEncoder.encode("'"+tab+"'!"+range,StandardCharsets.UTF_8));
+        }
+        return URI.create(url.toString());
+    }
+    /** Read sparse approval/result columns, then recheck the physical header. */
+    List<List<String>> readOrderColumns(UUID workspace,String spreadsheet,int gid,String tab,int beforeRow,boolean approvalOnly)
             throws IOException,InterruptedException {
-        var layout=CompanySheetColumnLayout.resolve(readHeader(workspace,spreadsheet,gid));
+        if(!approvalOnly&&beforeRow<3) throw new IllegalArgumentException("Invalid approval prefix");
+        var layout=CompanySheetColumnLayout.resolve(readHeader(workspace,spreadsheet,gid,tab));
         int[] roles=approvalOnly?new int[]{6}:new int[]{6,11,12};
-        List<Map<String,Object>> filters=new ArrayList<>();
-        for(int role:roles){
-            Map<String,Integer> range=new LinkedHashMap<>();
-            range.put("sheetId",gid); range.put("startRowIndex",0);
-            if(!approvalOnly) range.put("endRowIndex",beforeRow-1);
-            range.put("startColumnIndex",layout.physical(role)); range.put("endColumnIndex",layout.physical(role)+1);
-            filters.add(Map.of("gridRange",range));
+        List<String> ranges=new ArrayList<>();
+        for(int role:roles) {
+            String col=CompanySheetColumnLayout.letter(layout.physical(role));
+            ranges.add(col+"1:"+col+(approvalOnly?"":Integer.toString(beforeRow-1)));
         }
-        boolean dedicated=identities.workspaceIdentityEnabled(workspace);
-        String token;
-        if(dedicated) token=identities.workspaceSheetToken(workspace,false);
-        else {
-            var credentials=GoogleCredentials.getApplicationDefault().createScoped(List.of("https://www.googleapis.com/auth/spreadsheets.readonly"));
-            credentials.refreshIfExpired(); if(credentials.getAccessToken()==null) credentials.refresh();
-            token=credentials.getAccessToken().getTokenValue();
-        }
-        var root=request(spreadsheet,"/values:batchGetByDataFilter",
-                Map.of("dataFilters",filters,"valueRenderOption","FORMATTED_VALUE","majorDimension","ROWS"),token,
-                new GoogleSheetsReadGuard.Scope(workspace,dedicated));
-        var result=parseOrderColumns(root,spreadsheet,gid,beforeRow,approvalOnly,layout);
-        if(!layout.equals(CompanySheetColumnLayout.resolve(readHeader(workspace,spreadsheet,gid))))
+        var root=readOnlyGrid(workspace,spreadsheet,gid,tab,ranges,true,"ORDER");
+        var result=CompanySheetWritebackGrid.parseOrderColumns(root,spreadsheet,gid,beforeRow,approvalOnly,layout);
+        if(!layout.equals(CompanySheetColumnLayout.resolve(readHeader(workspace,spreadsheet,gid,tab))))
             throw new IllegalArgumentException("Layout changed while reading approval");
         return result;
-    }
-    static List<List<String>> parseOrderColumns(JsonNode root,String spreadsheet,int gid,int beforeRow,
-            boolean approvalOnly,CompanySheetColumnLayout layout){
-        int[] roles=approvalOnly?new int[]{6}:new int[]{6,11,12};
-        if(!spreadsheet.equals(root.path("spreadsheetId").asText())) throw new IllegalArgumentException("Unexpected spreadsheet");
-        var responses=root.path("valueRanges");
-        if(!responses.isArray()||responses.size()!=roles.length) throw new IllegalArgumentException("Unexpected approval ranges");
-        List<List<String>> columns=new ArrayList<>(Collections.nCopies(roles.length,null));
-        int size=0;
-        for(var response:responses){
-            var matched=response.path("dataFilters");
-            if(!matched.isArray()||matched.size()!=1) throw new IllegalArgumentException("Unexpected approval filter");
-            int index=-1;
-            for(int j=0;j<roles.length;j++){
-                JsonNode range=matched.get(0).path("gridRange");
-                int physical=layout.physical(roles[j]);
-                if(range.isObject() && range.path("sheetId").asInt(0)==gid
-                        && range.path("startRowIndex").asInt(0)==0
-                        && range.path("startColumnIndex").asInt(0)==physical
-                        && range.path("endColumnIndex").asInt(-1)==physical+1
-                        && (approvalOnly?!range.has("endRowIndex"):range.path("endRowIndex").asInt(-1)==beforeRow-1))
-                    index=j;
-            }
-            if(index<0||columns.get(index)!=null) throw new IllegalArgumentException("Unexpected approval filter");
-            var values=response.path("valueRange").path("values");
-            if(!values.isArray()||values.isEmpty()||(!approvalOnly&&values.size()>=beforeRow))
-                throw new IllegalArgumentException("Unexpected approval values");
-            List<String> column=new ArrayList<>();
-            for(var row:values){
-                if(!row.isArray()||row.size()>1) throw new IllegalArgumentException("Unexpected approval cells");
-                column.add(row.path(0).asText(""));
-            }
-            // Formula-owned time header is validated from the full grid. Recheck the
-            // physical header after the values request before returning the snapshot.
-            if(roles[index]!=12&&!Objects.equals(CompanySheetColumnLayout.role(column.getFirst()),roles[index]))
-                throw new IllegalArgumentException("Approval header changed");
-            columns.set(index,column); size=Math.max(size,column.size());
-        }
-        List<List<String>> result=new ArrayList<>();
-        for(int i=0;i<size;i++){
-            List<String> row=new ArrayList<>(Collections.nCopies(approvalOnly?1:7,""));
-            for(int j=0;j<roles.length;j++){
-                var column=columns.get(j);
-                row.set(roles[j]-6,i==0?CompanySheetRows.HEADER.get(roles[j]):i<column.size()?column.get(i):"");
-            }
-            result.add(List.copyOf(row));
-        }
-        return List.copyOf(result);
     }
     private static final String GRID_FIELDS="spreadsheetId,sheets(properties(sheetId,gridProperties(columnCount)),data(startRow,startColumn,rowData(values(formattedValue,userEnteredValue,effectiveValue))))";
     CompanySheetWritebackGrid.Grid read(String spreadsheet,int gid,int row,String token) throws IOException,InterruptedException {
@@ -171,6 +139,10 @@ class CompanySheetWritebackGoogle {
         var req=HttpRequest.newBuilder(URI.create("https://sheets.googleapis.com/v4/spreadsheets/"+id+action))
                 .timeout(Duration.ofSeconds(30)).header("Authorization","Bearer "+token)
                 .header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body))).build();
+        return send(req,scope,null);
+    }
+    private JsonNode send(HttpRequest req,GoogleSheetsReadGuard.Scope scope,String operation)
+            throws IOException,InterruptedException {
         if(scope!=null) readGuard.admit(scope,GoogleSheetsReadGuard.Operation.VALUES);
         var res=http.send(req,info->GoogleSheetsPreviewService.boundedCompanyBody(8*1024*1024));
         if(scope!=null) {
@@ -179,7 +151,11 @@ class CompanySheetWritebackGoogle {
                     res.headers().firstValue("Retry-After").orElse(null),Instant.now()):0;
             readGuard.observe(scope,GoogleSheetsReadGuard.Operation.VALUES,res.statusCode(),quota,retry);
         }
-        if(res.statusCode()==401||res.statusCode()==403) throw new ApiException(HttpStatus.FORBIDDEN,"Google Sheet permission unavailable");
+        if(res.statusCode()==401||res.statusCode()==403) {
+            if(operation!=null) throw com.socialhub.googlesheets.service.GoogleSheetsReadFailure.report(
+                    mapper,res.body(),scope.workspace(),scope.dedicated(),"GRID_"+operation,res.statusCode());
+            throw new ApiException(HttpStatus.FORBIDDEN,"Google Sheet permission unavailable");
+        }
         if(res.statusCode()==400||res.statusCode()==404) throw new IllegalArgumentException("Google Sheet grid or request rejected");
         if(res.statusCode()!=200) throw new IOException("Google Sheets HTTP "+res.statusCode());
         return mapper.readTree(res.body());

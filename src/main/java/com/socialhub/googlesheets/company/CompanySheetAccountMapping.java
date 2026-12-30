@@ -84,7 +84,7 @@ public class CompanySheetAccountMapping {
             }
             var lookup=lookup(w,s.spreadsheetUrl());
             CompanySheetWritebackGrid.Page values;
-            try {values=google.readPage(w,s.spreadsheetId(),Integer.parseInt(s.gid()),page.startRow(),page.endRow());}
+            try {values=google.readPage(w,s.spreadsheetId(),Integer.parseInt(s.gid()),page.tabName(),page.startRow(),page.endRow());}
             catch(InterruptedException e){Thread.currentThread().interrupt();throw CompanySheetDispatchGuard.conflict("ACCOUNT_SETTINGS_INVALID");}
             catch(java.io.IOException|IllegalArgumentException e){throw CompanySheetDispatchGuard.conflict("ACCOUNT_SETTINGS_INVALID");}
             Map<Integer,List<String>> keys=new HashMap<>();

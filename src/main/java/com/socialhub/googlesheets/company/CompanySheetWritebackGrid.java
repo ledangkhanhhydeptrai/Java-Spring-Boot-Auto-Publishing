@@ -113,6 +113,64 @@ final class CompanySheetWritebackGrid {
             throw new IllegalArgumentException("Company sheet exceeds 128 columns");
         return sheet;
     }
+    static void validateReadSheet(JsonNode root,String spreadsheet,int gid,String tab) {
+        if(root==null || gid<0) throw new IllegalArgumentException("Unexpected spreadsheet");
+        var sheet=exactSheet(root,spreadsheet,gid);
+        var props=sheet.path("properties");
+        var key=props.path("sheetId");
+        var bounds=props.path("gridProperties");
+        if(!key.isIntegralNumber()||!key.canConvertToInt()||key.intValue()!=gid
+                ||!tab.equals(props.path("title").asText())
+                ||!bounds.path("columnCount").isIntegralNumber()
+                ||bounds.path("columnCount").asInt()<1
+                ||!bounds.path("rowCount").isIntegralNumber()||bounds.path("rowCount").asInt()<1)
+            throw new IllegalArgumentException("Unexpected sheet identity or grid bounds");
+    }
+    static List<List<String>> parseOrderColumns(JsonNode root,String spreadsheet,int gid,int beforeRow,
+                                                boolean approvalOnly,CompanySheetColumnLayout layout) {
+        var sheet=exactSheet(root,spreadsheet,gid);
+        int rowCount=sheet.path("properties").path("gridProperties").path("rowCount").asInt(0);
+        int limit=approvalOnly?rowCount:beforeRow-1;
+        if(limit<1||limit>rowCount) throw new IllegalArgumentException("Unexpected approval row bounds");
+        int[] roles=approvalOnly?new int[]{6}:new int[]{6,11,12};
+        var blocks=sheet.path("data");
+        if(!blocks.isArray()||blocks.size()!=roles.length) throw new IllegalArgumentException("Unexpected approval ranges");
+        List<List<String>> columns=new ArrayList<>(Collections.nCopies(roles.length,null));
+        int size=0;
+        for(var block:blocks) {
+            if(block.path("startRow").asInt(0)!=0) throw new IllegalArgumentException("Unexpected approval start");
+            int col=block.path("startColumn").asInt(0), index=-1;
+            for(int j=0;j<roles.length;j++) if(col==layout.physical(roles[j])) index=j;
+            if(index<0||columns.get(index)!=null) throw new IllegalArgumentException("Unexpected approval column");
+            var rows=block.path("rowData");
+            if(!rows.isArray()||rows.isEmpty()||rows.size()>limit)
+                throw new IllegalArgumentException("Unexpected approval values");
+            List<String> column=new ArrayList<>();
+            for(var row:rows) {
+                var cells=row.path("values");
+                if(!cells.isMissingNode()&&(!cells.isArray()||cells.size()>1))
+                    throw new IllegalArgumentException("Unexpected approval cells");
+                column.add(cells.path(0).path("formattedValue").asText(""));
+            }
+            // The full-grid header validates the formula-owned time column, which
+            // can display a formula error instead of its literal label.
+            if(roles[index]!=12&&!Objects.equals(CompanySheetColumnLayout.role(column.getFirst()),roles[index]))
+                throw new IllegalArgumentException("Approval header changed");
+            // Retain positional blank rows, but omit trailing empties like Values API.
+            while(column.size()>1&&column.getLast().isEmpty()) column.removeLast();
+            columns.set(index,column); size=Math.max(size,column.size());
+        }
+        List<List<String>> result=new ArrayList<>();
+        for(int i=0;i<size;i++) {
+            List<String> row=new ArrayList<>(Collections.nCopies(approvalOnly?1:7,""));
+            for(int j=0;j<roles.length;j++) {
+                var column=columns.get(j);
+                row.set(roles[j]-6,i==0?CompanySheetRows.HEADER.get(roles[j]):i<column.size()?column.get(i):"");
+            }
+            result.add(List.copyOf(row));
+        }
+        return List.copyOf(result);
+    }
     static List<String> parseHeader(JsonNode response,String spreadsheet,int gid){
         JsonNode data=exactSheet(response,spreadsheet,gid).path("data");
         if(!data.isArray() || data.size()!=1) throw new IllegalArgumentException("Unexpected header grid");

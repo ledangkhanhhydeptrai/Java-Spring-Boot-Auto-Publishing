@@ -92,7 +92,7 @@ public class GoogleSheetsPreviewService {
             var response=sendRead(workspace,endpoint,info->boundedCompanyBody(8*1024*1024),operation);
             {
                 if(response.statusCode()==401 || response.statusCode()==403)
-                    throw new ApiException(HttpStatus.FORBIDDEN,"Không có quyền đọc tab Cài đặt");
+                    throw readFailure(workspace,response,operation);
                 if(response.statusCode()==400 || response.statusCode()==404)
                     throw new ApiException(HttpStatus.CONFLICT,"ACCOUNT_SETTINGS_UNAVAILABLE");
                 if(response.statusCode()!=200)
@@ -171,8 +171,7 @@ public class GoogleSheetsPreviewService {
             HttpResponse<String> response = sendRead(workspace, endpoint,
                     HttpResponse.BodyHandlers.ofString(), Operation.VALUES);
             if (response.statusCode() == 403) {
-                throw new ApiException(HttpStatus.FORBIDDEN,
-                        "Google Sheets denied access; share this Sheet with the Service Account as Viewer and enable Sheets API");
+                throw readFailure(workspace,response,Operation.VALUES);
             }
             if (response.statusCode() == 404) {
                 throw new ApiException(HttpStatus.NOT_FOUND,
@@ -283,8 +282,7 @@ public class GoogleSheetsPreviewService {
                 + "?fields=" + encode("properties(title),sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)))");
         try {
             var response = sendRead(workspace, endpoint, HttpResponse.BodyHandlers.ofString(), Operation.METADATA);
-            if (response.statusCode() == 403) throw new ApiException(HttpStatus.FORBIDDEN,
-                    "Google từ chối quyền đọc Sheet; kiểm tra quyền Service Account.");
+            if (response.statusCode() == 403) throw readFailure(workspace,response,Operation.METADATA);
             if (response.statusCode() == 404)
                 throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy Google Sheets.");
             if (response.statusCode() == 429 || response.statusCode() >= 500)
@@ -298,6 +296,11 @@ public class GoogleSheetsPreviewService {
         } catch (IOException ex) {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "Không đọc được metadata Google Sheets.");
         }
+    }
+
+    private ApiException readFailure(UUID workspace,HttpResponse<?> response,Operation operation) {
+        return GoogleSheetsReadFailure.report(mapper,response.body(),workspace,
+                identities.workspaceIdentityEnabled(workspace),operation.name(),response.statusCode());
     }
 
     /** Every physical preview GET consumes a permit; no publisher POST is retried here. */
@@ -317,6 +320,8 @@ public class GoogleSheetsPreviewService {
         long retryAfter = status == 429 ? GoogleSheetsReadGuard.retryAfterMillis(
                 response.headers().firstValue("Retry-After").orElse(null), Instant.now()) : 0;
         readGuard.observe(scope, operation, status, quota, retryAfter);
+        if(status==401 && operation!=Operation.ACCOUNT_SETTINGS && operation!=Operation.APPROVAL_COLUMN)
+            readFailure(workspace,response,operation);
         return response;
     }
 

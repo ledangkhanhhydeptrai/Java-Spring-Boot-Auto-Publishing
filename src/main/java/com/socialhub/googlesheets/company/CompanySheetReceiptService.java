@@ -45,7 +45,7 @@ public class CompanySheetReceiptService {
             if(tab==null || tab.isBlank() || tab.length()>80 || tab.contains("'") || tab.contains("\\n") || tab.contains("\\r"))
                 throw new ApiException(HttpStatus.CONFLICT,"Tên tab không hợp lệ");
             CompanySheetWritebackGrid.Page live;
-            try {live=google.readPage(workspace,source.spreadsheetId(),Integer.parseInt(source.gid()),row,row);}
+            try {live=google.readPage(workspace,source.spreadsheetId(),Integer.parseInt(source.gid()),tab,row,row);}
             catch(InterruptedException e){Thread.currentThread().interrupt();return new Preview(sourceId,row,j.jobId(),"REVIEW_SOURCE",Map.of(),false);}
             catch(java.io.IOException|IllegalArgumentException e){return new Preview(sourceId,row,j.jobId(),"REVIEW_SOURCE",Map.of(),false);}
             if(live.rows().size()!=1||!tab.equals(sheets.tabNameForGid(workspace,source.spreadsheetUrl(),source.gid())))
