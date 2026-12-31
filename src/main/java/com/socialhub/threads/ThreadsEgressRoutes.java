@@ -38,6 +38,7 @@ public class ThreadsEgressRoutes {
     private final HttpClient direct = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
             .followRedirects(HttpClient.Redirect.NEVER).build();
     private final Map<String, HttpClient> clients = new LinkedHashMap<>();
+    private final Map<String, ThreadsProxyConnectDiagnostic.Route> diagnosticRoutes = new LinkedHashMap<>();
     private boolean configValid = true;
     @Value("${app.meta.egress.max-accounts-per-route:5}")
     private int capacity = 5;
@@ -101,9 +102,11 @@ public class ThreadsEgressRoutes {
                     });
                 }
                 clients.put(key, builder.build());
+                diagnosticRoutes.put(key, new ThreadsProxyConnectDiagnostic.Route(host, port, username, password));
             }
         } catch (Exception e) {
             clients.clear();
+            diagnosticRoutes.clear();
             configValid = false;
             org.slf4j.LoggerFactory.getLogger(getClass()).warn("Threads egress configuration invalid; assigned routes unavailable");
         }
@@ -176,6 +179,14 @@ public class ThreadsEgressRoutes {
             if (!probeSlots.tryAcquire()) return new Probe(false,null,"PROBE_BUSY");
             try {
                 var result = probeClient(clients.get(key));
+                // Only refine an ambiguous manual route probe. Never call from
+                // forAccount(), grant verification, admission or publishing.
+                if ("CONNECTION_FAILED".equals(result.state())) {
+                    var diagnostic = ThreadsProxyConnectDiagnostic.inspect(diagnosticRoutes.get(key));
+                    log.info("[THREADS PROXY CONNECT] route={} state={} http={}",key,
+                            diagnostic.state(),diagnostic.httpStatus());
+                    result = refineProbe(result, diagnostic);
+                }
                 if (!"INTERRUPTED".equals(result.state())) {
                     health.put(key,new CachedProbe(result,System.nanoTime()));
                     log.info("[THREADS PROXY HEALTH] route={} state={} http={}",key,result.state(),result.httpStatus());
@@ -183,6 +194,20 @@ public class ThreadsEgressRoutes {
                 return result;
             } finally { probeSlots.release(); }
         } finally { lock.unlock(); }
+    }
+
+    static Probe refineProbe(Probe original, ThreadsProxyConnectDiagnostic.Result diagnostic) {
+        if (!"CONNECTION_FAILED".equals(original.state())) return original;
+        // A successful CONNECT alone is NOT a verified HTTPS/provider response.
+        // Refine only observed failures; do not mark a route or a grant healthy.
+        if ("PROXY_AUTH_REQUIRED".equals(diagnostic.state()) && Integer.valueOf(407).equals(diagnostic.httpStatus()))
+            return new Probe(false,407,"PROXY_AUTH_REQUIRED",System.currentTimeMillis());
+        return switch(diagnostic.state()) {
+            case "DNS_FAILURE", "CONNECT_FAILED", "CONNECT_TIMEOUT", "REQUEST_TIMEOUT" ->
+                    new Probe(false,null,diagnostic.state(),System.currentTimeMillis());
+            case "INTERRUPTED" -> new Probe(false,null,"INTERRUPTED");
+            default -> original;
+        };
     }
 
     static Probe probeClient(HttpClient client) {
