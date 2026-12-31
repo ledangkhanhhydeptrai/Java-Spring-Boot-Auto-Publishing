@@ -60,6 +60,20 @@ public class DriveMediaCenterService {
         }
         public DriveMediaRetryReason reason(){return reason;}
     }
+    /** Local, asset-specific failure; no grant, quota or generic provider failure is represented here.
+     * Safe to defer only that unbound draft row. It does not prove invalidity or permit publication. */
+    public static final class LocalVideoDeferred extends ApiException {
+        public enum Reason {
+            INPUT_SIZE_CHANGED, INPUT_CHECKSUM_CHANGED, INPUT_SIGNATURE_MISMATCH,
+            INPUT_PROBE, ENCODE, OUTPUT_PROBE, OUTPUT_VERIFY
+        }
+        private final Reason reason;
+        public LocalVideoDeferred(Reason reason) {
+            super(HttpStatus.SERVICE_UNAVAILABLE,"WAIT_VIDEO_NORMALIZATION");
+            this.reason=Objects.requireNonNull(reason);
+        }
+        public Reason reason(){return reason;}
+    }
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
     private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry;
     private final WorkspaceGoogleIdentityService identities;
@@ -597,11 +611,14 @@ public class DriveMediaCenterService {
     private final Map<String,CompanyThreadsLocalVideo.Reason> rejectedVideos=new LinkedHashMap<>(128,.75f,true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String,CompanyThreadsLocalVideo.Reason> e){return size()>2048;}
     };
-    private final Map<String,Long> localVideoRetry=new LinkedHashMap<>(128,.75f,true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<String,Long> e){return size()>2048;}
+    // Bounded, revision-keyed cooldown. Retain the precise local deferral signal during
+    // cooldown; otherwise the next scan would mistake the same asset for a global wait.
+    private record LocalVideoRetry(long at, LocalVideoDeferred.Reason reason) {}
+    private final Map<String,LocalVideoRetry> localVideoRetry=new LinkedHashMap<>(128,.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String,LocalVideoRetry> e){return size()>2048;}
     };
-    private void localVideoBackoff(String key){
-        synchronized(localVideoRetry){localVideoRetry.put(key,System.nanoTime());}
+    private void localVideoBackoff(String key,LocalVideoDeferred.Reason reason){
+        synchronized(localVideoRetry){localVideoRetry.put(key,new LocalVideoRetry(System.nanoTime(),reason));}
     }
     private String uploadLocalThreadsVideo(UUID workspace,DriveMediaPlan.Asset asset,String key) {
         synchronized(rejectedVideos){
@@ -609,9 +626,11 @@ public class DriveMediaCenterService {
             if(reason!=null) throw new VideoRejected(reason);
         }
         synchronized(localVideoRetry){
-            Long last=localVideoRetry.get(key);
-            if(last!=null && System.nanoTime()-last<java.util.concurrent.TimeUnit.MINUTES.toNanos(5))
+            LocalVideoRetry last=localVideoRetry.get(key);
+            if(last!=null && System.nanoTime()-last.at()<java.util.concurrent.TimeUnit.MINUTES.toNanos(5)) {
+                if(last.reason()!=null) throw new LocalVideoDeferred(last.reason());
                 throw new ThreadsVideoNormalizer.Pending();
+            }
             localVideoRetry.remove(key);
         }
         if(!CompanyThreadsLocalVideo.available()){
@@ -620,6 +639,7 @@ public class DriveMediaCenterService {
         }
         if(!largeVideoSlot.tryAcquire()) throw new ThreadsVideoNormalizer.Pending();
         java.nio.file.Path dir=null,original=null,prepared=null;
+        String stage="TEMP";
         try {
             var root=java.nio.file.Path.of(System.getProperty("java.io.tmpdir"));
             if(java.nio.file.Files.getFileStore(root).getUsableSpace()<asset.size()+CompanyThreadsLocalVideo.MAX_OUTPUT+2L*1024*1024*1024)
@@ -627,30 +647,52 @@ public class DriveMediaCenterService {
             dir=java.nio.file.Files.createTempDirectory(root,"socialhub-local-video-");
             original=java.nio.file.Files.createFile(dir.resolve("input.mov"));
             prepared=dir.resolve("prepared.mp4");
+            stage="DOWNLOAD";
             client(workspace).downloadLargeVideo(asset,original);
             verifyAssetGrant(workspace,asset);
             client(workspace).verifyRevision(asset);
+            stage="PREPARE";
             boolean copy;
             try {copy=CompanyThreadsLocalVideo.prepare(original,prepared);}
             catch(CompanyThreadsLocalVideo.Rejected ex){
                 synchronized(rejectedVideos){rejectedVideos.put(key,ex.reason);}
                 throw new VideoRejected(ex.reason);
             }
+            stage="OUTPUT";
             long size=java.nio.file.Files.size(prepared);
             log.info("[DRIVE CENTER] Threads local video prepared inputBytes={} outputBytes={} remuxed={}",asset.size(),size,copy);
             verifyAssetGrant(workspace,asset);
             client(workspace).verifyRevision(asset);
             String url;
             try {url=cloudinary.uploadLargeVideo(prepared,ThreadsVideoProfile.localPublicId(key),size);}
-            catch(IllegalStateException ex){if(Thread.currentThread().isInterrupted()) throw ex;localVideoBackoff(key);throw new ThreadsVideoNormalizer.Pending();}
+            catch(IllegalStateException ex){if(Thread.currentThread().isInterrupted()) throw ex;localVideoBackoff(key,null);throw new ThreadsVideoNormalizer.Pending();}
             verifyAssetGrant(workspace,asset);
             client(workspace).verifyRevision(asset);
             if(!videoNormalizer.localReceipt(key,url)) throw new IllegalStateException("Invalid local video delivery URL");
             return url;
+        }catch(BoundedVideoBody.VerificationFailure ex){
+            if(Thread.currentThread().isInterrupted()) throw new IllegalStateException("Threads video interrupted");
+            var reason=LocalVideoDeferred.Reason.valueOf(ex.reason.name());
+            localVideoBackoff(key,reason);
+            log.warn("[DRIVE CENTER] Threads local video deferred stage=DOWNLOAD_VERIFY reason={}",reason);
+            throw new LocalVideoDeferred(reason);
+        }catch(CompanyThreadsLocalVideo.PreparationFailure ex){
+            if(Thread.currentThread().isInterrupted()) throw new IllegalStateException("Threads video interrupted");
+            // A missing executable or failed launch is a host-wide problem, not a bad row.
+            if(ex.code==CompanyThreadsLocalVideo.FailureCode.PROCESS_START){
+                localVideoBackoff(key,null);
+                log.warn("[DRIVE CENTER] Threads local video deferred stage={} reason={}",ex.stage,ex.code);
+                throw new ThreadsVideoNormalizer.Pending();
+            }
+            var reason=LocalVideoDeferred.Reason.valueOf(ex.stage.name());
+            localVideoBackoff(key,reason);
+            log.warn("[DRIVE CENTER] Threads local video deferred stage={} reason={}",ex.stage,ex.code);
+            throw new LocalVideoDeferred(reason);
         }catch(java.io.IOException ex){
             if(Thread.currentThread().isInterrupted()) throw new IllegalStateException("Threads video interrupted");
-            localVideoBackoff(key);
-            log.warn("[DRIVE CENTER] Threads local video deferred type={}",ex.getClass().getSimpleName());
+            // Unknown filesystem/download failure stays fail-closed and retains the original cursor.
+            localVideoBackoff(key,null);
+            log.warn("[DRIVE CENTER] Threads local video deferred stage={} reason=IO type={}",stage,ex.getClass().getSimpleName());
             throw new ThreadsVideoNormalizer.Pending();
         }finally{
             for(var path:new java.nio.file.Path[]{prepared,original,dir}) if(path!=null)

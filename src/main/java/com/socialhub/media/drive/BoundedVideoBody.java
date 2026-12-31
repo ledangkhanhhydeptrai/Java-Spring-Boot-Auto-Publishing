@@ -65,19 +65,26 @@ final class BoundedVideoBody implements HttpResponse.BodySubscriber<Long>, AutoC
     }
     public synchronized void close(){if(!closed) fail(new IOException("Video transfer closed"));}
 
+    enum VerificationReason { INPUT_SIZE_CHANGED, INPUT_CHECKSUM_CHANGED, INPUT_SIGNATURE_MISMATCH }
+    static final class VerificationFailure extends IOException {
+        final VerificationReason reason;
+        VerificationFailure(VerificationReason reason) {super(reason.name());this.reason=reason;}
+    }
+
     static void verify(Path path,long expected,String md5) throws IOException {
-        if(Files.size(path)!=expected || md5==null)throw new IOException("Invalid video length or checksum");
+        if(Files.size(path)!=expected)throw new VerificationFailure(VerificationReason.INPUT_SIZE_CHANGED);
+        if(md5==null)throw new IOException("Missing video checksum");
         try(var in=Files.newInputStream(path)){
             MessageDigest digest=MessageDigest.getInstance("MD5");
             byte[] first=in.readNBytes(12);
-            if(first.length!=12 || first[4]!='f'||first[5]!='t'||first[6]!='y'||first[7]!='p')
-                throw new IOException("Video does not match ISO BMFF format");
+            boolean signature=first.length==12 && first[4]=='f' && first[5]=='t' && first[6]=='y' && first[7]=='p';
             digest.update(first);
             byte[] buf=new byte[64*1024];
             int n;
             while((n=in.read(buf))!=-1)digest.update(buf,0,n);
             if(!HexFormat.of().formatHex(digest.digest()).equalsIgnoreCase(md5))
-                throw new IOException("Drive video checksum changed");
+                throw new VerificationFailure(VerificationReason.INPUT_CHECKSUM_CHANGED);
+            if(!signature) throw new VerificationFailure(VerificationReason.INPUT_SIGNATURE_MISMATCH);
         }catch(NoSuchAlgorithmException e){throw new IllegalStateException("MD5 unavailable");}
     }
 }

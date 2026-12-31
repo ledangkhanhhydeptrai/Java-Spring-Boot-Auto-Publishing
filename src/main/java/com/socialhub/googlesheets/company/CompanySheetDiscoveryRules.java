@@ -22,6 +22,15 @@ public final class CompanySheetDiscoveryRules {
         }
         return null;
     }
+    static final String LOCAL_VIDEO_DEFERRED = "WAIT_MEDIA_DEFERRED";
+
+    // The existing durable cursor records progress over a deferred row. During that
+    // forward sweep, an ordered dispatch wait must not repeatedly rewind discovery.
+    // This does not relax the dispatch guard: the unbound earlier row still blocks publishing.
+    static boolean localDeferralInSweep(String previousState,int startRow,int localDeferredRows) {
+        return localDeferredRows>0 || (startRow>FIRST_ROW && LOCAL_VIDEO_DEFERRED.equals(previousState));
+    }
+
     public static int errorDelay(int consecutiveErrors) {
         if(consecutiveErrors<1) throw new IllegalArgumentException("Invalid error count");
         return Math.min(900, 30*(1 << Math.min(5,consecutiveErrors-1)));

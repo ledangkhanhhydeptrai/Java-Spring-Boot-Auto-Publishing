@@ -80,10 +80,10 @@ public class CompanySheetDraftService {
     }
 
     public record Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated,
-                         int deferredMediaRows, Integer mediaResumeRow, boolean mediaUploadRetry) {
+                         int deferredMediaRows, Integer mediaResumeRow, boolean mediaUploadRetry, int localVideoDeferredRows) {
         public Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated,
                       int deferredMediaRows) {
-            this(sourceId, importId, imported, nextRow, dispatchIntegrated, deferredMediaRows, null, false);
+            this(sourceId, importId, imported, nextRow, dispatchIntegrated, deferredMediaRows, null, false, 0);
         }
     }
 
@@ -464,8 +464,9 @@ public class CompanySheetDraftService {
                 int invalid = preparation == null ? 0 : preparation.invalidRows();
                 Integer resume = preparation == null ? null : preparation.resumeRow();
                 boolean uploadRetry = preparation != null && preparation.uploadRetry();
+                int localDeferred = preparation == null ? 0 : preparation.localVideoDeferredRows();
                 if (selected.isEmpty())
-                    return new Result(source, null, 0, p.nextRow(), false, invalid, resume, uploadRetry);
+                    return new Result(source, null, 0, p.nextRow(), false, invalid, resume, uploadRetry, localDeferred);
                 for (var row : selected) {
                     String media = CompanySheetDraftRules.mediaCell(row);
                     if (DriveMediaCenterService.containsDrive(media, "")) {
@@ -501,7 +502,7 @@ public class CompanySheetDraftService {
                             post, plan.heldRows().contains(row.rowNumber()) ? "CROSS_SOURCE_DUPLICATE" : null, row.subject()) != 1)
                         throw conflict("Không lưu được liên kết nguồn; rollback");
                 }
-                return new Result(source, imported.id(), selected.size(), p.nextRow(), false, invalid, resume, uploadRetry);
+                return new Result(source, imported.id(), selected.size(), p.nextRow(), false, invalid, resume, uploadRetry, localDeferred);
             }));
         } finally {
             slots.release();
@@ -608,6 +609,18 @@ public class CompanySheetDraftService {
                                 source, row.rowNumber(), media.column(), stage, ex.status.value(), pending.reason());
                         return batch.retryBefore(row.rowNumber());
                     }
+                    if (incremental && "THREADS".equals(platform) && "VIDEO".equals(media.expectedType())
+                            && "CONVERT".equals(stage) && ex instanceof DriveMediaCenterService.LocalVideoDeferred deferred
+                            && !Thread.currentThread().isInterrupted()) {
+                        // Discovery only: no row binding, no fake media mapping, no publish-order exception.
+                        // Count a failed attachment as a failed whole row and keep scanning within the same budget.
+                        batch.deferLocalVideo(row.rowNumber());
+                        valid = false;
+                        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                                "Company Sheet local video row deferred source={} row={} column={} stage={} reason={}",
+                                source, row.rowNumber(), media.column(), stage, deferred.reason());
+                        break;
+                    }
                     if (incremental && "THREADS".equals(platform)
                             && ex instanceof com.socialhub.media.service.implement.ThreadsVideoNormalizer.Pending
                             && !Thread.currentThread().isInterrupted()) {
@@ -632,9 +645,10 @@ public class CompanySheetDraftService {
             if (valid) batch.ready(row.rowNumber());
         }
         var result = batch.complete();
-        if (result.invalidRows() > 0) org.slf4j.LoggerFactory.getLogger(getClass()).info(
-                "Company Sheet media preparation source={} selected={} deferred={} ready={}",
-                source, rows.size(), result.invalidRows(), result.readyRows().size());
+        if (result.invalidRows() > 0 || result.localVideoDeferredRows() > 0)
+            org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                "Company Sheet media preparation source={} selected={} invalid={} localVideoDeferred={} ready={}",
+                source, rows.size(), result.invalidRows(), result.localVideoDeferredRows(), result.readyRows().size());
         return result;
     }
 

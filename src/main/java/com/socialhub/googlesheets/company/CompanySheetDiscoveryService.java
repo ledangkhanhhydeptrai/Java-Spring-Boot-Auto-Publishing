@@ -46,7 +46,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             int nextRow, OffsetDateTime nextDueAt, OffsetDateTime lastScanAt, OffsetDateTime lastCycleAt,
             String state, int lastPageImported, boolean scanLimitReached, int consecutiveErrors,
             boolean dispatchIntegrated) {}
-    private record Claim(UUID workspace,UUID source,UUID actor,int row,UUID token,int errors,OffsetDateTime claimedAt) {}
+    private record Claim(UUID workspace,UUID source,UUID actor,int row,UUID token,int errors,OffsetDateTime claimedAt,String previousState) {}
 
     public Status status(UUID w,UUID source) {
         access.admin(w);
@@ -158,6 +158,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                   AND s.desired_enabled AND d.auto_enabled AND d.actor_user_id=?
                   AND d.consecutive_errors=0 AND NOT d.last_scan_limit_reached
                   AND (d.lease_until IS NULL OR d.lease_until<=now())
+                  AND d.last_state<>'WAIT_MEDIA_DEFERRED'
                   AND (d.next_row>? OR d.last_state='WAIT_NEXT_CYCLE')
                 """,earlier,source,workspace,actor,earlier);
         LoggerFactory.getLogger(getClass()).info("Company Sheet ordered wait source={} candidateRow={} earlierRow={}",source,candidateRow,earlier);
@@ -195,9 +196,9 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                     updated_at=now()
                 FROM picked p,company_sheet_sources s
                 WHERE d.source_id=p.source_id AND s.id=d.source_id
-                RETURNING s.workspace_id,d.source_id,d.actor_user_id,d.next_row,d.lease_token,d.consecutive_errors,d.updated_at
+                RETURNING s.workspace_id,d.source_id,d.actor_user_id,d.next_row,d.lease_token,d.consecutive_errors,d.updated_at,d.last_state
                 """,(rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),
-                      rs.getInt(4),rs.getObject(5,UUID.class),rs.getInt(6),rs.getObject(7,OffsetDateTime.class)),drafts.importEnabled("FACEBOOK_PAGE"),drafts.importEnabled("FACEBOOK_GROUP"),token).stream().findFirst();
+                      rs.getInt(4),rs.getObject(5,UUID.class),rs.getInt(6),rs.getObject(7,OffsetDateTime.class),rs.getString(8)),drafts.importEnabled("FACEBOOK_PAGE"),drafts.importEnabled("FACEBOOK_GROUP"),token).stream().findFirst();
     }
 
     private void scan(Claim c) {
@@ -233,6 +234,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                     && "THREADS".equals(p.targetPlatform());
             int imported=0;
             int deferredMediaRows=0;
+            int localVideoDeferredRows=0;
             Integer mediaResumeRow=null;
             boolean mediaUploadRetry=false;
             if(p.eligible()>0) {
@@ -241,6 +243,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                         new CompanySheetDraftService.Request(c.row(),p.fingerprint(),true),c.token());
                 imported=r.imported();
                 deferredMediaRows=r.deferredMediaRows();
+                localVideoDeferredRows=r.localVideoDeferredRows();
                 mediaResumeRow=r.mediaResumeRow();
                 mediaUploadRetry=r.mediaUploadRetry();
             }
@@ -256,19 +259,24 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                 }
             }
             var next=CompanySheetDiscoveryRules.afterPage(nextRow);
+            boolean localDeferral=CompanySheetDiscoveryRules.localDeferralInSweep(
+                    c.previousState(),c.row(),localVideoDeferredRows);
             String state=p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
                     p.scanLimitReached()&&next.cycleComplete()?"SCAN_LIMIT":
                     mediaUploadRetry?"WAIT_DISCOVERY_ERROR":
+                    localDeferral?CompanySheetDiscoveryRules.LOCAL_VIDEO_DEFERRED:
                     mediaResumeRow!=null?"WAIT_MEDIA":
                     deferredMediaRows>0?"WAIT_MEDIA_INVALID":
                     next.cycleComplete()?"WAIT_NEXT_CYCLE":"WAIT_NEXT_PAGE";
-            // On a transient Threads media failure the affected row remains the cursor.
-            // A ready prefix may dispatch while that row waits; never skip it.
+            // Generic provider/auth/media pending keeps the previous retry behavior.
+            // An isolated local video failure leaves the row unbound and advances the
+            // durable discovery cursor; the next full cycle rechecks it. Ordering still
+            // blocks publication past an earlier unbound approved row.
             int delay=mediaUploadRetry?Math.max(120,next.delaySeconds()):
                     mediaResumeRow!=null?Math.max(15,next.delaySeconds()):next.delaySeconds();
-            if(mediaResumeRow!=null || mediaUploadRetry) LoggerFactory.getLogger(getClass()).info(
-                    "Company Sheet incremental source={} imported={} resumeRow={} uploadRetry={}",
-                    c.source(),imported,next.nextRow(),mediaUploadRetry);
+            if(mediaResumeRow!=null || mediaUploadRetry || localDeferral) LoggerFactory.getLogger(getClass()).info(
+                    "Company Sheet incremental source={} imported={} resumeRow={} uploadRetry={} localVideoDeferred={} cycleComplete={}",
+                    c.source(),imported,next.nextRow(),mediaUploadRetry,localVideoDeferredRows,next.cycleComplete());
             int advanced=db.update("""
                     UPDATE company_sheet_discovery SET next_row=?,
                       next_due_at=now()+make_interval(secs=>?),lease_token=NULL,lease_until=NULL,
@@ -284,7 +292,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                         UPDATE company_sheet_dispatch_status SET next_check_at=least(next_check_at,now()),updated_at=now()
                         WHERE source_id=? AND actor_user_id=? AND live_enabled
                           AND state IN ('IDLE','WAIT_NEW_CONTENT','WAIT_SCAN','WAIT_DISCOVERY_ERROR',
-                            'WAIT_EARLIER_APPROVED_ROW','SHEET_CAUGHT_UP','SHEET_COMPLETED_DRAFTS')
+                            'WAIT_EARLIER_APPROVED_ROW','SHEET_CAUGHT_UP','SHEET_COMPLETED_DRAFTS','SHEET_ACCOUNT_DELETED_PUBLISHED')
                         """,c.source(),c.actor());
             }
             // Informational read last: a quota refusal must not postpone a ready import.

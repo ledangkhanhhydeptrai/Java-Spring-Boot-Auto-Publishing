@@ -78,6 +78,7 @@ final class CompanySheetStateLabels {
             case "VIDEO_MAPPING_INVALID" -> "Cần kiểm tra ánh xạ video Cloudinary";
             case "WAIT_MEDIA" -> "Đang chuẩn bị ảnh/video — chờ lượt tiếp theo";
             case "CONFIRM_DRAFT" -> "Đang xác nhận bản nháp";
+            case "WAIT_MEDIA_DEFERRED" -> "Video chưa sẵn sàng — tiếp tục quét, giữ thứ tự đăng";
             case "WAIT_MEDIA_INVALID" -> "Có dòng media không hợp lệ — các dòng hợp lệ vẫn được xử lý";
             case "WAIT_NEXT_PAGE" -> "Chờ quét trang tiếp theo";
             case "WAIT_NEXT_CYCLE" -> "Chờ chu kỳ quét tiếp theo";

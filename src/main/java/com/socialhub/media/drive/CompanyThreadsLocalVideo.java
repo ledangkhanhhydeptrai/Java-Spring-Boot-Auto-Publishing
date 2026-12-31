@@ -23,6 +23,21 @@ final class CompanyThreadsLocalVideo {
         final Reason reason;
         Rejected(Reason reason) {super(reason.name());this.reason=reason;}
     }
+    enum Stage { INPUT_PROBE, ENCODE, OUTPUT_PROBE, OUTPUT_VERIFY }
+    enum FailureCode { PROCESS_EXIT, RESOURCE_LIMIT, PROCESS_START, INTERRUPTED, IO_OR_METADATA }
+    static final class ProcessFailure extends IOException {
+        final FailureCode code;
+        ProcessFailure(FailureCode code) {super(code.name());this.code=code;}
+    }
+    static final class PreparationFailure extends IOException {
+        final Stage stage;
+        final FailureCode code;
+        PreparationFailure(Stage stage, IOException cause) {
+            super(stage.name(),cause);
+            this.stage=stage;
+            this.code=cause instanceof ProcessFailure failure?failure.code:FailureCode.IO_OR_METADATA;
+        }
+    }
     record Info(double duration, int width, int height, double fps, String codec, String pixel,
                 String field, String sar, int rotation, long videoBitrate, boolean audio,
                 String audioCodec, int sampleRate, int channels, long audioBitrate) {}
@@ -100,54 +115,67 @@ final class CompanyThreadsLocalVideo {
     }
 
     static boolean prepare(Path input,Path output) throws IOException {
-        Info original=inspect(input);
-        boolean copy=canCopy(original,Files.size(input));
-        var cmd=new ArrayList<>(List.of("/usr/bin/ffmpeg","-hide_banner","-nostdin","-v","error","-xerror","-y",
-                "-max_alloc","134217728","-threads","2","-filter_threads","1",
-                "-protocol_whitelist","file,pipe","-f","mov","-enable_drefs","0","-use_absolute_path","0",
-                "-i",input.toString(),"-map","0:v:0","-map","0:a:0?","-map_metadata","-1","-map_chapters","-1"));
-        if(copy) cmd.addAll(List.of("-c","copy"));
-        else {
-            String filter="scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,setsar=1";
-            if(!"progressive".equals(original.field())) filter="bwdif=mode=send_frame:deint=interlaced,"+filter;
-            if(original.fps()<23) filter+=",fps=30";
-            if(original.fps()>60) filter+=",fps=60";
-            cmd.addAll(List.of("-vf",filter,"-c:v","libx264","-preset","fast","-crf","19","-maxrate","6M",
-                    "-bufsize","12M","-pix_fmt","yuv420p","-threads","2","-flags","+cgop",
-                    "-x264-params","open-gop=0:rc-lookahead=20","-g","120","-c:a","aac","-b:a","128k","-ar","48000","-ac",Integer.toString(Math.max(1,Math.min(2,original.channels())))));
+        Stage stage=Stage.INPUT_PROBE;
+        try {
+            Info original=inspect(input);
+            boolean copy=canCopy(original,Files.size(input));
+            stage=Stage.ENCODE;
+            var cmd=new ArrayList<>(List.of("/usr/bin/ffmpeg","-hide_banner","-nostdin","-v","error","-xerror","-y",
+                    "-max_alloc","134217728","-threads","2","-filter_threads","1",
+                    "-protocol_whitelist","file,pipe","-f","mov","-enable_drefs","0","-use_absolute_path","0",
+                    "-i",input.toString(),"-map","0:v:0","-map","0:a:0?","-map_metadata","-1","-map_chapters","-1"));
+            if(copy) cmd.addAll(List.of("-c","copy"));
+            else {
+                String filter="scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,setsar=1";
+                if(!"progressive".equals(original.field())) filter="bwdif=mode=send_frame:deint=interlaced,"+filter;
+                if(original.fps()<23) filter+=",fps=30";
+                if(original.fps()>60) filter+=",fps=60";
+                cmd.addAll(List.of("-vf",filter,"-c:v","libx264","-preset","fast","-crf","19","-maxrate","6M",
+                        "-bufsize","12M","-pix_fmt","yuv420p","-threads","2","-flags","+cgop",
+                        "-x264-params","open-gop=0:rc-lookahead=20","-g","120","-c:a","aac","-b:a","128k","-ar","48000","-ac",Integer.toString(Math.max(1,Math.min(2,original.channels())))));
+            }
+            cmd.addAll(List.of("-movflags","+faststart","-use_editlist","0","-f","mp4",output.toString()));
+            run(cmd,null,output,MAX_OUTPUT,Duration.ofMinutes(6));
+            long bytes=Files.size(output);
+            stage=Stage.OUTPUT_PROBE;
+            var result=inspect(output);
+            stage=Stage.OUTPUT_VERIFY;
+            double intended=original.rotation()%180==0?(double)original.width()/original.height():(double)original.height()/original.width();
+            double actual=(double)result.width()/result.height();
+            if(Math.abs(actual/intended-1)>0.02) throw new IOException("Prepared video aspect ratio changed");
+            // Never accept an encoder-truncated or silently shortened asset.
+            if(bytes<12||bytes>MAX_OUTPUT || !"h264".equals(result.codec()) || !"yuv420p".equals(result.pixel())
+                    || result.width()>1920 || result.height()>1920 || result.rotation()!=0
+                    || result.fps()<23||result.fps()>60||result.duration()>MAX_SECONDS
+                    || Math.abs(original.duration()-result.duration())>0.25
+                    || original.audio()!=result.audio()
+                    || (result.audio()&&(!"aac".equals(result.audioCodec())||result.sampleRate()>48000||result.channels()>2)))
+                throw new IOException("Prepared video verification failed");
+            return copy;
+        } catch (Rejected ex) {
+            throw ex;
+        } catch (IOException ex) {
+            throw new PreparationFailure(stage,ex);
         }
-        cmd.addAll(List.of("-movflags","+faststart","-use_editlist","0","-f","mp4",output.toString()));
-        run(cmd,null,output,MAX_OUTPUT,Duration.ofMinutes(6));
-        long bytes=Files.size(output);
-        var result=inspect(output);
-        double intended=original.rotation()%180==0?(double)original.width()/original.height():(double)original.height()/original.width();
-        double actual=(double)result.width()/result.height();
-        if(Math.abs(actual/intended-1)>0.02) throw new IOException("Prepared video aspect ratio changed");
-        // Never accept an encoder-truncated or silently shortened asset.
-        if(bytes<12||bytes>MAX_OUTPUT || !"h264".equals(result.codec()) || !"yuv420p".equals(result.pixel())
-                || result.width()>1920 || result.height()>1920 || result.rotation()!=0
-                || result.fps()<23||result.fps()>60||result.duration()>MAX_SECONDS
-                || Math.abs(original.duration()-result.duration())>0.25
-                || original.audio()!=result.audio()
-                || (result.audio()&&(!"aac".equals(result.audioCodec())||result.sampleRate()>48000||result.channels()>2)))
-            throw new IOException("Prepared video verification failed");
-        return copy;
     }
 
     /** Bounded process, no raw provider or file-name logs, kill on interruption/timeout. */
     private static void run(List<String> command,Path stdout,Path sizePath,long cap,Duration timeout) throws IOException {
         var pb=new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD);
         pb.redirectOutput(stdout==null?ProcessBuilder.Redirect.DISCARD:ProcessBuilder.Redirect.to(stdout.toFile()));
-        Process p=pb.start();
+        Process p;
+        try {p=pb.start();}
+        catch(IOException ex){throw new ProcessFailure(FailureCode.PROCESS_START);}
         try {
             p.getOutputStream().close();
             long deadline=System.nanoTime()+timeout.toNanos();
             while(!p.waitFor(200,TimeUnit.MILLISECONDS)){
                 if(System.nanoTime()>=deadline || (Files.exists(sizePath)&&Files.size(sizePath)>cap))
-                    throw new IOException("Video preparation resource limit");
+                    throw new ProcessFailure(FailureCode.RESOURCE_LIMIT);
             }
-            if(p.exitValue()!=0 || Files.size(sizePath)>cap) throw new IOException("Video preparation command failed");
-        }catch(InterruptedException ex){Thread.currentThread().interrupt();throw new IOException("Video preparation interrupted");}
+            if(p.exitValue()!=0) throw new ProcessFailure(FailureCode.PROCESS_EXIT);
+            if(Files.size(sizePath)>cap) throw new ProcessFailure(FailureCode.RESOURCE_LIMIT);
+        }catch(InterruptedException ex){Thread.currentThread().interrupt();throw new ProcessFailure(FailureCode.INTERRUPTED);}
         finally {
             if(p.isAlive()){
                 p.destroyForcibly();
