@@ -129,11 +129,17 @@ final class ThreadsReplyGrant {
             Thread.currentThread().interrupt();
             return result(Outcome.INTERRUPTED, -1);
         } catch (IOException e) {
-            return new Verification(Outcome.TEMPORARY_UNAVAILABLE,-1,-1,-1,ThreadsEgressRoutes.transportFailure(e));
+            String state = ThreadsEgressRoutes.transportFailure(e);
+            return new Verification(Outcome.TEMPORARY_UNAVAILABLE,
+                    "PROXY_AUTH_REQUIRED".equals(state) ? 407 : -1,-1,-1,state);
         } catch (RuntimeException e) {
             return result(Outcome.UNEXPECTED_RESPONSE, -1);
         }
         int status = response.statusCode();
+        // HTTP 407 is a proxy challenge, not an authenticated Meta grant response.
+        // Never interpret a proxy's body as provider policy or authorization evidence.
+        if (status == 407)
+            return new Verification(Outcome.TEMPORARY_UNAVAILABLE,407,-1,-1,"PROXY_AUTH_REQUIRED");
         JsonNode body = null;
         try { body = json.readTree(response.body()); }
         catch (IOException | RuntimeException ignored) { /* Only sanitized numeric diagnostics. */ }

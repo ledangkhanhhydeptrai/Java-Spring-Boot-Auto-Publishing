@@ -257,7 +257,8 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
         if(results.stream().anyMatch(ThreadsReplyGrant.Verification::verified)) return State.HEALTHY;
         if(results.stream().allMatch(r->r.outcome()==ThreadsReplyGrant.Outcome.TEMPORARY_UNAVAILABLE
                 && r.code()<=0 && r.subcode()<=0
-                && (r.http()==-1 || r.http()==408 || r.http()>=500 && r.http()<=599)))
+                && (r.http()==-1 || r.http()==408 || r.http()>=500 && r.http()<=599
+                || r.http()==407 && "PROXY_AUTH_REQUIRED".equals(r.transportState()))))
             return State.TECHNICAL_UNAVAILABLE;
         return State.CHECK_REQUIRED;
     }

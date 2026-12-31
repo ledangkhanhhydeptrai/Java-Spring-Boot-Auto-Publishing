@@ -203,7 +203,9 @@ public class ThreadsEgressRoutes {
             Thread.currentThread().interrupt();
             return new Probe(false,null,"INTERRUPTED");
         } catch (Exception e) {
-            return new Probe(false,null,transportFailure(e),System.currentTimeMillis());
+            String state = transportFailure(e);
+            return new Probe(false,"PROXY_AUTH_REQUIRED".equals(state) ? 407 : null,
+                    state,System.currentTimeMillis());
         }
     }
 
@@ -216,6 +218,10 @@ public class ThreadsEgressRoutes {
             if (e instanceof UnknownHostException || e instanceof java.nio.channels.UnresolvedAddressException) return "DNS_FAILURE";
             if (e instanceof SSLException) return "TLS_FAILURE";
             if (e instanceof ConnectException || e instanceof NoRouteToHostException) return "CONNECT_FAILED";
+            // HttpClient may surface a CONNECT denial as a plain IOException.
+            // Recognize only its exact 407 form; do not log or return exception text.
+            if (e.getClass() == java.io.IOException.class && "Tunnel failed, got: 407".equals(e.getMessage()))
+                return "PROXY_AUTH_REQUIRED";
         }
         return "CONNECTION_FAILED";
     }

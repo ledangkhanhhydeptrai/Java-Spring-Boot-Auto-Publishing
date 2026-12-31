@@ -75,6 +75,24 @@ public final class ThreadsProxyHealthSmoke {
         clients.put("fixture-a",next);
         check(routes.probe("fixture-a").reachable() && next.calls==1);
         check(ThreadsEgressRoutes.probeClient(new Fake(new Reply(407,""))).state().equals("PROXY_AUTH_REQUIRED"));
+        var denied = ThreadsEgressRoutes.probeClient(new Fake(new IOException("outer",
+                new IOException("Tunnel failed, got: 407"))));
+        check(!denied.reachable() && denied.httpStatus()==407 && denied.state().equals("PROXY_AUTH_REQUIRED"));
+        check(ThreadsEgressRoutes.probeClient(new Fake(new IOException("fixture contains 407"))).state().equals("CONNECTION_FAILED"));
+        check(ThreadsEgressRoutes.probeClient(new Fake(new IOException("Tunnel failed, got: 502"))).state().equals("CONNECTION_FAILED"));
+        var proxyDenied = ThreadsReplyGrant.verify(new Fake(new Reply(407,"{\"error\":{\"code\":190}}")),
+            JSON,APP,"fixture-secret","100","fixture-token",false,false);
+        check(proxyDenied.outcome()==ThreadsReplyGrant.Outcome.TEMPORARY_UNAVAILABLE);
+        check(proxyDenied.http()==407 && proxyDenied.code()==-1 && proxyDenied.subcode()==-1);
+        check("PROXY_AUTH_REQUIRED".equals(proxyDenied.transportState()));
+        check(ThreadsAppAvailability.classify(List.of(proxyDenied))==ThreadsAppAvailability.State.TECHNICAL_UNAVAILABLE);
+        var proxyException = ThreadsReplyGrant.verify(new Fake(new IOException("Tunnel failed, got: 407")),
+            JSON,APP,"fixture-secret","100","fixture-token",false,false);
+        check(proxyException.equals(proxyDenied));
+        check(ThreadsAppAvailability.classify(List.of(new ThreadsReplyGrant.Verification(
+            ThreadsReplyGrant.Outcome.TEMPORARY_UNAVAILABLE,407,-1,-1)))==ThreadsAppAvailability.State.CHECK_REQUIRED);
+        check(ThreadsAppAvailability.classify(List.of(new ThreadsReplyGrant.Verification(
+            ThreadsReplyGrant.Outcome.PROVIDER_REJECTED,400,190,-1)))==ThreadsAppAvailability.State.CHECK_REQUIRED);
         check(ThreadsEgressRoutes.probeClient(new Fake(new Reply(429,""))).state().equals("RATE_LIMITED"));
         check(!ThreadsEgressRoutes.probeClient(new Fake(new Reply(503,""))).reachable());
         check(ThreadsEgressRoutes.probeClient(new Fake(new Reply(408,""))).state().equals("REQUEST_TIMEOUT"));
@@ -103,7 +121,7 @@ public final class ThreadsProxyHealthSmoke {
         var a=account(APP); var held=account(APP); var quarantined=account(OTHER);
         var verified=new ThreadsReplyGrant.Verification(ThreadsReplyGrant.Outcome.VERIFIED,200,-1,-1);
         availability.observe(APP,ThreadsAppAvailability.State.HEALTHY);
-        availability.recordProbe(APP,sample(a),transientResult);
+        availability.recordProbe(APP,sample(a),proxyDenied);
         check(!availability.allows(a));
         check(!availability.claimGate().admissions().containsKey(a.id));
         check(routes.probe("fixture-a").reachable() && !availability.allows(a));
