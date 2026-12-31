@@ -17,22 +17,25 @@ import org.springframework.web.bind.annotation.RestController;
 public class ThreadsAccountProtectionController {
     private final JdbcTemplate db;
     private final AccessService access;
+    private final ThreadsAppRegistry apps;
 
-    public ThreadsAccountProtectionController(JdbcTemplate db, AccessService access) {
+    public ThreadsAccountProtectionController(JdbcTemplate db, AccessService access, ThreadsAppRegistry apps) {
         this.db = db;
         this.access = access;
+        this.apps = apps;
     }
 
     public record Account(UUID workspaceId, String workspaceName, UUID accountId, String displayName,
                           String brandName, String connectionStatus, String protectionState,
                           String incidentState, Integer httpStatus, String providerCode, String providerSubcode,
-                          OffsetDateTime incidentAt, OffsetDateTime lastConnectedAt, OffsetDateTime tokenExpiresAt) {}
+                          OffsetDateTime incidentAt, OffsetDateTime lastConnectedAt, OffsetDateTime tokenExpiresAt,
+                          String appId, String appName) {}
     public record Snapshot(OffsetDateTime snapshotAt, List<Account> accounts) {}
 
     // OWNER/ADMIN only, identical scope to the existing alert endpoint. A token is never selected or returned.
     static final String ACCOUNTS_SQL = """
         SELECT w.id AS workspace_id, w.name AS workspace_name, a.id AS account_id, a.display_name,
-               b.brand_name, a.status AS connection_status,
+               b.brand_name, a.status AS connection_status, a.threads_oauth_app_id,
                nullif(btrim(a.access_token_encrypted),'') IS NOT NULL AS has_token,
                a.token_expires_at, a.last_connected_at,
                h.state AS incident_state, h.http_status, h.provider_code, h.provider_subcode,
@@ -65,14 +68,24 @@ public class ThreadsAccountProtectionController {
             String subcode = numeric(rs.getString("provider_subcode"));
             // Preserve the restriction even if the token expires or is reauthorized.
             String state = classify(status, rs.getBoolean("has_token"), expiry, incident, subcode, changed, connected, now);
+            Issuer issuer = issuer(rs.getString("threads_oauth_app_id"), apps);
             return new Account(rs.getObject("workspace_id", UUID.class), rs.getString("workspace_name"),
                 rs.getObject("account_id", UUID.class), rs.getString("display_name"), rs.getString("brand_name"),
                 status, state, ThreadsAccountHealth.restrictedIncident(incident, subcode) ? "ACTIVITY_RESTRICTED" : incident,
                 rs.getObject("http_status", Integer.class),
                 numeric(rs.getString("provider_code")),
-                subcode, changed, connected, expiry);
+                subcode, changed, connected, expiry, issuer.appId(), issuer.appName());
         }, actor);
         return new Snapshot(now, List.copyOf(accounts));
+    }
+
+    // Stored OAuth provenance only. Never infer issuer from the legacy routing fallback.
+    record Issuer(String appId, String appName) {}
+
+    static Issuer issuer(String storedId, ThreadsAppRegistry apps) {
+        if (storedId == null || !storedId.matches("[0-9]{1,64}")) return new Issuer(null, null);
+        String name = apps.appName(storedId);
+        return new Issuer(storedId, name == null || name.isBlank() ? null : name);
     }
 
     private static String numeric(String value) {
