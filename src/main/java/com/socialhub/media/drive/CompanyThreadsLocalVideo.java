@@ -15,6 +15,8 @@ import java.util.concurrent.TimeUnit;
 final class CompanyThreadsLocalVideo {
     static final long MAX_OUTPUT = 250_000_000L;
     static final int MAX_SECONDS = 300;
+    static final int MAX_ENCODE_TIMEOUT_SECONDS = 360;
+    static final String ENCODE_PRESET = "veryfast";
     private static final long MAX_PIXELS = 9_000_000L;
     private static final long MAX_PROBE = 256*1024L;
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -24,18 +26,29 @@ final class CompanyThreadsLocalVideo {
         Rejected(Reason reason) {super(reason.name());this.reason=reason;}
     }
     enum Stage { INPUT_PROBE, ENCODE, OUTPUT_PROBE, OUTPUT_VERIFY }
-    enum FailureCode { PROCESS_EXIT, RESOURCE_LIMIT, PROCESS_START, INTERRUPTED, IO_OR_METADATA }
+    enum FailureCode { PROCESS_EXIT, PROCESS_TIMEOUT, ENCODE_TIMEOUT, OUTPUT_SIZE_LIMIT, PROCESS_START, INTERRUPTED, IO_OR_METADATA }
+    /** Numeric diagnostics only; never include raw filenames, command arguments or provider output. */
+    record ProcessMetrics(long elapsedMs, long outputBytes, long capBytes, long timeoutMs) {}
+    private static final ProcessMetrics UNKNOWN_METRICS=new ProcessMetrics(-1,-1,-1,-1);
     static final class ProcessFailure extends IOException {
         final FailureCode code;
-        ProcessFailure(FailureCode code) {super(code.name());this.code=code;}
+        final ProcessMetrics metrics;
+        ProcessFailure(FailureCode code,ProcessMetrics metrics) {super(code.name());this.code=code;this.metrics=metrics;}
     }
     static final class PreparationFailure extends IOException {
         final Stage stage;
         final FailureCode code;
+        final ProcessMetrics metrics;
         PreparationFailure(Stage stage, IOException cause) {
             super(stage.name(),cause);
             this.stage=stage;
-            this.code=cause instanceof ProcessFailure failure?failure.code:FailureCode.IO_OR_METADATA;
+            if(cause instanceof ProcessFailure failure){
+                this.code=stage==Stage.ENCODE && failure.code==FailureCode.PROCESS_TIMEOUT?FailureCode.ENCODE_TIMEOUT:failure.code;
+                this.metrics=failure.metrics;
+            }else{
+                this.code=FailureCode.IO_OR_METADATA;
+                this.metrics=UNKNOWN_METRICS;
+            }
         }
     }
     record Info(double duration, int width, int height, double fps, String codec, String pixel,
@@ -114,7 +127,20 @@ final class CompanyThreadsLocalVideo {
                     && v.channels()>=1&&v.channels()<=2&&v.audioBitrate()>0&&v.audioBitrate()<=128_000));
     }
 
+    static Duration encodeTimeout(int seconds){
+        // The discovery worker has a finite lease and shares capacity with other brands.
+        // A shorter operational deadline is allowed; never extend the V114.4 ceiling here.
+        if(seconds<60 || seconds>MAX_ENCODE_TIMEOUT_SECONDS)
+            throw new IllegalArgumentException("Threads local video encode timeout must be 60..360 seconds");
+        return Duration.ofSeconds(seconds);
+    }
+
     static boolean prepare(Path input,Path output) throws IOException {
+        return prepare(input,output,MAX_ENCODE_TIMEOUT_SECONDS);
+    }
+
+    static boolean prepare(Path input,Path output,int timeoutSeconds) throws IOException {
+        Duration timeout=encodeTimeout(timeoutSeconds);
         Stage stage=Stage.INPUT_PROBE;
         try {
             Info original=inspect(input);
@@ -130,12 +156,12 @@ final class CompanyThreadsLocalVideo {
                 if(!"progressive".equals(original.field())) filter="bwdif=mode=send_frame:deint=interlaced,"+filter;
                 if(original.fps()<23) filter+=",fps=30";
                 if(original.fps()>60) filter+=",fps=60";
-                cmd.addAll(List.of("-vf",filter,"-c:v","libx264","-preset","fast","-crf","19","-maxrate","6M",
+                cmd.addAll(List.of("-vf",filter,"-c:v","libx264","-preset",ENCODE_PRESET,"-crf","19","-maxrate","6M",
                         "-bufsize","12M","-pix_fmt","yuv420p","-threads","2","-flags","+cgop",
                         "-x264-params","open-gop=0:rc-lookahead=20","-g","120","-c:a","aac","-b:a","128k","-ar","48000","-ac",Integer.toString(Math.max(1,Math.min(2,original.channels())))));
             }
             cmd.addAll(List.of("-movflags","+faststart","-use_editlist","0","-f","mp4",output.toString()));
-            run(cmd,null,output,MAX_OUTPUT,Duration.ofMinutes(6));
+            run(cmd,null,output,MAX_OUTPUT,timeout);
             long bytes=Files.size(output);
             stage=Stage.OUTPUT_PROBE;
             var result=inspect(output);
@@ -159,24 +185,48 @@ final class CompanyThreadsLocalVideo {
         }
     }
 
-    /** Bounded process, no raw provider or file-name logs, kill on interruption/timeout. */
-    private static void run(List<String> command,Path stdout,Path sizePath,long cap,Duration timeout) throws IOException {
+    private static long observedBytes(Path path) throws IOException {
+        try {return Files.size(path);}
+        catch(java.nio.file.NoSuchFileException ex){return -1;}
+    }
+
+    private static ProcessFailure processFailure(FailureCode code,long start,long bytes,long cap,Duration timeout){
+        return new ProcessFailure(code,new ProcessMetrics(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start),
+                bytes,cap,timeout.toMillis()));
+    }
+
+    /** Bounded process, no raw provider or file-name logs, kill on interruption/timeout.
+     * Package-private for deterministic process-limit regression tests. */
+    static void run(List<String> command,Path stdout,Path sizePath,long cap,Duration timeout) throws IOException {
+        if(cap<=0 || timeout.isZero() || timeout.isNegative()) throw new IllegalArgumentException("Invalid process budget");
         var pb=new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD);
         pb.redirectOutput(stdout==null?ProcessBuilder.Redirect.DISCARD:ProcessBuilder.Redirect.to(stdout.toFile()));
+        long start=System.nanoTime();
         Process p;
         try {p=pb.start();}
-        catch(IOException ex){throw new ProcessFailure(FailureCode.PROCESS_START);}
+        catch(IOException ex){throw processFailure(FailureCode.PROCESS_START,start,-1,cap,timeout);}
+        long bytes=-1;
         try {
             p.getOutputStream().close();
-            long deadline=System.nanoTime()+timeout.toNanos();
-            while(!p.waitFor(200,TimeUnit.MILLISECONDS)){
-                if(System.nanoTime()>=deadline || (Files.exists(sizePath)&&Files.size(sizePath)>cap))
-                    throw new ProcessFailure(FailureCode.RESOURCE_LIMIT);
+            long budget=timeout.toNanos();
+            while(true){
+                bytes=observedBytes(sizePath);
+                if(bytes>cap) throw processFailure(FailureCode.OUTPUT_SIZE_LIMIT,start,bytes,cap,timeout);
+                long remaining=budget-(System.nanoTime()-start);
+                if(remaining<=0) throw processFailure(FailureCode.PROCESS_TIMEOUT,start,bytes,cap,timeout);
+                if(!p.waitFor(Math.min(remaining,TimeUnit.MILLISECONDS.toNanos(200)),TimeUnit.NANOSECONDS)) continue;
+                // Check the cap again after exit, including a fast writer that exceeded it
+                // between polling ticks. Never select an oversized or truncated asset.
+                bytes=observedBytes(sizePath);
+                if(bytes>cap) throw processFailure(FailureCode.OUTPUT_SIZE_LIMIT,start,bytes,cap,timeout);
+                if(p.exitValue()!=0) throw processFailure(FailureCode.PROCESS_EXIT,start,bytes,cap,timeout);
+                if(bytes<0) throw new IOException("Missing process output");
+                return;
             }
-            if(p.exitValue()!=0) throw new ProcessFailure(FailureCode.PROCESS_EXIT);
-            if(Files.size(sizePath)>cap) throw new ProcessFailure(FailureCode.RESOURCE_LIMIT);
-        }catch(InterruptedException ex){Thread.currentThread().interrupt();throw new ProcessFailure(FailureCode.INTERRUPTED);}
-        finally {
+        }catch(InterruptedException ex){
+            Thread.currentThread().interrupt();
+            throw processFailure(FailureCode.INTERRUPTED,start,bytes,cap,timeout);
+        }finally {
             if(p.isAlive()){
                 p.destroyForcibly();
                 try{p.waitFor(5,TimeUnit.SECONDS);}catch(InterruptedException ex){Thread.currentThread().interrupt();}

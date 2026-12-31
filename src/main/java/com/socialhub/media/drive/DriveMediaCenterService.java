@@ -100,6 +100,12 @@ public class DriveMediaCenterService {
     @Value("${app.media.drive-center.company-transfer-video-mb:954}") private int companyTransferVideoMb;
     @Value("${app.media.drive-center.threads-local-video-enabled:false}") private boolean localVideoEnabled;
     @Value("${app.media.drive-center.threads-local-video-input-mib:2048}") private int localVideoInputMiB;
+    private int localVideoEncodeTimeoutSeconds=CompanyThreadsLocalVideo.MAX_ENCODE_TIMEOUT_SECONDS;
+    @Value("${app.media.drive-center.threads-local-video-encode-timeout-seconds:360}")
+    void localVideoEncodeTimeoutSeconds(int seconds){
+        CompanyThreadsLocalVideo.encodeTimeout(seconds); // reject invalid configuration at startup
+        localVideoEncodeTimeoutSeconds=seconds;
+    }
     @Value("${app.facebook.graph-version:v23.0}") private String facebookGraphVersion;
     private DriveMediaPlan.Limits companyLimits(String platform) {
         if(localVideoEnabled && "THREADS".equals(platform)) return CompanyMediaSizePolicy.localThreads(localVideoInputMiB,limits());
@@ -653,14 +659,17 @@ public class DriveMediaCenterService {
             client(workspace).verifyRevision(asset);
             stage="PREPARE";
             boolean copy;
-            try {copy=CompanyThreadsLocalVideo.prepare(original,prepared);}
+            long prepareStarted=System.nanoTime();
+            try {copy=CompanyThreadsLocalVideo.prepare(original,prepared,localVideoEncodeTimeoutSeconds);}
             catch(CompanyThreadsLocalVideo.Rejected ex){
                 synchronized(rejectedVideos){rejectedVideos.put(key,ex.reason);}
                 throw new VideoRejected(ex.reason);
             }
             stage="OUTPUT";
             long size=java.nio.file.Files.size(prepared);
-            log.info("[DRIVE CENTER] Threads local video prepared inputBytes={} outputBytes={} remuxed={}",asset.size(),size,copy);
+            log.info("[DRIVE CENTER] Threads local video prepared inputBytes={} outputBytes={} remuxed={} preset={} preparationMs={}",
+                    asset.size(),size,copy,copy?"copy":CompanyThreadsLocalVideo.ENCODE_PRESET,
+                    java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-prepareStarted));
             verifyAssetGrant(workspace,asset);
             client(workspace).verifyRevision(asset);
             String url;
@@ -678,15 +687,16 @@ public class DriveMediaCenterService {
             throw new LocalVideoDeferred(reason);
         }catch(CompanyThreadsLocalVideo.PreparationFailure ex){
             if(Thread.currentThread().isInterrupted()) throw new IllegalStateException("Threads video interrupted");
+            var metrics=ex.metrics;
+            log.warn("[DRIVE CENTER] Threads local video deferred stage={} reason={} elapsedMs={} outputBytes={} capBytes={} timeoutMs={} inputBytes={}",
+                    ex.stage,ex.code,metrics.elapsedMs(),metrics.outputBytes(),metrics.capBytes(),metrics.timeoutMs(),asset.size());
             // A missing executable or failed launch is a host-wide problem, not a bad row.
             if(ex.code==CompanyThreadsLocalVideo.FailureCode.PROCESS_START){
                 localVideoBackoff(key,null);
-                log.warn("[DRIVE CENTER] Threads local video deferred stage={} reason={}",ex.stage,ex.code);
                 throw new ThreadsVideoNormalizer.Pending();
             }
             var reason=LocalVideoDeferred.Reason.valueOf(ex.stage.name());
             localVideoBackoff(key,reason);
-            log.warn("[DRIVE CENTER] Threads local video deferred stage={} reason={}",ex.stage,ex.code);
             throw new LocalVideoDeferred(reason);
         }catch(java.io.IOException ex){
             if(Thread.currentThread().isInterrupted()) throw new IllegalStateException("Threads video interrupted");
