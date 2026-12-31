@@ -8,6 +8,13 @@ import org.springframework.stereotype.Service;
 
 import java.net.*;
 import java.net.http.HttpClient;
+import java.net.http.HttpTimeoutException;
+import java.net.http.HttpConnectTimeoutException;
+import javax.net.ssl.SSLException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.*;
@@ -130,38 +137,87 @@ public class ThreadsEgressRoutes {
         return clients.get(keys.getFirst());
     }
 
-    public record Probe(boolean reachable, Integer httpStatus, String state) {
+    // Diagnostics only. Never consulted by publishing, routing or assignment admission.
+    private static final URI PROBE_URI = URI.create("https://graph.threads.com/");
+    private static final long COOLDOWN = TimeUnit.SECONDS.toNanos(60);
+    private static final long RATE_COOLDOWN = TimeUnit.MINUTES.toNanos(15);
+    private static final long FRESHNESS = TimeUnit.MINUTES.toNanos(5);
+    private final Map<String, CachedProbe> health = new ConcurrentHashMap<>();
+    private final Map<String, ReentrantLock> probeLocks = new ConcurrentHashMap<>();
+    private final Semaphore probeSlots = new Semaphore(2);
+    private record CachedProbe(Probe result, long completedNanos) {}
+    public record Probe(boolean reachable, Integer httpStatus, String state, Long checkedAt) {
+        public Probe(boolean reachable, Integer httpStatus, String state) {
+            this(reachable,httpStatus,state,null);
+        }
+    }
+
+    public Map<String,Probe> healthSnapshot() {
+        Map<String,Probe> result = new LinkedHashMap<>();
+        for (String key : keys()) {
+            var cached = health.get(key);
+            if (cached == null) result.put(key,new Probe(false,null,"UNKNOWN"));
+            else if (System.nanoTime()-cached.completedNanos() >= FRESHNESS)
+                result.put(key,new Probe(false,null,"STALE",cached.result().checkedAt()));
+            else result.put(key,cached.result());
+        }
+        return Collections.unmodifiableMap(result);
     }
 
     public Probe probe(String key) {
-        if (!known(key)) return new Probe(false, null, "ROUTE_UNAVAILABLE");
+        if (!known(key)) return new Probe(false,null,"ROUTE_UNAVAILABLE");
+        var lock = probeLocks.computeIfAbsent(key,k->new ReentrantLock());
+        if (!lock.tryLock()) return new Probe(false,null,"PROBE_BUSY");
         try {
-            var request = HttpRequest.newBuilder(URI.create("https://graph.threads.net/"))
-                    .timeout(Duration.ofSeconds(12)).GET().build();
-            int status = clients.get(key).send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
-            boolean reachable = status >= 200 && status < 500 && status != 407 && status != 429;
-            return new Probe(reachable, status, reachable ? "HTTP_REACHED" : "HTTP_UNAVAILABLE");
+            var cached = health.get(key);
+            if (cached != null && System.nanoTime()-cached.completedNanos() <
+                    ("RATE_LIMITED".equals(cached.result().state()) ? RATE_COOLDOWN : COOLDOWN))
+                return cached.result();
+            if (!probeSlots.tryAcquire()) return new Probe(false,null,"PROBE_BUSY");
+            try {
+                var result = probeClient(clients.get(key));
+                if (!"INTERRUPTED".equals(result.state())) {
+                    health.put(key,new CachedProbe(result,System.nanoTime()));
+                    log.info("[THREADS PROXY HEALTH] route={} state={} http={}",key,result.state(),result.httpStatus());
+                }
+                return result;
+            } finally { probeSlots.release(); }
+        } finally { lock.unlock(); }
+    }
+
+    static Probe probeClient(HttpClient client) {
+        if (client.followRedirects()!=HttpClient.Redirect.NEVER)
+            return new Probe(false,null,"ROUTE_UNAVAILABLE");
+        try {
+            // Same HTTPS origin as debug_token, without credentials or redirects.
+            var request = HttpRequest.newBuilder(PROBE_URI).timeout(Duration.ofSeconds(12)).GET().build();
+            int status = client.send(request,HttpResponse.BodyHandlers.discarding()).statusCode();
+            String state = switch(status) {
+                case 407 -> "PROXY_AUTH_REQUIRED";
+                case 408 -> "REQUEST_TIMEOUT";
+                case 429 -> "RATE_LIMITED";
+                default -> status >= 200 && status < 500 ? "HTTP_REACHED" : "HTTP_UNAVAILABLE";
+            };
+            return new Probe("HTTP_REACHED".equals(state),status,state,System.currentTimeMillis());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return new Probe(false, null, "INTERRUPTED");
+            return new Probe(false,null,"INTERRUPTED");
         } catch (Exception e) {
-            Throwable cause = e.getCause();
-            Throwable detail = cause == null ? e : cause;
-
-            log.warn(
-                    "Threads egress probe failed | route={}, exception={}, cause={}, frames={}",
-                    key,
-                    e.getClass().getSimpleName(),
-                    detail.getClass().getSimpleName(),
-                    Arrays.toString(
-                            Arrays.stream(detail.getStackTrace())
-                                    .limit(8)
-                                    .toArray(StackTraceElement[]::new)
-                    )
-            );
-
-            return new Probe(false, null, "CONNECTION_FAILED");
+            return new Probe(false,null,transportFailure(e),System.currentTimeMillis());
         }
+    }
+
+    // Never return/log exception messages, URLs, proxy addresses or token-bearing requests.
+    static String transportFailure(Throwable error) {
+        Throwable e=error;
+        for (int i=0;e!=null && i<12;i++,e=e.getCause()) {
+            if (e instanceof HttpConnectTimeoutException) return "CONNECT_TIMEOUT";
+            if (e instanceof HttpTimeoutException || e instanceof SocketTimeoutException) return "REQUEST_TIMEOUT";
+            if (e instanceof UnknownHostException || e instanceof java.nio.channels.UnresolvedAddressException) return "DNS_FAILURE";
+            if (e instanceof SSLException) return "TLS_FAILURE";
+            if (e instanceof ConnectException || e instanceof NoRouteToHostException) return "CONNECT_FAILED";
+        }
+        return "CONNECTION_FAILED";
     }
 
     /**

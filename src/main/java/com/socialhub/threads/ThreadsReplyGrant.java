@@ -38,7 +38,10 @@ final class ThreadsReplyGrant {
         Outcome(String redirect) { this.redirect = redirect; }
     }
 
-    record Verification(Outcome outcome, int http, int code, int subcode) {
+    record Verification(Outcome outcome, int http, int code, int subcode, String transportState) {
+        Verification(Outcome outcome, int http, int code, int subcode) {
+            this(outcome,http,code,subcode,null);
+        }
         boolean verified() { return outcome == Outcome.VERIFIED; }
     }
 
@@ -126,7 +129,7 @@ final class ThreadsReplyGrant {
             Thread.currentThread().interrupt();
             return result(Outcome.INTERRUPTED, -1);
         } catch (IOException e) {
-            return result(Outcome.TEMPORARY_UNAVAILABLE, -1);
+            return new Verification(Outcome.TEMPORARY_UNAVAILABLE,-1,-1,-1,ThreadsEgressRoutes.transportFailure(e));
         } catch (RuntimeException e) {
             return result(Outcome.UNEXPECTED_RESPONSE, -1);
         }

@@ -119,6 +119,10 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
         """ + HEALTH_GUARD + privacyGuard("?") + " ORDER BY a.id";
 
     private long interval() { return Math.max(60000, Math.min(intervalMs, 900000)); }
+    // Only transient failures recheck sooner. No changes to grant admission, rate holds or sticky policy failures.
+    static long recheckDelay(State state,long interval) {
+        return state==State.TECHNICAL_UNAVAILABLE ? Math.min(interval,120000) : interval;
+    }
     @Override public boolean isAutoStartup() { return true; }
     @Override public synchronized void start() {
         if (!enabled || isRunning()) return;
@@ -188,7 +192,7 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
         var due=samples.stream().filter(s->{
             var g=grants.get(s.id());
             return g==null || !g.matches(s) || (g.observation().state()!=State.CHECK_REQUIRED
-                    && !g.observation().checkedAt().plusMillis(interval()).isAfter(clock.instant()));
+                    && !g.observation().checkedAt().plusMillis(recheckDelay(g.observation().state(),interval())).isAfter(clock.instant()));
         }).sorted(Comparator.<Sample,Instant>comparing(s->{
             var g=grants.get(s.id());
             return g==null || !g.matches(s) ? Instant.MIN : g.observation().checkedAt();
@@ -237,9 +241,10 @@ public final class ThreadsAppAvailability implements SmartLifecycle {
                 && old.observation().state()==State.CHECK_REQUIRED) return;
         var previous=grants.put(sample.id(),new Grant(sample.id(),sample.issuer(),appId,sample.subject(),
                 digest(sample.encrypted()),sample.expiresAt(),sample.grantStartedAt(),new Observation(state,clock.instant()),result));
-        if(previous==null || previous.observation().state()!=state)
-            log.info("[THREADS APP HEALTH] appId={} accountId={} state={} http={} code={} subcode={}",
-                    appId,sample.id(),state,result.http(),result.code(),result.subcode());
+        if(previous==null || previous.observation().state()!=state
+                || !Objects.equals(previous.verification().transportState(),result.transportState()))
+            log.info("[THREADS APP HEALTH] appId={} accountId={} state={} http={} code={} subcode={} transport={}",
+                    appId,sample.id(),state,result.http(),result.code(),result.subcode(),result.transportState());
     }
 
     static State classify(List<ThreadsReplyGrant.Verification> results) {

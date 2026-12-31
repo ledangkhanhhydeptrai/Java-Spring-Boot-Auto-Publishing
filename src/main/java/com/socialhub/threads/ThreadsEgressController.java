@@ -46,7 +46,12 @@ public class ThreadsEgressController {
         a.tokenExpiresAt=r.getObject("token_expires_at",OffsetDateTime.class);
         return a;
     }
-    public record View(boolean configValid,List<String> proxyKeys,int capacity,List<Account> accounts){}
+    public record View(boolean configValid,List<String> proxyKeys,int capacity,List<Account> accounts,
+                       Map<String,ThreadsEgressRoutes.Probe> routeHealth){
+        public View(boolean configValid,List<String> proxyKeys,int capacity,List<Account> accounts){
+            this(configValid,proxyKeys,capacity,accounts,Map.of());
+        }
+    }
     public record Assign(String proxyKey,String expectedProxyKey){}
     private static ApiException conflict(String msg){return new ApiException(HttpStatus.CONFLICT,msg);}
     @GetMapping
@@ -62,13 +67,17 @@ public class ThreadsEgressController {
             return new Account(a.id,a.displayName,row.proxyKey(),eligibility.appId(),eligibility.appName(),
                     eligibility.provenIssuer(),eligibility.eligible(),eligibility.reason());
         }).toList();
-        return new View(routes.configured(),routes.keys(),routes.capacity(),accounts);
+        return new View(routes.configured(),routes.keys(),routes.capacity(),accounts,routes.healthSnapshot());
     }
     @GetMapping("/routes/{key}/health")
     public ThreadsEgressRoutes.Probe health(@PathVariable("workspaceId") UUID w,@PathVariable("key") String key){
         access.admin(w);
         if(!routes.known(key))throw conflict("Proxy chưa được cấu hình");
-        return routes.probe(key);
+        // A credential-free diagnostic is independent of account eligibility.
+        try(var lease=MaintenanceGate.tryEnter()){
+            if(lease==null)throw conflict("Đang bảo trì");
+            return routes.probe(key);
+        }
     }
     @PutMapping("/accounts/{accountId}")
     public View assign(@PathVariable("workspaceId") UUID w,@PathVariable("accountId") UUID account,@RequestBody Assign req){

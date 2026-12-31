@@ -135,34 +135,107 @@ class ThreadsAppAvailabilityTest {
         assertEquals("456",b.threadsOauthAppId);
     }
     @Test void eligibilityRequiresExactGrantAndDatabaseAdmission() {
+        var a = account("123");
+        UUID workspace = UUID.randomUUID();
+
         class AdmissionDb extends JdbcTemplate {
-            boolean permitted=true;
-            @Override public <T> T queryForObject(String sql, Class<T> type, Object... args) {
-                assertTrue(sql.contains("sha256"));
+            boolean permitted = true;
+
+            private String currentDigest() {
+                try {
+                    return java.util.HexFormat.of().formatHex(
+                        java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(a.accessTokenEncrypted.getBytes(
+                                java.nio.charset.StandardCharsets.UTF_8)));
+                } catch (java.security.NoSuchAlgorithmException e) {
+                    throw new AssertionError(e);
+                }
+            }
+
+            private boolean matchesGrant(Object[] args, int offset) {
+                return java.util.Objects.equals(a.id, args[offset])
+                    && java.util.Objects.equals(a.threadsOauthAppId, args[offset + 1])
+                    && java.util.Objects.equals(a.externalAccountId, args[offset + 2])
+                    && java.util.Objects.equals(currentDigest(), args[offset + 3])
+                    && java.util.Objects.equals(a.threadsOauthAppId, args[offset + 4])
+                    && java.util.Objects.equals(a.tokenExpiresAt, args[offset + 5])
+                    && java.util.Objects.equals(a.threadsOauthGrantStartedAt, args[offset + 6])
+                    && args[offset + 7] instanceof OffsetDateTime validUntil
+                    && validUntil.toInstant().isAfter(clock.now);
+            }
+
+            @Override
+            public <T> T queryForObject(String sql, Class<T> type, Object... args) {
+                assertTrue(sql.contains("encode(sha256(convert_to(a.access_token_encrypted,'UTF8')),'hex')=v.token_digest"));
                 assertTrue(sql.contains("threads_privacy_requests"));
                 assertTrue(sql.contains("threads_account_health_alerts"));
-                return type.cast(permitted);
+
+                boolean allowed;
+
+                if (sql.contains("a.workspace_id=?")) {
+                    assertEquals(10, args.length);
+
+                    allowed = permitted
+                        && a.id.equals(args[0])
+                        && workspace.equals(args[1])
+                        && matchesGrant(args, 2);
+                } else {
+                    assertEquals(17, args.length);
+
+                    allowed = permitted
+                        && a.id.equals(args[0])
+                        && matchesGrant(args, 1)
+                        && matchesGrant(args, 9);
+                }
+
+                return type.cast(allowed);
             }
         }
-        var admissionDb=new AdmissionDb();
-        var worker=new ThreadsAppAvailability(apps,admissionDb,new ObjectMapper(),mock(ThreadsEgressRoutes.class),clock);
-        ReflectionTestUtils.setField(worker,"enabled",true);
-        var a=account("123");
-        UUID workspace=UUID.randomUUID();
-        assertFalse(worker.eligibleForAllocation(workspace,a.id));
-        worker.recordProbe("123",sample(a),v(ThreadsReplyGrant.Outcome.VERIFIED,200,-1,-1));
-        worker.observe("123",ThreadsAppAvailability.State.HEALTHY);
-        var claim=worker.claimGate();
-        assertTrue(worker.eligibility(workspace,a).eligible());
-        assertTrue(worker.stillAllowed(a.id,claim));
-        admissionDb.permitted=false;
-        assertEquals("ACCOUNT_HELD",worker.eligibility(workspace,a).reason());
-        assertFalse(worker.stillAllowed(a.id,claim));
-        admissionDb.permitted=true;
-        a.accessTokenEncrypted="new-token";
-        assertFalse(worker.eligibleForAllocation(workspace,a.id));
+
+        var admissionDb = new AdmissionDb();
+
+        var worker = new ThreadsAppAvailability(
+            apps, admissionDb, new ObjectMapper(),
+            mock(ThreadsEgressRoutes.class), clock);
+
+        ReflectionTestUtils.setField(worker, "enabled", true);
+
+        assertFalse(worker.eligibleForAllocation(workspace, a.id));
+
+        worker.recordProbe("123", sample(a),
+            v(ThreadsReplyGrant.Outcome.VERIFIED, 200, -1, -1));
+
+        worker.observe("123", ThreadsAppAvailability.State.HEALTHY);
+
+        var claim = worker.claimGate();
+
+        assertTrue(worker.eligibility(workspace, a).eligible());
+        assertTrue(worker.stillAllowed(a.id, claim));
+
+        admissionDb.permitted = false;
+
+        assertEquals("ACCOUNT_HELD",
+            worker.eligibility(workspace, a).reason());
+
+        assertFalse(worker.stillAllowed(a.id, claim));
+
+        admissionDb.permitted = true;
+        a.accessTokenEncrypted = "new-token";
+
+        assertFalse(worker.eligibleForAllocation(workspace, a.id));
+        assertFalse(worker.eligibility(workspace, a).eligible());
+        assertFalse(worker.stillAllowed(a.id, claim));
         assertFalse(claim.matches(a));
+
+        worker.recordProbe("123", sample(a),
+            v(ThreadsReplyGrant.Outcome.VERIFIED, 200, -1, -1));
+
+        assertTrue(worker.eligibleForAllocation(workspace, a.id));
+        assertTrue(worker.eligibility(workspace, a).eligible());
+        assertFalse(worker.stillAllowed(a.id, claim));
+        assertTrue(worker.stillAllowed(a.id, worker.claimGate()));
     }
+
     @Test void unknownAndStaleDoNotPermitNewClaims() {
         enabled();
         var a=account("123");
