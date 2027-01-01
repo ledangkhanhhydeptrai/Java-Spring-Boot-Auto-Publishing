@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /** Only server-owned, revision-verified MP4/MOV files. No network inputs or publish calls. */
 final class CompanyThreadsLocalVideo {
@@ -26,7 +27,10 @@ final class CompanyThreadsLocalVideo {
         Rejected(Reason reason) {super(reason.name());this.reason=reason;}
     }
     enum Stage { INPUT_PROBE, ENCODE, OUTPUT_PROBE, OUTPUT_VERIFY }
-    enum FailureCode { PROCESS_EXIT, PROCESS_TIMEOUT, ENCODE_TIMEOUT, OUTPUT_SIZE_LIMIT, PROCESS_START, INTERRUPTED, IO_OR_METADATA }
+    enum FailureCode { PROCESS_EXIT, PROCESS_TIMEOUT, ENCODE_TIMEOUT, OUTPUT_SIZE_LIMIT, PROCESS_START, INTERRUPTED, IO_OR_METADATA,
+        OUTPUT_ASPECT_MISMATCH, OUTPUT_BYTES_INVALID, OUTPUT_VIDEO_CODEC, OUTPUT_PIXEL_FORMAT,
+        OUTPUT_DIMENSIONS, OUTPUT_ROTATION, OUTPUT_FPS, OUTPUT_DURATION_LIMIT,
+        OUTPUT_DURATION_MISMATCH, OUTPUT_AUDIO_PRESENCE, OUTPUT_AUDIO_FORMAT, OUTPUT_PROBE_REJECTED }
     /** Numeric diagnostics only; never include raw filenames, command arguments or provider output. */
     record ProcessMetrics(long elapsedMs, long outputBytes, long capBytes, long timeoutMs) {}
     private static final ProcessMetrics UNKNOWN_METRICS=new ProcessMetrics(-1,-1,-1,-1);
@@ -35,14 +39,44 @@ final class CompanyThreadsLocalVideo {
         final ProcessMetrics metrics;
         ProcessFailure(FailureCode code,ProcessMetrics metrics) {super(code.name());this.code=code;this.metrics=metrics;}
     }
+    /** Only numbers/booleans: ffprobe strings and paths must not enter logs. */
+    record VerificationDetails(boolean streamCopy, long inputDurationMs, long outputDurationMs,
+                               long inputFpsMilli, long outputFpsMilli, int inputWidth, int inputHeight,
+                               int outputWidth, int outputHeight, int inputRotation, int outputRotation,
+                               boolean inputAudio, boolean outputAudio, int outputSampleRate, int outputChannels) {
+        static VerificationDetails of(Info input, Info output, boolean copy) {
+            return new VerificationDetails(copy,Math.round(input.duration()*1000),Math.round(output.duration()*1000),
+                    Math.round(input.fps()*1000),Math.round(output.fps()*1000),input.width(),input.height(),
+                    output.width(),output.height(),input.rotation(),output.rotation(),input.audio(),output.audio(),
+                    output.sampleRate(),output.channels());
+        }
+    }
+    static final class VerificationFailure extends IOException {
+        final FailureCode code;
+        final ProcessMetrics metrics;
+        final VerificationDetails details;
+        VerificationFailure(FailureCode code, ProcessMetrics metrics, VerificationDetails details) {
+            super(code.name());this.code=code;this.metrics=metrics;this.details=details;
+        }
+    }
     static final class PreparationFailure extends IOException {
         final Stage stage;
         final FailureCode code;
         final ProcessMetrics metrics;
+        final VerificationDetails verification;
+        final Reason probeRejection;
         PreparationFailure(Stage stage, IOException cause) {
             super(stage.name(),cause);
             this.stage=stage;
-            if(cause instanceof ProcessFailure failure){
+            this.verification=cause instanceof VerificationFailure failure?failure.details:null;
+            this.probeRejection=cause instanceof Rejected rejection?rejection.reason:null;
+            if(cause instanceof VerificationFailure failure){
+                this.code=failure.code;
+                this.metrics=failure.metrics;
+            }else if(cause instanceof Rejected){
+                this.code=FailureCode.OUTPUT_PROBE_REJECTED;
+                this.metrics=UNKNOWN_METRICS;
+            }else if(cause instanceof ProcessFailure failure){
                 this.code=stage==Stage.ENCODE && failure.code==FailureCode.PROCESS_TIMEOUT?FailureCode.ENCODE_TIMEOUT:failure.code;
                 this.metrics=failure.metrics;
             }else{
@@ -140,12 +174,67 @@ final class CompanyThreadsLocalVideo {
     }
 
     static boolean prepare(Path input,Path output,int timeoutSeconds) throws IOException {
+        return prepare(input,output,timeoutSeconds,failure->{});
+    }
+
+    /**
+     * One original-file re-encode at most, only after a typed duration verification
+     * failure on an otherwise completed remux. The second encode shares the first
+     * encode's wall-clock budget (including time spent probing that first output).
+     * No retry on I/O, process, probe, interruption or other validation failures.
+     */
+    static boolean prepare(Path input,Path output,int timeoutSeconds,
+                           Consumer<VerificationFailure> onFallback) throws IOException {
         Duration timeout=encodeTimeout(timeoutSeconds);
-        Stage stage=Stage.INPUT_PROBE;
+        Info original;
+        boolean copy;
         try {
-            Info original=inspect(input);
-            boolean copy=canCopy(original,Files.size(input));
-            stage=Stage.ENCODE;
+            original=inspect(input);
+            copy=canCopy(original,Files.size(input));
+        } catch(Rejected ex) {
+            throw ex;
+        } catch(IOException ex) {
+            throw new PreparationFailure(Stage.INPUT_PROBE,ex);
+        }
+        long start=System.nanoTime();
+        try {
+            prepareAttempt(input,output,original,copy,timeout);
+            return copy;
+        } catch(PreparationFailure ex) {
+            if(!copy || ex.stage!=Stage.OUTPUT_VERIFY || ex.code!=FailureCode.OUTPUT_DURATION_MISMATCH
+                    || !(ex.getCause() instanceof VerificationFailure failure)
+                    || Thread.currentThread().isInterrupted()) throw ex;
+            Duration remaining=remainingEncodeBudget(timeout,start,System.nanoTime());
+            if(remaining.isZero()) throw ex;
+            onFallback.accept(failure);
+            try {
+                // Do not leave the rejected remux at the target or count its bytes
+                // toward the second attempt's output cap.
+                Files.delete(output);
+            } catch(IOException cleanup) {
+                throw new PreparationFailure(Stage.ENCODE,cleanup);
+            }
+            remaining=remainingEncodeBudget(timeout,start,System.nanoTime());
+            if(remaining.isZero() || Thread.currentThread().isInterrupted()) throw ex;
+            try {
+                prepareAttempt(input,output,original,false,remaining);
+                return false;
+            } catch(PreparationFailure retry) {
+                retry.addSuppressed(ex);
+                throw retry;
+            }
+        }
+    }
+
+    static Duration remainingEncodeBudget(Duration timeout,long start,long now) {
+        return Duration.ofNanos(Math.max(0,timeout.toNanos()-(now-start)));
+    }
+
+    private static void prepareAttempt(Path input,Path output,Info original,boolean copy,Duration timeout)
+            throws PreparationFailure {
+        Stage stage=Stage.ENCODE;
+        long start=System.nanoTime();
+        try {
             var cmd=new ArrayList<>(List.of("/usr/bin/ffmpeg","-hide_banner","-nostdin","-v","error","-xerror","-y",
                     "-max_alloc","134217728","-threads","2","-filter_threads","1",
                     "-protocol_whitelist","file,pipe","-f","mov","-enable_drefs","0","-use_absolute_path","0",
@@ -166,23 +255,35 @@ final class CompanyThreadsLocalVideo {
             stage=Stage.OUTPUT_PROBE;
             var result=inspect(output);
             stage=Stage.OUTPUT_VERIFY;
-            double intended=original.rotation()%180==0?(double)original.width()/original.height():(double)original.height()/original.width();
-            double actual=(double)result.width()/result.height();
-            if(Math.abs(actual/intended-1)>0.02) throw new IOException("Prepared video aspect ratio changed");
-            // Never accept an encoder-truncated or silently shortened asset.
-            if(bytes<12||bytes>MAX_OUTPUT || !"h264".equals(result.codec()) || !"yuv420p".equals(result.pixel())
-                    || result.width()>1920 || result.height()>1920 || result.rotation()!=0
-                    || result.fps()<23||result.fps()>60||result.duration()>MAX_SECONDS
-                    || Math.abs(original.duration()-result.duration())>0.25
-                    || original.audio()!=result.audio()
-                    || (result.audio()&&(!"aac".equals(result.audioCodec())||result.sampleRate()>48000||result.channels()>2)))
-                throw new IOException("Prepared video verification failed");
-            return copy;
-        } catch (Rejected ex) {
-            throw ex;
-        } catch (IOException ex) {
+            verifyOutput(original,result,bytes,copy,new ProcessMetrics(
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start),bytes,MAX_OUTPUT,timeout.toMillis()));
+        } catch(IOException ex) {
+            // An output probe rejection concerns the generated artifact, not the
+            // verified source. Do not permanently cache it as a rejected input.
             throw new PreparationFailure(stage,ex);
         }
+    }
+
+    static void verifyOutput(Info original,Info result,long bytes,boolean copy,ProcessMetrics metrics)
+            throws VerificationFailure {
+        double intended=original.rotation()%180==0?(double)original.width()/original.height():(double)original.height()/original.width();
+        double actual=(double)result.width()/result.height();
+        FailureCode code=null;
+        // Same predicates and thresholds as V114.10; all must pass.
+        if(Math.abs(actual/intended-1)>0.02) code=FailureCode.OUTPUT_ASPECT_MISMATCH;
+        else if(bytes<12||bytes>MAX_OUTPUT) code=FailureCode.OUTPUT_BYTES_INVALID;
+        else if(!"h264".equals(result.codec())) code=FailureCode.OUTPUT_VIDEO_CODEC;
+        else if(!"yuv420p".equals(result.pixel())) code=FailureCode.OUTPUT_PIXEL_FORMAT;
+        else if(result.width()>1920||result.height()>1920) code=FailureCode.OUTPUT_DIMENSIONS;
+        else if(result.rotation()!=0) code=FailureCode.OUTPUT_ROTATION;
+        else if(result.fps()<23||result.fps()>60) code=FailureCode.OUTPUT_FPS;
+        else if(result.duration()>MAX_SECONDS) code=FailureCode.OUTPUT_DURATION_LIMIT;
+        else if(original.audio()!=result.audio()) code=FailureCode.OUTPUT_AUDIO_PRESENCE;
+        else if(result.audio()&&(!"aac".equals(result.audioCodec())||result.sampleRate()>48000||result.channels()>2))
+            code=FailureCode.OUTPUT_AUDIO_FORMAT;
+        // Only allow the duration fallback if all other verification checks passed.
+        else if(Math.abs(original.duration()-result.duration())>0.25) code=FailureCode.OUTPUT_DURATION_MISMATCH;
+        if(code!=null) throw new VerificationFailure(code,metrics,VerificationDetails.of(original,result,copy));
     }
 
     private static long observedBytes(Path path) throws IOException {

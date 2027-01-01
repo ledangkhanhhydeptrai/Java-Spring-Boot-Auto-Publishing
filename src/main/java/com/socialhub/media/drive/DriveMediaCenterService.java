@@ -660,7 +660,9 @@ public class DriveMediaCenterService {
             stage="PREPARE";
             boolean copy;
             long prepareStarted=System.nanoTime();
-            try {copy=CompanyThreadsLocalVideo.prepare(original,prepared,localVideoEncodeTimeoutSeconds);}
+            try {copy=CompanyThreadsLocalVideo.prepare(original,prepared,localVideoEncodeTimeoutSeconds,failure->
+                    log.info("[DRIVE CENTER] Threads local video remux fallback reason={} metrics={} verification={}",
+                            failure.code,failure.metrics,failure.details));}
             catch(CompanyThreadsLocalVideo.Rejected ex){
                 synchronized(rejectedVideos){rejectedVideos.put(key,ex.reason);}
                 throw new VideoRejected(ex.reason);
@@ -688,8 +690,8 @@ public class DriveMediaCenterService {
         }catch(CompanyThreadsLocalVideo.PreparationFailure ex){
             if(Thread.currentThread().isInterrupted()) throw new IllegalStateException("Threads video interrupted");
             var metrics=ex.metrics;
-            log.warn("[DRIVE CENTER] Threads local video deferred stage={} reason={} elapsedMs={} outputBytes={} capBytes={} timeoutMs={} inputBytes={}",
-                    ex.stage,ex.code,metrics.elapsedMs(),metrics.outputBytes(),metrics.capBytes(),metrics.timeoutMs(),asset.size());
+            log.warn("[DRIVE CENTER] Threads local video deferred stage={} reason={} elapsedMs={} outputBytes={} capBytes={} timeoutMs={} inputBytes={} verification={} probeRejection={}",
+                    ex.stage,ex.code,metrics.elapsedMs(),metrics.outputBytes(),metrics.capBytes(),metrics.timeoutMs(),asset.size(),ex.verification,ex.probeRejection);
             // A missing executable or failed launch is a host-wide problem, not a bad row.
             if(ex.code==CompanyThreadsLocalVideo.FailureCode.PROCESS_START){
                 localVideoBackoff(key,null);
