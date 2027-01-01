@@ -10,17 +10,24 @@ public final class CompanyMediaSizePolicy {
     static final long TRANSPORT_VIDEO_MAX = 95 * MIB; // existing small byte-array route
     static final long TRANSPORT_IMAGE_MAX = 10 * MIB; // DriveMediaPlan.Limits
     static final long THREADS_VIDEO_MAX = 1_000_000_000L;
-    static final long THREADS_LOCAL_INPUT_MAX = 2048 * MIB;
+    static final long LEGACY_LOCAL_INPUT_MAX = 2048 * MIB;
+    // Absolute transport safety ceiling, not Meta delivery policy.
+    static final long THREADS_LOCAL_INPUT_MAX = 8192 * MIB;
+    static final long MAX_PLAN_BYTES = 8192 * MIB;
     static final long THREADS_IMAGE_MAX = 8_000_000L;
     static final long THREADS_IMAGE_INPUT_MAX = 50 * MIB;
     private CompanyMediaSizePolicy() {}
 
     static DriveMediaPlan.Limits localThreads(int inputMiB, DriveMediaPlan.Limits legacy) {
-        if(inputMiB<1 || inputMiB>2048) throw new IllegalArgumentException("Invalid local video input budget");
+        return localThreads(inputMiB,legacy,false);
+    }
+
+    static DriveMediaPlan.Limits localThreads(int inputMiB, DriveMediaPlan.Limits legacy, boolean privateStorage) {
+        if(inputMiB<1 || inputMiB>(privateStorage?8192:2048)) throw new IllegalArgumentException("Invalid local video input budget");
         var base=resolve("THREADS",null,954,legacy);
         long input=inputMiB*MIB;
         return new DriveMediaPlan.Limits(base.maxFiles(),base.maxEntries(),base.maxDepth(),base.maxImage(),input,
-                Math.min(4096*MIB,Math.multiplyExact((long)base.maxFiles(),Math.max(input,base.maxImage()))));
+                Math.min(Math.max(4096*MIB,input),Math.multiplyExact((long)base.maxFiles(),Math.max(input,base.maxImage()))));
     }
 
     static DriveMediaPlan.Limits resolve(String platform, String graphVersion, int transferVideoMb,

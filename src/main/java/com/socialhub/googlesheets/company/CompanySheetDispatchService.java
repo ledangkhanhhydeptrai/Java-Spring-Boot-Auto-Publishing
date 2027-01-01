@@ -533,6 +533,11 @@ public class CompanySheetDispatchService implements DisposableBean {
         }catch(GoogleSheetsReadGuard.ReadWait wait){
             state(s,"WAIT_GOOGLE_READ_QUOTA",CompanySheetDiscoveryRules.readDelay(wait.retryAfterSeconds()));
         }catch(ApiException e){
+            if("THREADS".equals(s.platform()) && e instanceof com.socialhub.media.drive.DriveMediaCenterService.VideoRejected rejected
+                    && "VIDEO_DURATION_EXCEEDED".equals(rejected.reason)){
+                state(s,CompanySheetDiscoveryRules.ORDER_DURATION,CompanySheetDiscoveryRules.DURATION_RECHECK_SECONDS);
+                return;
+            }
             String message=e.getMessage();
             String code=message!=null && message.matches("[A-Z_]{1,45}")?message:"CHECK_REQUIRED";
             if(e.status==HttpStatus.FORBIDDEN||e.status==HttpStatus.UNAUTHORIZED)code="AUTH_REQUIRED";

@@ -119,7 +119,14 @@ public class DriveMediaCenterService {
     }
     @Value("${app.facebook.graph-version:v23.0}") private String facebookGraphVersion;
     private DriveMediaPlan.Limits companyLimits(String platform) {
-        if(localVideoEnabled && "THREADS".equals(platform)) return CompanyMediaSizePolicy.localThreads(localVideoInputMiB,limits());
+        if(localVideoEnabled && "THREADS".equals(platform)){
+            boolean privateStorage=selfHostedWrite(true);
+            var bounds=CompanyMediaSizePolicy.localThreads(localVideoInputMiB,limits(),privateStorage);
+            if(privateStorage) return new DriveMediaPlan.Limits(bounds.maxFiles(),bounds.maxEntries(),bounds.maxDepth(),
+                    Math.min(bounds.maxImage(),selfHosted.originalMaxBytes()),
+                    Math.min(bounds.maxVideo(),selfHosted.originalMaxBytes()),bounds.maxTotal());
+            return bounds;
+        }
         return CompanyMediaSizePolicy.resolve(platform,facebookGraphVersion,companyTransferVideoMb,limits());
     }
     public DriveMediaCenterService(GoogleDriveMediaClient drive,CloudinaryStorageService cloudinary,AccessService access,JdbcTemplate db,DriveRootRegistry registry,WorkspaceGoogleIdentityService identities,ThreadsVideoNormalizer videoNormalizer){this.drive=drive;this.cloudinary=cloudinary;this.access=access;this.db=db;this.registry=registry;this.identities=identities;this.videoNormalizer=videoNormalizer;}
@@ -148,6 +155,7 @@ public class DriveMediaCenterService {
     private DriveMediaPlan.Limits limits(){
         if(maxImage>10) throw new IllegalArgumentException("Legacy Drive image transport limit exceeded");
         if(maxVideo>95) throw new IllegalArgumentException("Legacy Drive video transport limit exceeded");
+        if(maxVideo>2048||maxTotal>4096)throw new IllegalArgumentException("Invalid legacy Drive media limits");
         return new DriveMediaPlan.Limits(maxFiles,maxEntries,maxDepth,maxImage*1048576L,maxVideo*1048576L,maxTotal*1048576L);
     }
     private DriveMediaPlan.Plan plan(UUID workspace,Cells cells){
@@ -657,7 +665,7 @@ public class DriveMediaCenterService {
             }
             localVideoRetry.remove(key);
         }
-        if(!CompanyThreadsLocalVideo.available()){
+        if(!selfHostedWrite(true) && !CompanyThreadsLocalVideo.available()){
             log.warn("[DRIVE CENTER] Threads local video deferred reason=FFMPEG_NOT_INSTALLED");
             throw new ThreadsVideoNormalizer.Pending();
         }
@@ -666,19 +674,46 @@ public class DriveMediaCenterService {
         String stage="TEMP";
         try {
             var root=java.nio.file.Path.of(System.getProperty("java.io.tmpdir"));
-            if(java.nio.file.Files.getFileStore(root).getUsableSpace()<asset.size()+CompanyThreadsLocalVideo.MAX_OUTPUT+2L*1024*1024*1024)
+            boolean archive=selfHostedWrite(true);
+            java.nio.file.Path input=null;
+            if(archive){
+                stage="ORIGINAL_LOOKUP";
+                verifyAssetGrant(workspace,asset);
+                client(workspace).verifyRevision(asset);
+                input=selfHosted.findOriginal(workspace,rejectionKey,asset.size(),asset.md5());
+                selfHosted.requireOriginalVideoSpace(root,input==null?asset.size():0,CompanyThreadsLocalVideo.MAX_OUTPUT);
+            }else if(java.nio.file.Files.getFileStore(root).getUsableSpace()<asset.size()+CompanyThreadsLocalVideo.MAX_OUTPUT+2L*1024*1024*1024)
                 throw new ThreadsVideoNormalizer.Pending();
             dir=java.nio.file.Files.createTempDirectory(root,"socialhub-local-video-");
-            original=java.nio.file.Files.createFile(dir.resolve("input.mov"));
             prepared=dir.resolve("prepared.mp4");
-            stage="DOWNLOAD";
-            client(workspace).downloadLargeVideo(asset,original);
+            if(input==null){
+                original=java.nio.file.Files.createFile(dir.resolve("input.mov"));
+                stage="DOWNLOAD";
+                client(workspace).downloadLargeVideo(asset,original);
+                verifyAssetGrant(workspace,asset);
+                client(workspace).verifyRevision(asset);
+                input=original;
+                if(archive){
+                    stage="ORIGINAL_ARCHIVE";
+                    try(var in=java.nio.file.Files.newInputStream(original)){
+                        input=selfHosted.putOriginal(workspace,rejectionKey,in,asset.size(),asset.md5());
+                    }
+                    // Only the scratch path is deleted. Never delete the archived source.
+                    java.nio.file.Files.delete(original);
+                    original=null;
+                    log.info("[DRIVE CENTER] Private original archived type=VIDEO bytes={}",asset.size());
+                }
+            }
             verifyAssetGrant(workspace,asset);
             client(workspace).verifyRevision(asset);
             stage="PREPARE";
+            if(!CompanyThreadsLocalVideo.available()){
+                log.warn("[DRIVE CENTER] Threads local video deferred reason=FFMPEG_NOT_INSTALLED");
+                throw new ThreadsVideoNormalizer.Pending();
+            }
             boolean copy;
             long prepareStarted=System.nanoTime();
-            try {copy=CompanyThreadsLocalVideo.prepare(original,prepared,localVideoEncodeTimeoutSeconds,failure->
+            try {copy=CompanyThreadsLocalVideo.prepare(input,prepared,localVideoEncodeTimeoutSeconds,failure->
                     log.info("[DRIVE CENTER] Threads local video remux fallback reason={} metrics={} verification={}",
                             failure.code,failure.metrics,failure.details));}
             catch(CompanyThreadsLocalVideo.Rejected ex){
@@ -734,6 +769,50 @@ public class DriveMediaCenterService {
             for(var path:new java.nio.file.Path[]{prepared,original,dir}) if(path!=null)
                 try{java.nio.file.Files.deleteIfExists(path);}catch(java.io.IOException ex){log.warn("[DRIVE CENTER] Temporary video cleanup failed");}
             largeVideoSlot.release();
+        }
+    }
+    /** Provider selection applies only to the guarded Company Threads Drive path. */
+    public boolean selfHostedThreadsWritesEnabled(){return selfHostedWrite(true);}
+    public boolean validSelfHostedReceipt(UUID workspace,String key,String type,String url){
+        return selfHosted!=null && selfHosted.valid(workspace,key,"REEL".equals(type)?"VIDEO":type,url);
+    }
+    public record ManagedMediaReceipt(String key,String url) {}
+
+    /** Match only a current authorized Drive revision to a known legacy key.
+     * Never download an arbitrary CDN URL or infer ownership from its hostname. */
+    static boolean matchesLegacyMediaKey(UUID workspace,DriveMediaPlan.Asset asset,String type,String oldKey){
+        if(asset.driveId()==null || !Objects.equals(asset.type(),type)) return false;
+        String original=DriveMediaPlan.assetKey(workspace,asset);
+        if(original.equals(oldKey)) return true;
+        if("VIDEO".equals(type))
+            return ThreadsVideoProfile.variantKey(original).equals(oldKey)
+                    || ThreadsVideoProfile.localVariantKey(original).equals(oldKey);
+        return "IMAGE".equals(type) && optimizeImage(asset,true)
+                && ("drive_v2_"+DriveMediaPlan.sha256(original+"|threads-cloud-opt-v2")).equals(oldKey);
+    }
+
+    /** Prepare one exact legacy asset, using the same admission, resource limits,
+     * revision/grant checks and verified persistent mapping as new imports. */
+    public ManagedMediaReceipt prepareExistingSelfHostedMedia(UUID workspace,String source,String oldKey,String type){
+        authorize(workspace);
+        if(!selfHostedThreadsWritesEnabled())
+            throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+        String normalized="REEL".equals(type)?"VIDEO":type;
+        var slot=admit(workspace,true);
+        try(slot;var lease=MaintenanceGate.tryEnter()){
+            if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"WAIT_MEDIA");
+            var plan=scopedPlan(workspace,new Cells(source,null),companyLimits("THREADS"));
+            var choices=plan.assets().stream().filter(a->matchesLegacyMediaKey(workspace,a,normalized,oldKey)).toList();
+            if(!plan.ignored().isEmpty() || choices.size()!=1)
+                throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+            var asset=choices.getFirst();
+            String key=mediaKey(workspace,asset,true);
+            var item=toItem(workspace,asset,true,true);
+            if(!validSelfHostedReceipt(workspace,key,type,item.publicUrl()))
+                throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+            log.info("[DRIVE CENTER] Company Threads legacy media prepared provider=SELF_HOSTED type={} reused={}",
+                    normalized,"REUSED_CACHE".equals(item.status()));
+            return new ManagedMediaReceipt(key,item.publicUrl());
         }
     }
     public boolean localThreadsVideoEnabled(){return localVideoEnabled;}
@@ -793,7 +872,28 @@ public class DriveMediaCenterService {
                 // Existing bounded Drive download + checksum/revision checks. JPEG/PNG only;
                 // unsupported still-image formats fail closed, no implicit Cloudinary fallback.
                 if(!CompanyThreadsImageOptimizer.supports(asset.mime())) throw new UnsupportedMediaMime();
-                byte[] original=client(workspace).download(asset,true);
+                String originalKey=DriveMediaPlan.assetKey(workspace,asset);
+                verifyAssetGrant(workspace,asset);
+                client(workspace).verifyRevision(asset,true);
+                var archived=selfHosted.findOriginal(workspace,originalKey,asset.size(),asset.md5());
+                byte[] original;
+                if(archived==null){
+                    original=client(workspace).download(asset,true);
+                    verifyAssetGrant(workspace,asset);
+                    client(workspace).verifyRevision(asset,true);
+                    try(var in=new java.io.ByteArrayInputStream(original)){
+                        selfHosted.putOriginal(workspace,originalKey,in,asset.size(),asset.md5());
+                    }
+                    log.info("[DRIVE CENTER] Private original archived type=IMAGE bytes={}",asset.size());
+                }else{
+                    if(asset.size()>CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX)throw new java.io.IOException("Image storage budget");
+                    try(var in=java.nio.file.Files.newInputStream(archived)){
+                        original=in.readNBytes(Math.toIntExact(asset.size())+1);
+                    }
+                    DriveMediaPlan.validateBytes(asset,original);
+                }
+                verifyAssetGrant(workspace,asset);
+                client(workspace).verifyRevision(asset,true);
                 byte[] prepared=CompanyThreadsImageOptimizer.prepareLarge(original,asset.mime(),1440,selfHosted.imageCap());
                 return selfHosted.putImage(workspace,key,prepared);
             }catch(java.io.IOException ex){throw new MediaUploadPending();}

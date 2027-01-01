@@ -21,6 +21,7 @@ public final class LocalMediaStore implements AutoCloseable {
     private final byte[] secret;
     private final long reserve, imageCap, videoCap, ttl;
     private final Clock clock;
+    private final OriginalMediaVault originals;
     private final Semaphore writer = new Semaphore(1);
     private final java.util.concurrent.atomic.AtomicBoolean closed=new java.util.concurrent.atomic.AtomicBoolean();
     private final java.nio.channels.FileChannel ownerChannel;
@@ -45,6 +46,7 @@ public final class LocalMediaStore implements AutoCloseable {
         if(!Files.isDirectory(this.root,LinkOption.NOFOLLOW_LINKS) || !this.root.toRealPath().equals(this.root))
             throw new IOException("Media root must be an existing private real directory");
         this.origin=origin;this.secret=secret.clone();this.reserve=reserve;this.imageCap=imageCap;this.videoCap=videoCap;this.ttl=ttl;this.clock=clock;
+        originals=new OriginalMediaVault(this.root,reserve,clock);
         // Single writer JVM per root. Nginx uses a read-only mount and never opens this lock.
         ownerChannel=java.nio.channels.FileChannel.open(this.root.resolve(".writer.lock"),
                 StandardOpenOption.CREATE,StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS);
@@ -53,6 +55,7 @@ public final class LocalMediaStore implements AutoCloseable {
             acquired=ownerChannel.tryLock();
             if(acquired==null)throw new IOException("Media root already in use");
             cleanupStaging();
+            originals.cleanupStaging();
         }catch(IOException|RuntimeException e){
             if(acquired!=null)acquired.release();
             ownerChannel.close();throw new IOException("Media storage startup failed",e);
@@ -84,6 +87,29 @@ public final class LocalMediaStore implements AutoCloseable {
         if(!closed.compareAndSet(false,true))return;
         writer.acquireUninterruptibly();
         try{ownerLock.release();}finally{ownerChannel.close();}
+    }
+    /** Conservatively reserve both scratch and vault copies even if OS reports
+     * different FileStores (container overlay and bind mounts can share a backing disk).
+     * Per-copy checks remain authoritative; other disk writers can still consume space. */
+    void requireOriginalVideoSpace(Path scratch,long downloadBytes,long outputBytes) throws IOException {
+        if(downloadBytes<0||outputBytes<0)throw new IOException("Invalid scratch budget");
+        var disk=Files.getFileStore(root);
+        var temp=Files.getFileStore(scratch);
+        long scratchNeed=Math.addExact(downloadBytes,outputBytes);
+        long need=Math.addExact(reserve,Math.addExact(scratchNeed,scratchNeed));
+        if(disk.getUsableSpace()<need || temp.getUsableSpace()<Math.addExact(2L*1024*1024*1024,scratchNeed))
+            throw new IOException("Original scratch disk reserve");
+    }
+    /** No delivery URL can be created from the private vault. */
+    Path findOriginal(UUID workspace,String key,long bytes,String checksum,long max) throws IOException {
+        if(closed.get()||!writer.tryAcquire())throw new IOException("Media writer busy");
+        try{if(closed.get())throw new IOException("Media store closed");return originals.find(workspace,key,bytes,checksum,max);}
+        finally{writer.release();}
+    }
+    Path putOriginal(UUID workspace,String key,InputStream in,long bytes,String checksum,long max) throws IOException {
+        if(closed.get()||!writer.tryAcquire())throw new IOException("Media writer busy");
+        try{if(closed.get())throw new IOException("Media store closed");return originals.put(workspace,key,in,bytes,checksum,max);}
+        finally{writer.release();}
     }
     public long imageCap(){return imageCap;}
     public long videoCap(){return videoCap;}

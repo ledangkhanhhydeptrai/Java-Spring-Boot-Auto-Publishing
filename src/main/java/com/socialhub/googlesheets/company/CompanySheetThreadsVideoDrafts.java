@@ -26,7 +26,7 @@ final class CompanySheetThreadsVideoDrafts {
 
     record Media(UUID id, String type, String url, String source, UUID bindingWorkspace,
                  String bindingSource, String bindingType, String key, String mappedUrl) {}
-    record Change(Media old, String key, String url, boolean local) {}
+    record Change(Media old, String key, String url, boolean local, boolean managed) {}
     record Plan(List<Media> before, List<Change> changes) {}
 
     private List<Media> media(UUID post, boolean lock) {
@@ -53,23 +53,31 @@ final class CompanySheetThreadsVideoDrafts {
         var before=media(draft.post(),false);
         if (!snapshot(before).equals(verifiedSnapshot)) throw CompanySheetDispatchGuard.conflict("MEDIA_CHANGED");
         List<Change> changes=new ArrayList<>();
+        boolean migrate=drive.selfHostedThreadsWritesEnabled();
         for (var m:before) {
-            if (!("VIDEO".equals(m.type()) || "REEL".equals(m.type()))) continue;
-            if (m.key()==null) continue; // Existing direct Cloudinary URLs are outside the managed Drive path.
+            boolean video="VIDEO".equals(m.type()) || "REEL".equals(m.type());
+            if (!video && !(migrate && "IMAGE".equals(m.type()))) continue;
+            if (m.key()==null) continue; // Direct CDN links have no verified original Drive revision.
             if (!draft.workspace().equals(m.bindingWorkspace()) || !Objects.equals(m.source(),m.bindingSource())
                     || !Objects.equals(m.type(),m.bindingType()) || !Objects.equals(m.url(),m.mappedUrl()))
                 throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
+            if(migrate){
+                if(drive.validSelfHostedReceipt(draft.workspace(),m.key(),m.type(),m.url())) continue;
+                var prepared=drive.prepareExistingSelfHostedMedia(draft.workspace(),m.source(),m.key(),m.type());
+                changes.add(new Change(m,prepared.key(),prepared.url(),false,true));
+                continue;
+            }
             if(drive.localThreadsVideoEnabled()){
                 if(drive.validLocalVideoReceipt(draft.workspace(),m.key(),m.url())) continue;
                 var prepared=drive.prepareExistingLocalVideo(draft.workspace(),m.source(),m.key());
-                changes.add(new Change(m,prepared.key(),prepared.url(),true));
+                changes.add(new Change(m,prepared.key(),prepared.url(),true,false));
                 continue;
             }
             // Also validate a previously operator-normalized URL; no second transform/key is needed.
             String ready=normalizer.ready(m.key(),m.url());
             if (ready.equals(m.url())) continue;
             if (normalizer.normalized(m.key(),m.url())) throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
-            changes.add(new Change(m,ThreadsVideoProfile.variantKey(m.key()),ready,false));
+            changes.add(new Change(m,ThreadsVideoProfile.variantKey(m.key()),ready,false,false));
         }
         return new Plan(List.copyOf(before),List.copyOf(changes));
     }
@@ -81,8 +89,15 @@ final class CompanySheetThreadsVideoDrafts {
             throw CompanySheetDispatchGuard.conflict("MEDIA_CHANGED");
         for (var c:plan.changes()) {
             var old=c.old();
-            if (!(c.local()?drive.validLocalVideoReceipt(draft.workspace(),c.key(),c.url()):normalizer.matchesVariant(old.key(),c.url())))
+            boolean valid=c.managed()?drive.selfHostedThreadsWritesEnabled()
+                    && drive.validSelfHostedReceipt(draft.workspace(),c.key(),old.type(),c.url())
+                    : c.local()?drive.validLocalVideoReceipt(draft.workspace(),c.key(),c.url())
+                    : normalizer.matchesVariant(old.key(),c.url());
+            if (!valid)
                 throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
+        }
+        for (var c:plan.changes()) {
+            var old=c.old();
             db.update("""
                 INSERT INTO drive_persistent_media_mapping(workspace_id,asset_key,public_url)
                 VALUES (?,?,?) ON CONFLICT (workspace_id,asset_key) DO NOTHING
@@ -102,6 +117,14 @@ final class CompanySheetThreadsVideoDrafts {
                 throw CompanySheetDispatchGuard.conflict("MEDIA_MAPPING_CHANGED");
         }
         // Includes the exact new delivery URL, created atomically with the job's immutable media snapshot.
-        return snapshot(media(draft.post(),false));
+        var expected=new ArrayList<ThreadsPublishingService.MediaItem>();
+        for(var old:plan.before()){
+            var replacement=plan.changes().stream().filter(c->c.old().id().equals(old.id())).findFirst();
+            expected.add(new ThreadsPublishingService.MediaItem(old.id(),replacement.isPresent()?replacement.get().url():old.url(),old.type()));
+        }
+        String result=snapshot(media(draft.post(),false));
+        if(!result.equals(ThreadsPublishingService.mediaSnapshot(expected)))
+            throw CompanySheetDispatchGuard.conflict("MEDIA_MAPPING_CHANGED");
+        return result;
     }
 }

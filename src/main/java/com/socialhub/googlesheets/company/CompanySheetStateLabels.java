@@ -12,7 +12,7 @@ final class CompanySheetStateLabels {
         return switch (code) {
             case "PAUSED" -> "Tạm dừng";
             case "WAIT_ORDER_HEAD" -> "Ưu tiên kiểm tra dòng Đăng phía trên — không đăng vượt dòng";
-            case "WAIT_ORDER_HEAD_VIDEO_DURATION" -> "Video dòng Đăng phía trên vượt 5 phút — chờ thay file hợp lệ, không đăng vượt dòng";
+            case "WAIT_ORDER_HEAD_VIDEO_DURATION" -> "Video dòng Đăng phía trên vượt giới hạn Threads 5 phút — cần phương án được duyệt, giữ nguyên video và thứ tự";
             case "WAIT_ORDER_HEAD_QUOTA" -> "Dòng Đăng phía trên chờ Google Sheets — tự thử lại";
             case "WAIT_GOOGLE_READ_QUOTA" -> "Google Sheets chờ hạn mức hoặc dịch vụ — tự thử lại";
             case "WAIT_SCAN" -> "Chờ quét bảng tính";
@@ -76,10 +76,10 @@ final class CompanySheetStateLabels {
             case "READY" -> "Sẵn sàng";
             case "SCANNING" -> "Đang quét bảng tính";
             case "WAIT_VIDEO_NORMALIZATION" -> "Đang chuẩn hóa video H.264 — chưa gửi bài đăng";
-            case "VIDEO_DURATION_EXCEEDED" -> "Video dài quá 5 phút — cần chỉnh lại video trên Sheet";
+            case "VIDEO_DURATION_EXCEEDED" -> "Video vượt giới hạn Threads 5 phút — cần phương án được duyệt, không tự cắt video";
             case "VIDEO_UNSUPPORTED_STREAMS" -> "Video có luồng hoặc định dạng chưa hỗ trợ — cần kiểm tra";
             case "VIDEO_UNSUPPORTED_DIMENSIONS" -> "Video vượt giới hạn kích thước hoặc tỷ lệ — cần kiểm tra";
-            case "VIDEO_MAPPING_INVALID" -> "Cần kiểm tra ánh xạ video Cloudinary";
+            case "VIDEO_MAPPING_INVALID" -> "Cần kiểm tra ánh xạ video và quyền nguồn";
             case "WAIT_MEDIA" -> "Đang chuẩn bị ảnh/video — chờ lượt tiếp theo";
             case "CONFIRM_DRAFT" -> "Đang xác nhận bản nháp";
             case "WAIT_MEDIA_DEFERRED" -> "Video chưa sẵn sàng — tiếp tục quét, giữ thứ tự đăng";
