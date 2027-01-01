@@ -132,8 +132,12 @@ public class CompanySheetSourceService {
         return new BatchResult(changed, enabled, false);
     }
     public CompanySheetAuditService.Page auditSource(UUID workspace, UUID id, Integer startRow) {
+        return auditSource(workspace,id,startRow,false);
+    }
+    CompanySheetAuditService.Page auditSource(UUID workspace, UUID id, Integer startRow, boolean orderedHead) {
         Source source = get(workspace, id);
-        return audit.audit(workspace, new CompanySheetAuditService.Request(source.spreadsheetUrl(), startRow), "THREADS".equals(source.targetPlatform()));
+        boolean threads="THREADS".equals(source.targetPlatform());
+        return audit.audit(workspace, new CompanySheetAuditService.Request(source.spreadsheetUrl(), startRow), threads, orderedHead && threads);
     }
     Integer nextApprovedRow(UUID workspace,UUID id,int start) {
         var source=get(workspace,id);

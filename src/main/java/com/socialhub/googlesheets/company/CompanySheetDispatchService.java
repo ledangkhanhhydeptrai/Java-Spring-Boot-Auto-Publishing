@@ -1,6 +1,7 @@
 package com.socialhub.googlesheets.company;
 
 import com.socialhub.common.ApiException;
+import com.socialhub.googlesheets.service.GoogleSheetsReadGuard;
 import com.socialhub.maintenance.MaintenanceGate;
 import com.socialhub.postapproval.service.interfaces.PostApprovalService;
 import com.socialhub.publishingjob.service.interfaces.PublishingJobService;
@@ -264,8 +265,8 @@ public class CompanySheetDispatchService implements DisposableBean {
                 // Legacy mode retains strict platform priority; mapped Threads sources get independent due times.
                 var selected=db.query("""
                     WITH ranked AS (
-                        SELECT s.workspace_id,s.id,dis.actor_user_id,l.next_check_at,s.target_platform,
-                            (dis.last_scan_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0) AS scan_ready,
+                        SELECT s.workspace_id,s.id,dis.actor_user_id,l.next_check_at,l.updated_at AS dispatch_updated_at,s.target_platform,
+                            (dis.last_scan_at IS NOT NULL AND NOT dis.last_scan_limit_reached AND dis.consecutive_errors=0 AND dis.last_state NOT IN ('WAIT_GOOGLE_READ_QUOTA','WAIT_ORDER_HEAD_QUOTA')) AS scan_ready,
                             dis.last_state,dis.consecutive_errors,dis.last_scan_limit_reached,
                             CASE WHEN s.target_platform='THREADS' AND (? OR EXISTS(
                                 SELECT 1 FROM company_sheet_multibrand_modes mode WHERE mode.workspace_id=s.workspace_id
@@ -286,7 +287,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                                     JOIN company_sheet_receipt_writeback wb ON wb.job_id=t.id AND wb.source_id=d.source_id AND wb.source_row_number=d.source_row_number
                                     WHERE m.source_id=d.source_id AND m.source_row_number=d.source_row_number AND t.status='PUBLISHED' AND wb.state='WRITTEN')))
                     ) SELECT workspace_id,id,actor_user_id,scan_ready,target_platform,last_state,consecutive_errors,last_scan_limit_reached FROM ranked WHERE rn=1 AND next_check_at<=now()
-                    ORDER BY next_check_at,id LIMIT ?
+                    ORDER BY next_check_at,dispatch_updated_at,id LIMIT ?
                     """,(rs,n)->new Source(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getObject(3,UUID.class),rs.getBoolean(4),rs.getString(5),rs.getString(6),rs.getInt(7),rs.getBoolean(8)),guard.strictThreadsMapping(),guard.enabled(),guard.fanpageEnabled()&&fanpage.companyReady(),guard.groupEnabled(),scalePilot.selectionLimit());
                 var batch=scalePilot.batch(selected,Source::workspace,Source::platform,guard::sheetMappingRequired);
                 if(batch.size()==1) process(batch.getFirst());
@@ -440,6 +441,8 @@ public class CompanySheetDispatchService implements DisposableBean {
                 }
                 if(!"DRAFT".equals(work.state())){state(s,work.state().equals("WAIT_WRITEBACK")?"WAIT_WRITEBACK":"REVIEW_"+work.state(),60);return;}
                 if(threads && waitForBrandCooldown(s)) return;
+                if(threads && CompanySheetDiscoveryRules.orderedHead(s.discoveryState())
+                        && waitForEarlierApproval(s,work.row(),previouslyBound)) return;
                 var draft=guard.draft(s.source(),work.row(),false);
                 Optional<CompanySheetDispatchGuard.VerifiedSource> checked;
                 var result=new java.util.concurrent.atomic.AtomicReference<CompanySheetCompletedDraftRules.Decision>();
@@ -527,6 +530,8 @@ public class CompanySheetDispatchService implements DisposableBean {
                 // Commit job + source binding first. A crash before dispatch leaves a resumable PENDING job.
                 dispatch(s,job);return;
             }
+        }catch(GoogleSheetsReadGuard.ReadWait wait){
+            state(s,"WAIT_GOOGLE_READ_QUOTA",CompanySheetDiscoveryRules.readDelay(wait.retryAfterSeconds()));
         }catch(ApiException e){
             String message=e.getMessage();
             String code=message!=null && message.matches("[A-Z_]{1,45}")?message:"CHECK_REQUIRED";
@@ -612,7 +617,16 @@ public class CompanySheetDispatchService implements DisposableBean {
     }
     private boolean waitForEarlierApproval(Source s,int row,Set<Integer> previouslyBound){
         if(!discovery.waitForEarlierApproval(s.workspace(),s.source(),s.actor(),row,previouslyBound)) return false;
-        state(s,"WAIT_EARLIER_APPROVED_ROW",60);
+        // Align only this source with its blocking row's scheduled retry. Do not
+        // occupy the account or modify other brands' due times or quota.
+        db.update("""
+                UPDATE company_sheet_dispatch_status l SET state='WAIT_EARLIER_APPROVED_ROW',
+                    next_check_at=CASE WHEN d.last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA')
+                        THEN greatest(now()+interval '15 seconds',d.next_due_at)
+                        ELSE now()+interval '60 seconds' END,updated_at=now()
+                FROM company_sheet_discovery d WHERE d.source_id=l.source_id AND l.source_id=?
+                    AND l.actor_user_id=? AND l.live_enabled
+                """,s.source(),s.actor());
         return true;
     }
     private boolean waitForBrandCooldown(Source s){

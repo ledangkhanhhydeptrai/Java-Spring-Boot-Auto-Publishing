@@ -44,6 +44,7 @@ public final class GoogleSheetsReadGuard {
         long blockedUntil;
         long lastSeen;
         int strikes;
+        int serviceStrikes;
         long lastLogged;
         Bucket(long now) {
             blockedUntil = now;
@@ -73,6 +74,20 @@ public final class GoogleSheetsReadGuard {
         String key() { return dedicated ? "workspace:" + workspace : "ADC"; }
     }
 
+    /** Typed retry deadline, never includes provider bodies or credentials. */
+    public static final class ReadWait extends ApiException {
+        private final Scope scope;
+        private final int retryAfterSeconds;
+        public ReadWait(Scope scope, long retryAfterSeconds) {
+            super(HttpStatus.SERVICE_UNAVAILABLE, "Google Sheets đang chờ hạn mức hoặc dịch vụ; thử lại sau "
+                    + Math.max(1, Math.min(86400, retryAfterSeconds)) + " giây.");
+            this.scope=Objects.requireNonNull(scope);
+            this.retryAfterSeconds=(int)Math.max(1, Math.min(86400, retryAfterSeconds));
+        }
+        public Scope scope() { return scope; }
+        public int retryAfterSeconds() { return retryAfterSeconds; }
+    }
+
     public enum Quota { USER, PROJECT, UNKNOWN }
     public enum Operation { METADATA, VALUES, ACCOUNT_SETTINGS, APPROVAL_COLUMN }
 
@@ -89,7 +104,7 @@ public final class GoogleSheetsReadGuard {
         Bucket b = identities.get(scope.key());
         if (b == null) {
             if (identities.size() >= MAX_IDENTITIES)
-                throw unavailable("Google Sheets đang bận; thử lại sau.");
+                throw new ReadWait(scope,60);
             b = new Bucket(now);
             identities.put(scope.key(), b);
         }
@@ -104,7 +119,7 @@ public final class GoogleSheetsReadGuard {
                 LOG.warn("[SHEETS-READ-GUARD] local_wait workspace={} dedicated={} operation={} retry_after_seconds={}",
                         scope.workspace(), scope.dedicated(), operation, seconds(wait));
             }
-            throw unavailable("Google Sheets đang chờ hạn mức đọc; thử lại sau " + seconds(wait) + " giây.");
+            throw new ReadWait(scope,seconds(wait));
         }
         if (consume) {
             b.stamps.addLast(now);
@@ -131,11 +146,21 @@ public final class GoogleSheetsReadGuard {
             LOG.warn("[SHEETS-READ-GUARD] upstream_http=429 workspace={} dedicated={} operation={} quota={} retry_after_seconds={}",
                     scope.workspace(), scope.dedicated(), operation, quota, seconds(wait));
         } else if (status >= 500) {
+            // 503 is scoped to the reader; it is not evidence of a project-wide quota.
+            if(status==503) {
+                if(b.blockedUntil<=now) b.serviceStrikes=Math.min(4,b.serviceStrikes+1);
+                long serviceDelay=30_000L << Math.max(0,b.serviceStrikes-1);
+                b.blockedUntil=Math.max(b.blockedUntil,now+
+                        Math.max(serviceDelay,Math.min(86_400_000L,Math.max(0,retryAfterMs))));
+                LOG.warn("[SHEETS-READ-GUARD] upstream_http=503 workspace={} dedicated={} operation={} retry_after_seconds={}",
+                        scope.workspace(),scope.dedicated(),operation,seconds(b.blockedUntil-now));
+                return;
+            }
             LOG.warn("[SHEETS-READ-GUARD] upstream_http={} workspace={} dedicated={} operation={}",
                     status, scope.workspace(), scope.dedicated(), operation);
         } else if (status == 200) {
             // An earlier in-flight success cannot clear an active cooldown.
-            if (b.blockedUntil <= now) b.strikes = 0;
+            if (b.blockedUntil <= now) { b.strikes = 0; b.serviceStrikes = 0; }
             if (globalBlockedUntil <= now) globalStrikes = 0;
         }
     }
@@ -158,7 +183,11 @@ public final class GoogleSheetsReadGuard {
         } catch (RuntimeException ignored) { return 0; }
     }
 
-    private static ApiException unavailable(String reason) {
-        return new ApiException(HttpStatus.SERVICE_UNAVAILABLE, reason);
+    /** Called only after observe() for a real upstream 429/503. */
+    public void deferUpstream(Scope scope, Operation operation, int status) {
+        if(status!=429 && status!=503) return;
+        check(scope,operation); // throws the actual remaining local/provider delay
+        // Even if the bucket was evicted or a concurrent clock advance occurred.
+        throw new ReadWait(scope,status==429?60:30);
     }
 }

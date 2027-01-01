@@ -28,6 +28,9 @@ public class CompanySheetAuditService {
         return audit(workspace,request,false);
     }
     Page audit(UUID workspace, Request request, boolean allowMixedThreads) {
+        return audit(workspace,request,allowMixedThreads,false);
+    }
+    Page audit(UUID workspace, Request request, boolean allowMixedThreads, boolean orderedHead) {
         if (request == null || request.spreadsheetUrl() == null) throw bad("Thiếu URL Sheet");
         String url = request.spreadsheetUrl().strip();
         var match = URL.matcher(url);
@@ -57,7 +60,7 @@ public class CompanySheetAuditService {
         for (var reason : CompanySheetRows.Reason.values()) counts.put(reason, 0);
         if (start > last) return new Page(spreadsheetId, gid, tab, bounds.rowCount(), start, start - 1,
                 null, false, Map.copyOf(counts), List.of());
-        int end = pageEnd(start, last);
+        int end = scanEnd(start,last,orderedHead);
         CompanySheetWritebackGrid.Page values;
         try {values=google.readPage(workspace,spreadsheetId,Integer.parseInt(gid),tab,start,end);}
         catch(IllegalArgumentException e){throw bad(e.getMessage());}
@@ -104,6 +107,10 @@ public class CompanySheetAuditService {
     }
 
     // Page size is a request budget, not a cap on the total number of Sheet rows.
+    static int scanEnd(int start,int last,boolean orderedHead) {
+        int normalEnd=pageEnd(start,last);
+        return orderedHead?start:normalEnd;
+    }
     static int pageEnd(int start, int last) {
         if (start < 2 || last < start) throw new IllegalArgumentException("Invalid page bounds");
         return (int) Math.min((long) last, (long) start + PAGE_SIZE - 1L);

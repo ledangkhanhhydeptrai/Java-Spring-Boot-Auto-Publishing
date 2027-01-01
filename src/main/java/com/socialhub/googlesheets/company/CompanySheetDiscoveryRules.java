@@ -25,10 +25,41 @@ public final class CompanySheetDiscoveryRules {
     static final String LOCAL_VIDEO_DEFERRED = "WAIT_MEDIA_DEFERRED";
 
     // The existing durable cursor records progress over a deferred row. During that
-    // forward sweep, an ordered dispatch wait must not repeatedly rewind discovery.
-    // This does not relax the dispatch guard: the unbound earlier row still blocks publishing.
+    // forward sweep, normal pages retain the marker until a new cycle. A confirmed
+    // blocking row may instead enter the exact-row path, retaining the media deadline.
     static boolean localDeferralInSweep(String previousState,int startRow,int localDeferredRows) {
         return localDeferredRows>0 || (startRow>FIRST_ROW && LOCAL_VIDEO_DEFERRED.equals(previousState));
+    }
+
+    static final String ORDER_HEAD="WAIT_ORDER_HEAD";
+    static final String ORDER_QUOTA="WAIT_ORDER_HEAD_QUOTA";
+    static final String READ_QUOTA="WAIT_GOOGLE_READ_QUOTA";
+    static boolean orderedHead(String state) {
+        return ORDER_HEAD.equals(state)||ORDER_QUOTA.equals(state);
+    }
+    static boolean keepOrderedHead(CompanySheetDraftService.Preview p,int imported) {
+        if(imported>0) return false;
+        // No finding means the exact row is now empty or outside the live grid.
+        // Bound rows are reconciled by the dispatch guard, not reimported.
+        return p.findings().stream().anyMatch(f -> switch(f.reason()) {
+            case EMPTY, COMPLETED, EXISTING_LINK, EXISTING_PUBLISH_TIME, NOT_APPROVED -> false;
+            default -> switch(f.decision()) {
+                case ALREADY_IMPORTED, IMPORTED_HELD, SOURCE_CHANGED, POST_REMOVED -> false;
+                default -> true;
+            };
+        });
+    }
+    static boolean seekNextApproval(CompanySheetDraftService.Preview p) {
+        // A dense page of already-bound/invalid approved rows rarely benefits from
+        // an additional full-column read. Ordinary bounded pagination is enough.
+        return p.nextRow()!=null && p.eligible()==0 && !p.scanLimitReached() && "THREADS".equals(p.targetPlatform())
+                && p.findings().stream().allMatch(f -> switch(f.reason()) {
+                    case EMPTY, COMPLETED, EXISTING_LINK, EXISTING_PUBLISH_TIME, NOT_APPROVED -> true;
+                    default -> false;
+                });
+    }
+    static int readDelay(int seconds) {
+        return Math.max(1,Math.min(86400,seconds))+1;
     }
 
     public static int errorDelay(int consecutiveErrors) {

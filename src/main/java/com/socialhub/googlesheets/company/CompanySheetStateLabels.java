@@ -11,6 +11,9 @@ final class CompanySheetStateLabels {
         }
         return switch (code) {
             case "PAUSED" -> "Tạm dừng";
+            case "WAIT_ORDER_HEAD" -> "Ưu tiên kiểm tra dòng Đăng phía trên — không đăng vượt dòng";
+            case "WAIT_ORDER_HEAD_QUOTA" -> "Dòng Đăng phía trên chờ Google Sheets — tự thử lại";
+            case "WAIT_GOOGLE_READ_QUOTA" -> "Google Sheets chờ hạn mức hoặc dịch vụ — tự thử lại";
             case "WAIT_SCAN" -> "Chờ quét bảng tính";
             case "WAIT_FULL_SCAN" -> "Chờ quét hết bảng tính";
             case "WAIT_DISCOVERY_ERROR" -> "Lỗi quét dữ liệu — chờ quét lại";

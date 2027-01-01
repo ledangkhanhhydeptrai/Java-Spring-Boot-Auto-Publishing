@@ -35,6 +35,10 @@ public final class CompanySheetLocalVideoDeferralSmoke {
         boolean allowed=true;
         String lastUpdate;
         @Override public <T> T queryForObject(String sql,Class<T> type,Object... args) {
+            if(sql.contains("d.next_row<?")) {
+                check(Arrays.equals(args,new Object[]{SOURCE,WORKSPACE,ACTOR,4}),"wrong ordered scope");
+                return type.cast(false); // no durable exact-row target yet
+            }
             check(sql.contains("d.lease_token=?") && sql.contains("d.lease_until>now()"),"claim guard missing");
             check(Arrays.equals(args,new Object[]{WORKSPACE,SOURCE,ACTOR,CLAIM}),"wrong claim");
             return type.cast(allowed);
@@ -152,7 +156,7 @@ public final class CompanySheetLocalVideoDeferralSmoke {
         check(CompanySheetDiscoveryRules.localDeferralInSweep("WAIT_MEDIA_DEFERRED",36,0),"persist sweep marker on normal page");
         check(!CompanySheetDiscoveryRules.localDeferralInSweep("WAIT_MEDIA_DEFERRED",2,0),"new sweep can clear marker");
 
-        // Real earlier-approval policy remains decisive even when the cursor must not rewind.
+        // V114.9 prioritizes the exact earlier row but still preserves media backoff and active leases.
         var sourceService=new CompanySheetSourceService(null,null) {
             @Override Integer earlierUnboundApproval(UUID w,UUID id,int beforeRow,Set<Integer> bound){
                 return CompanySheetOrderedRows.earlierUnboundApproval(
@@ -163,7 +167,7 @@ public final class CompanySheetLocalVideoDeferralSmoke {
         try {
             check(discovery.waitForEarlierApproval(WORKSPACE,SOURCE,ACTOR,4,Set.of(3)),
                     "unbound earlier approved row still blocks later publication even when update affects zero rows");
-            check(db.lastUpdate.contains("d.last_state<>'WAIT_MEDIA_DEFERRED'") && db.lastUpdate.contains("d.lease_until IS NULL"),"rewind guard");
+            check(db.lastUpdate.contains("last_state='WAIT_ORDER_HEAD'") && db.lastUpdate.contains("'WAIT_MEDIA_DEFERRED'") && db.lastUpdate.contains("greatest(d.next_due_at,now())") && db.lastUpdate.contains("d.lease_until IS NULL"),"targeted rewind preserves backoff and lease");
             check(!discovery.waitForEarlierApproval(WORKSPACE,SOURCE,ACTOR,4,Set.of(2,3)),
                 "all earlier approvals accounted for");
         } finally {discovery.destroy();}

@@ -147,9 +147,10 @@ class CompanySheetWritebackGoogle {
         var res=http.send(req,info->GoogleSheetsPreviewService.boundedCompanyBody(8*1024*1024));
         if(scope!=null) {
             var quota=res.statusCode()==429?GoogleSheetsPreviewService.quotaKind(mapper,res.body()):GoogleSheetsReadGuard.Quota.UNKNOWN;
-            long retry=res.statusCode()==429?GoogleSheetsReadGuard.retryAfterMillis(
+            long retry=res.statusCode()==429||res.statusCode()==503?GoogleSheetsReadGuard.retryAfterMillis(
                     res.headers().firstValue("Retry-After").orElse(null),Instant.now()):0;
             readGuard.observe(scope,GoogleSheetsReadGuard.Operation.VALUES,res.statusCode(),quota,retry);
+            readGuard.deferUpstream(scope,GoogleSheetsReadGuard.Operation.VALUES,res.statusCode());
         }
         if(res.statusCode()==401||res.statusCode()==403) {
             if(operation!=null) throw com.socialhub.googlesheets.service.GoogleSheetsReadFailure.report(

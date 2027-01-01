@@ -317,9 +317,10 @@ public class GoogleSheetsPreviewService {
         HttpResponse<T> response = http.send(request, handler);
         int status = response.statusCode();
         Quota quota = status == 429 ? quotaKind(mapper, response.body()) : Quota.UNKNOWN;
-        long retryAfter = status == 429 ? GoogleSheetsReadGuard.retryAfterMillis(
+        long retryAfter = status == 429 || status == 503 ? GoogleSheetsReadGuard.retryAfterMillis(
                 response.headers().firstValue("Retry-After").orElse(null), Instant.now()) : 0;
         readGuard.observe(scope, operation, status, quota, retryAfter);
+        readGuard.deferUpstream(scope,operation,status);
         if(status==401 && operation!=Operation.ACCOUNT_SETTINGS && operation!=Operation.APPROVAL_COLUMN)
             readFailure(workspace,response,operation);
         return response;

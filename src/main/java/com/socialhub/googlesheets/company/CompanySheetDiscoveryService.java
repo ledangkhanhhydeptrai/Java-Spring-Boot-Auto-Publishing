@@ -1,6 +1,7 @@
 package com.socialhub.googlesheets.company;
 
 import com.socialhub.common.ApiException;
+import com.socialhub.googlesheets.service.GoogleSheetsReadGuard;
 import com.socialhub.maintenance.MaintenanceGate;
 import com.socialhub.security.AccessService;
 import org.slf4j.LoggerFactory;
@@ -120,9 +121,11 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                     throw new ApiException(HttpStatus.CONFLICT,"Nguồn đang tạm dừng; bật lại tự động nếu được phép trước khi quét");
                 // Serialize with claim() on the discovery row. Never clear a live lease.
                 int changed=db.update("""
-                    UPDATE company_sheet_discovery SET next_row=?,next_due_at=now(),updated_at=now(),
+                    UPDATE company_sheet_discovery SET
+                        next_row=CASE WHEN last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_GOOGLE_READ_QUOTA') THEN next_row ELSE ? END,
+                        next_due_at=CASE WHEN last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_GOOGLE_READ_QUOTA') THEN next_due_at ELSE now() END,updated_at=now(),
                         last_state=CASE WHEN consecutive_errors=0 AND NOT last_scan_limit_reached
-                            AND last_state NOT IN ('AUTH_REQUIRED','WAIT_MEDIA_INVALID') THEN 'WAIT_SCAN' ELSE last_state END
+                            AND last_state NOT IN ('AUTH_REQUIRED','WAIT_MEDIA_INVALID','WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_GOOGLE_READ_QUOTA') THEN 'WAIT_SCAN' ELSE last_state END
                     WHERE source_id=? AND auto_enabled=true AND actor_user_id=?
                       AND lease_token IS NULL AND lease_until IS NULL
                     """,CompanySheetDiscoveryRules.FIRST_ROW,source,access.userId());
@@ -141,6 +144,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
         db.update("""
                 UPDATE company_sheet_discovery SET next_due_at=now(),updated_at=now()
                 WHERE source_id=? AND actor_user_id=? AND auto_enabled=true AND consecutive_errors>0
+                  AND last_state NOT IN ('WAIT_ORDER_HEAD_QUOTA','WAIT_GOOGLE_READ_QUOTA')
                   AND (lease_until IS NULL OR lease_until<=now())
                 """,source,actor);
     }
@@ -148,18 +152,29 @@ public class CompanySheetDiscoveryService implements DisposableBean {
     /** Called only by the authorized Threads dispatcher. Never interrupt an active lease,
      * erase errors or override a media backoff at the same row. */
     boolean waitForEarlierApproval(UUID workspace,UUID source,UUID actor,int candidateRow,Set<Integer> previouslyBound) {
+        if(candidateRow<=CompanySheetDiscoveryRules.FIRST_ROW) return false;
+        // A durable earlier target is only a conservative STOP signal, never permission.
+        // Until the targeted scan resolves it, avoid repeatedly reading the entire prefix.
+        if(Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM company_sheet_discovery d JOIN company_sheet_sources s ON s.id=d.source_id
+                    WHERE d.source_id=? AND s.workspace_id=? AND s.desired_enabled AND d.auto_enabled
+                    AND d.actor_user_id=? AND d.next_row<?
+                    AND d.last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA'))
+                """,Boolean.class,source,workspace,actor,candidateRow))) return true;
         Integer earlier=sources.earlierUnboundApproval(workspace,source,candidateRow,previouslyBound);
         if(earlier==null) return false;
         db.update("""
                 UPDATE company_sheet_discovery d
-                SET next_row=least(d.next_row,?),next_due_at=least(d.next_due_at,now()),updated_at=now()
+                SET next_row=?,last_state='WAIT_ORDER_HEAD',
+                    next_due_at=CASE WHEN d.last_state IN ('WAIT_MEDIA','WAIT_MEDIA_DEFERRED','WAIT_ORDER_HEAD',
+                       'WAIT_ORDER_HEAD_QUOTA','WAIT_GOOGLE_READ_QUOTA') THEN greatest(d.next_due_at,now())
+                       ELSE least(d.next_due_at,now()) END,updated_at=now()
                 FROM company_sheet_sources s
                 WHERE s.id=d.source_id AND s.id=? AND s.workspace_id=? AND s.target_platform='THREADS'
                   AND s.desired_enabled AND d.auto_enabled AND d.actor_user_id=?
                   AND d.consecutive_errors=0 AND NOT d.last_scan_limit_reached
                   AND (d.lease_until IS NULL OR d.lease_until<=now())
-                  AND d.last_state<>'WAIT_MEDIA_DEFERRED'
-                  AND (d.next_row>? OR d.last_state='WAIT_NEXT_CYCLE')
+                  AND (d.next_row<>? OR d.last_state NOT IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA'))
                 """,earlier,source,workspace,actor,earlier);
         LoggerFactory.getLogger(getClass()).info("Company Sheet ordered wait source={} candidateRow={} earlierRow={}",source,candidateRow,earlier);
         return true;
@@ -189,7 +204,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                     WHERE d.auto_enabled=true AND s.desired_enabled=true AND d.next_due_at<=now()
                       AND (s.target_platform='THREADS' OR (s.target_platform='FACEBOOK_PAGE' AND ?) OR (s.target_platform='FACEBOOK_GROUP' AND ?))
                       AND (d.lease_until IS NULL OR d.lease_until<=now())
-                    ORDER BY d.next_due_at,s.priority,s.created_at,s.id
+                    ORDER BY d.next_due_at,CASE WHEN d.last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA') THEN 0 ELSE 1 END,s.priority,s.created_at,s.id
                     LIMIT 1 FOR UPDATE OF d SKIP LOCKED
                 )
                 UPDATE company_sheet_discovery d SET lease_token=?,lease_until=now()+interval '20 minutes',
@@ -204,6 +219,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
     private void scan(Claim c) {
         var previous=SecurityContextHolder.getContext();
         String stage="AUTHORIZE";
+        boolean ordered=CompanySheetDiscoveryRules.orderedHead(c.previousState());
         try {
             String role=db.queryForObject("SELECT role FROM users WHERE id=?",String.class,c.actor());
             if(role==null || role.isBlank()) throw new ApiException(HttpStatus.FORBIDDEN,"Không có quyền chạy tự động");
@@ -214,7 +230,8 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             access.admin(c.workspace());
             if(!sources.get(c.workspace(),c.source()).desiredEnabled()) { release(c); return; }
             stage="PREVIEW";
-            var p=drafts.preview(c.workspace(),c.source(),new CompanySheetDraftService.Request(c.row(),null,false));
+            var request=new CompanySheetDraftService.Request(c.row(),null,false);
+            var p=ordered?drafts.previewOrderedHead(c.workspace(),c.source(),request):drafts.preview(c.workspace(),c.source(),request);
             // Reuse the actual, authorized full-row scan. No extra Google reads,
             // draft changes or publisher calls here. A failed repair enqueue must
             // not stop the import cursor or routine publishing.
@@ -228,10 +245,9 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                 }
             }
             // A page with no selected Threads rows already reads G:G for the
-            // cursor below. Otherwise refresh source statistics at a bounded rate.
+            // cursor below. Otherwise refresh informational counts only at cycle completion.
             // Counts are informational: a failed extra read must not block import.
-            boolean cursorWillRead=p.nextRow()!=null && p.eligible()==0 && !p.scanLimitReached()
-                    && "THREADS".equals(p.targetPlatform());
+            boolean cursorWillRead=!ordered && CompanySheetDiscoveryRules.seekNextApproval(p);
             int imported=0;
             int deferredMediaRows=0;
             int localVideoDeferredRows=0;
@@ -239,8 +255,9 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             boolean mediaUploadRetry=false;
             if(p.eligible()>0) {
                 stage="CONFIRM_DRAFT";
-                var r=drafts.confirmAutomatic(c.workspace(),c.source(),
-                        new CompanySheetDraftService.Request(c.row(),p.fingerprint(),true),c.token());
+                var confirmation=new CompanySheetDraftService.Request(c.row(),p.fingerprint(),true);
+                var r=ordered?drafts.confirmOrderedHead(c.workspace(),c.source(),confirmation,c.token()):
+                        drafts.confirmAutomatic(c.workspace(),c.source(),confirmation,c.token());
                 imported=r.imported();
                 deferredMediaRows=r.deferredMediaRows();
                 localVideoDeferredRows=r.localVideoDeferredRows();
@@ -251,17 +268,20 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             Integer nextRow=mediaResumeRow!=null?mediaResumeRow:p.nextRow();
             // Only optimize Threads, only after a page selected no new rows. Read the full G column,
             // not a sample; on any uncertain snapshot fall back to ordinary bounded pagination.
-            if(nextRow!=null && p.eligible()==0 && !p.scanLimitReached() && "THREADS".equals(p.targetPlatform())) {
+            if(cursorWillRead && nextRow!=null) {
                 try {nextRow=sources.nextApprovedRow(c.workspace(),c.source(),nextRow);}
+                catch(GoogleSheetsReadGuard.ReadWait wait) { throw wait; }
                 catch(ApiException | IllegalArgumentException unavailable) {
                     if(Thread.currentThread().isInterrupted()) throw unavailable;
                     LoggerFactory.getLogger(getClass()).info("Company Sheet approval cursor fallback source={}",c.source());
                 }
             }
-            var next=CompanySheetDiscoveryRules.afterPage(nextRow);
+            boolean keepHead=ordered && CompanySheetDiscoveryRules.keepOrderedHead(p,imported);
+            var next=keepHead?new CompanySheetDiscoveryRules.Cursor(c.row(),false,120):
+                    CompanySheetDiscoveryRules.afterPage(nextRow);
             boolean localDeferral=CompanySheetDiscoveryRules.localDeferralInSweep(
                     c.previousState(),c.row(),localVideoDeferredRows);
-            String state=p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
+            String state=keepHead?CompanySheetDiscoveryRules.ORDER_HEAD:p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
                     p.scanLimitReached()&&next.cycleComplete()?"SCAN_LIMIT":
                     mediaUploadRetry?"WAIT_DISCOVERY_ERROR":
                     localDeferral?CompanySheetDiscoveryRules.LOCAL_VIDEO_DEFERRED:
@@ -274,6 +294,11 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             // blocks publication past an earlier unbound approved row.
             int delay=mediaUploadRetry?Math.max(120,next.delaySeconds()):
                     mediaResumeRow!=null?Math.max(15,next.delaySeconds()):next.delaySeconds();
+            if(keepHead) {
+                var finding=p.findings().getFirst();
+                LoggerFactory.getLogger(getClass()).info("Company Sheet ordered head source={} row={} decision={} reason={} retrySeconds={}",
+                        c.source(),c.row(),finding.decision(),finding.reason(),delay);
+            }
             if(mediaResumeRow!=null || mediaUploadRetry || localDeferral) LoggerFactory.getLogger(getClass()).info(
                     "Company Sheet incremental source={} imported={} resumeRow={} uploadRetry={} localVideoDeferred={} cycleComplete={}",
                     c.source(),imported,next.nextRow(),mediaUploadRetry,localVideoDeferredRows,next.cycleComplete());
@@ -286,36 +311,56 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                       consecutive_errors=0,updated_at=now()
                     WHERE source_id=? AND lease_token=? AND auto_enabled=true
                     """,next.nextRow(),delay,next.cycleComplete(),state,imported,p.scanLimitReached(),c.source(),c.token());
-            if(advanced==1 && imported>0 && "THREADS".equals(p.targetPlatform())) {
+            if(advanced==1 && (imported>0 || (ordered&&!keepHead)) && "THREADS".equals(p.targetPlatform())) {
                 // Wake only idle/waiting dispatch; never alter a cooldown, quota or review deadline.
                 db.update("""
                         UPDATE company_sheet_dispatch_status SET next_check_at=least(next_check_at,now()),updated_at=now()
                         WHERE source_id=? AND actor_user_id=? AND live_enabled
                           AND state IN ('IDLE','WAIT_NEW_CONTENT','WAIT_SCAN','WAIT_DISCOVERY_ERROR',
-                            'WAIT_EARLIER_APPROVED_ROW','SHEET_CAUGHT_UP','SHEET_COMPLETED_DRAFTS','SHEET_ACCOUNT_DELETED_PUBLISHED')
+                            'WAIT_EARLIER_APPROVED_ROW','WAIT_ORDER_HEAD','SHEET_CAUGHT_UP','SHEET_COMPLETED_DRAFTS','SHEET_ACCOUNT_DELETED_PUBLISHED')
                         """,c.source(),c.actor());
             }
             // Informational read last: a quota refusal must not postpone a ready import.
-            if(!cursorWillRead) {
+            if(!ordered && !cursorWillRead && next.cycleComplete()) {
                 try { sources.refreshApprovalCounts(c.workspace(),c.source()); }
                 catch(RuntimeException unavailable) {
                     if(Thread.currentThread().isInterrupted()) return;
                     LoggerFactory.getLogger(getClass()).debug("Company Sheet source counts unavailable source={}",c.source());
                 }
             }
+        } catch(GoogleSheetsReadGuard.ReadWait wait) {
+            int delay=CompanySheetDiscoveryRules.readDelay(wait.retryAfterSeconds());
+            String state=ordered?CompanySheetDiscoveryRules.ORDER_QUOTA:CompanySheetDiscoveryRules.READ_QUOTA;
+            tx.executeWithoutResult(st->{
+                int changed=db.update("""
+                    UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,
+                        next_due_at=greatest(next_due_at,now()+make_interval(secs=>?)),
+                        last_state=?,updated_at=now()
+                    WHERE source_id=? AND lease_token=? AND auto_enabled=true
+                    """,delay,state,c.source(),c.token());
+                // Same workspace uses the same dedicated identity (or ADC). Only
+                // postpone due dates, preserve every actor, cursor, error and state.
+                if(changed==1 && c.workspace().equals(wait.scope().workspace())) db.update("""
+                    UPDATE company_sheet_discovery d SET next_due_at=greatest(d.next_due_at,now()+make_interval(secs=>?)),updated_at=now()
+                    FROM company_sheet_sources s WHERE s.id=d.source_id AND s.workspace_id=? AND s.desired_enabled
+                        AND d.auto_enabled AND d.source_id<>? AND d.lease_token IS NULL AND d.lease_until IS NULL
+                    """,delay,c.workspace(),c.source());
+            });
+            LoggerFactory.getLogger(getClass()).info("Company Sheet read deferred source={} row={} state={} retrySeconds={}",c.source(),c.row(),state,delay);
         } catch(CompanySheetDraftService.MediaPreparationPending pending) {
             db.update("""
                     UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,
-                      next_due_at=now()+interval '15 seconds',last_scan_at=now(),last_state='WAIT_MEDIA',
+                      next_due_at=now()+interval '15 seconds',last_scan_at=now(),last_state=?,
                       consecutive_errors=0,updated_at=now()
                     WHERE source_id=? AND lease_token=? AND auto_enabled=true
-                    """,c.source(),c.token());
+                    """,ordered?CompanySheetDiscoveryRules.ORDER_HEAD:"WAIT_MEDIA",c.source(),c.token());
             LoggerFactory.getLogger(getClass()).info("Company Sheet discovery source {} waiting for media preparation",c.source());
         } catch(RuntimeException ex) {
             boolean denied=ex instanceof ApiException a && (a.status==HttpStatus.FORBIDDEN || a.status==HttpStatus.UNAUTHORIZED);
             int errors=Math.min(1000000,c.errors()+1);
             int http=ex instanceof ApiException a?a.status.value():0;
-            String failure=denied?"AUTH_REQUIRED":CompanySheetDiagnostics.scanFailure(stage,http,ex.getMessage());
+            String diagnostic=denied?"AUTH_REQUIRED":CompanySheetDiagnostics.scanFailure(stage,http,ex.getMessage());
+            String failure=denied?diagnostic:ordered?CompanySheetDiscoveryRules.ORDER_HEAD:diagnostic;
             // Pause on authorization failure; never log content, media URLs, or tokens.
             db.update("""
                     UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,
@@ -324,7 +369,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                        updated_at=now() WHERE source_id=? AND lease_token=?
                     """,CompanySheetDiscoveryRules.errorDelay(errors),failure,errors,denied,c.source(),c.token());
             LoggerFactory.getLogger(getClass()).warn("Company Sheet discovery source {} row={} failed: {} stage={} http={} reason={}",
-                    c.source(),c.row(),ex.getClass().getSimpleName(),stage,http,failure);
+                    c.source(),c.row(),ex.getClass().getSimpleName(),stage,http,diagnostic);
         } finally {SecurityContextHolder.setContext(previous);}
     }
     private void release(Claim c) {

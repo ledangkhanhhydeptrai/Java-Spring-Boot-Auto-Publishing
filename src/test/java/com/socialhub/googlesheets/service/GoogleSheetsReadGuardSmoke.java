@@ -17,12 +17,20 @@ public final class GoogleSheetsReadGuardSmoke {
         try { call.run(); throw new AssertionError("expected rejection"); }
         catch (ApiException e) { check(e.status == status); }
     }
+    private static void typedWait(Runnable action,GoogleSheetsReadGuard.Scope scope,int seconds) {
+        try { action.run(); throw new AssertionError("expected typed wait"); }
+        catch(GoogleSheetsReadGuard.ReadWait wait) {
+            check(wait.status==HttpStatus.SERVICE_UNAVAILABLE && wait.scope().equals(scope)
+                    && wait.retryAfterSeconds()==seconds);
+        }
+    }
     public static void main(String[] args) throws Exception {
         limits();
         cooldown();
+        stagingBudget();
         concurrency();
         metadata();
-        System.out.println("PASS: identity/global rolling windows, shared ADC, concurrency, user/project/unknown 429 backoff, Retry-After, no early resume, quota classification, exact gid metadata.");
+        System.out.println("PASS: identity/global rolling windows, shared ADC, concurrency, user/project/unknown 429 backoff, Retry-After, no early resume, quota classification, typed 429/503 waits, exact gid metadata.");
     }
 
     static void limits() {
@@ -47,6 +55,19 @@ public final class GoogleSheetsReadGuardSmoke {
         catch (IllegalArgumentException expected) { }
     }
 
+    static void stagingBudget() {
+        var clock=new AtomicLong(0);
+        var guard=new GoogleSheetsReadGuard(50,250,clock::get);
+        for(int identity=0;identity<5;identity++) {
+            var scope=new GoogleSheetsReadGuard.Scope(UUID.randomUUID(),true);
+            for(int read=0;read<50;read++) guard.admit(scope,VALUES);
+            typedWait(()->guard.check(scope,VALUES),scope,60);
+        }
+        var other=new GoogleSheetsReadGuard.Scope(UUID.randomUUID(),true);
+        typedWait(()->guard.admit(other,VALUES),other,60);
+        clock.addAndGet(60_000);
+        guard.admit(other,VALUES);
+    }
     static void cooldown() {
         var clock = new AtomicLong(0);
         var guard = new GoogleSheetsReadGuard(40, 200, clock::get);
@@ -73,7 +94,26 @@ public final class GoogleSheetsReadGuardSmoke {
         clock.incrementAndGet();
         guard.admit(b, VALUES);
         guard.observe(b, VALUES, 503, UNKNOWN, 0);
-        guard.admit(b, VALUES); // 5xx is logged, existing scheduler owns retry
+        typedWait(() -> guard.deferUpstream(b,VALUES,503),b,30);
+        guard.admit(a,VALUES); // 503 does not block a different dedicated identity
+        clock.addAndGet(29_999);
+        typedWait(() -> guard.admit(b,VALUES),b,1);
+        clock.incrementAndGet();
+        guard.admit(b,VALUES);
+        guard.observe(b, VALUES, 429, USER, 75_000);
+        typedWait(() -> guard.deferUpstream(b,VALUES,429),b,75);
+        clock.addAndGet(75_000);
+        guard.admit(b,VALUES);
+        guard.observe(b,VALUES,503,UNKNOWN,90_000);
+        typedWait(() -> guard.deferUpstream(b,VALUES,503),b,90);
+        var service=new GoogleSheetsReadGuard(50,250,clock::get);
+        service.admit(a,VALUES);
+        service.observe(a,VALUES,503,UNKNOWN,0);
+        typedWait(()->service.deferUpstream(a,VALUES,503),a,30);
+        clock.addAndGet(30_000);
+        service.admit(a,VALUES);
+        service.observe(a,VALUES,503,UNKNOWN,0);
+        typedWait(()->service.deferUpstream(a,VALUES,503),a,60);
         check(GoogleSheetsReadGuard.retryAfterMillis("90", Instant.EPOCH) == 90_000);
         check(GoogleSheetsReadGuard.retryAfterMillis("bad", Instant.EPOCH) == 0);
         check(GoogleSheetsReadGuard.retryAfterMillis("Thu, 1 Jan 1970 00:01:00 GMT", Instant.EPOCH) == 60_000);

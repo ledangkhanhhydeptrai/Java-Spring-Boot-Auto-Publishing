@@ -115,12 +115,18 @@ public class CompanySheetDraftService {
     }
 
     public Preview preview(UUID w, UUID source, Request request) {
+        return previewInternal(w,source,request,false);
+    }
+    Preview previewOrderedHead(UUID w,UUID source,Request request) {
+        return previewInternal(w,source,request,true);
+    }
+    private Preview previewInternal(UUID w, UUID source, Request request, boolean orderedHead) {
         access.admin(w);
         if (request == null || request.confirmImport()) throw bad("Preview không được xác nhận import");
         if (!slots.tryAcquire()) throw busy();
         try (var lease = MaintenanceGate.tryEnter()) {
             if (lease == null) throw busy();
-            return plan(w, source, sources.auditSource(w, source, request.startRow())).preview();
+            return plan(w, source, sources.auditSource(w, source, request.startRow(),orderedHead)).preview();
         } finally {
             slots.release();
         }
@@ -398,15 +404,18 @@ public class CompanySheetDraftService {
     }
 
     public Result confirm(UUID w, UUID source, Request request) {
-        return confirmInternal(w, source, request, null);
+        return confirmInternal(w, source, request, null,false);
     }
 
     // Only the internal discovery service can supply a claim, never the public API.
     Result confirmAutomatic(UUID w, UUID source, Request request, UUID claim) {
-        return confirmInternal(w, source, request, Objects.requireNonNull(claim));
+        return confirmInternal(w, source, request, Objects.requireNonNull(claim),false);
     }
 
-    private Result confirmInternal(UUID w, UUID source, Request request, UUID claim) {
+    Result confirmOrderedHead(UUID w, UUID source, Request request, UUID claim) {
+        return confirmInternal(w,source,request,Objects.requireNonNull(claim),true);
+    }
+    private Result confirmInternal(UUID w, UUID source, Request request, UUID claim, boolean orderedHead) {
         access.admin(w);
         if (!enabled) throw conflict("Company Sheet draft import chưa bật");
         if (request == null || !request.confirmImport() || request.fingerprint() == null || !request.fingerprint().matches("[a-f0-9]{64}"))
@@ -421,7 +430,7 @@ public class CompanySheetDraftService {
             final CompanySheetMediaBatch preparation;
             if (claim != null) {
                 requireAutomaticClaim(w, source, claim);
-                var initial = plan(w, source, sources.auditSource(w, source, request.startRow()));
+                var initial = plan(w, source, sources.auditSource(w, source, request.startRow(),orderedHead));
                 if (!initial.preview().confirmEnabled() || !initial.preview().fingerprint().equals(request.fingerprint()))
                     throw conflict("Sheet, tài khoản hoặc dữ liệu import thay đổi; preview lại");
                 if (initial.selected().isEmpty()) throw conflict("Không có dòng mới đủ điều kiện");
@@ -432,7 +441,7 @@ public class CompanySheetDraftService {
             }
             // Re-read after uploads; the transaction below still verifies the exact
             // fingerprint, actor, lease, approval and source binding before creating posts.
-            var page = sources.auditSource(w, source, request.startRow());
+            var page = sources.auditSource(w, source, request.startRow(),orderedHead);
             return Objects.requireNonNull(tx.execute(status -> {
                 access.admin(w);
                 if (!Boolean.TRUE.equals(db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))", Boolean.class, "sheet-draft:" + w)))
