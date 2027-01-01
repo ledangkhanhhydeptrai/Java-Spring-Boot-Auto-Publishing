@@ -18,6 +18,7 @@ final class CompanyThreadsLocalVideo {
     static final int MAX_SECONDS = 300;
     static final int MAX_ENCODE_TIMEOUT_SECONDS = 360;
     static final String ENCODE_PRESET = "veryfast";
+    private static final String EXPECTED_PIXEL_FORMAT = "yuv420p";
     private static final long MAX_PIXELS = 9_000_000L;
     private static final long MAX_PROBE = 256*1024L;
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -39,16 +40,59 @@ final class CompanyThreadsLocalVideo {
         final ProcessMetrics metrics;
         ProcessFailure(FailureCode code,ProcessMetrics metrics) {super(code.name());this.code=code;this.metrics=metrics;}
     }
-    /** Only numbers/booleans: ffprobe strings and paths must not enter logs. */
+    /** Fixed diagnostic vocabulary. Unknown or malicious probe text is not logged.
+     * Do not alias full-range yuvj420p to yuv420p in the validator. */
+    enum PixelFormat {
+        YUV420P, YUVJ420P, YUV420P10LE, YUV420P10BE, YUV420P12LE, YUV420P12BE,
+        YUV422P, YUVJ422P, YUV422P10LE, YUV444P, YUVJ444P, YUV444P10LE,
+        NV12, NV21, P010LE, P010BE, RGB24, BGR24, RGBA, BGRA, GBRP, GBRP10LE,
+        GRAY, YUVA420P, UNKNOWN, OTHER;
+        static PixelFormat fromProbe(String pixel) {
+            if(pixel==null || pixel.isBlank() || "unknown".equals(pixel) || "N/A".equals(pixel))
+                return UNKNOWN;
+            // Exact, case-sensitive map: the enum names are diagnostic labels only.
+            return switch(pixel) {
+                case "yuv420p" -> YUV420P;
+                case "yuvj420p" -> YUVJ420P;
+                case "yuv420p10le" -> YUV420P10LE;
+                case "yuv420p10be" -> YUV420P10BE;
+                case "yuv420p12le" -> YUV420P12LE;
+                case "yuv420p12be" -> YUV420P12BE;
+                case "yuv422p" -> YUV422P;
+                case "yuvj422p" -> YUVJ422P;
+                case "yuv422p10le" -> YUV422P10LE;
+                case "yuv444p" -> YUV444P;
+                case "yuvj444p" -> YUVJ444P;
+                case "yuv444p10le" -> YUV444P10LE;
+                case "nv12" -> NV12;
+                case "nv21" -> NV21;
+                case "p010le" -> P010LE;
+                case "p010be" -> P010BE;
+                case "rgb24" -> RGB24;
+                case "bgr24" -> BGR24;
+                case "rgba" -> RGBA;
+                case "bgra" -> BGRA;
+                case "gbrp" -> GBRP;
+                case "gbrp10le" -> GBRP10LE;
+                case "gray" -> GRAY;
+                case "yuva420p" -> YUVA420P;
+                default -> OTHER;
+            };
+        }
+    }
+    /** Numbers/booleans and allowlisted enums only: no raw probe strings or paths. */
     record VerificationDetails(boolean streamCopy, long inputDurationMs, long outputDurationMs,
                                long inputFpsMilli, long outputFpsMilli, int inputWidth, int inputHeight,
                                int outputWidth, int outputHeight, int inputRotation, int outputRotation,
-                               boolean inputAudio, boolean outputAudio, int outputSampleRate, int outputChannels) {
+                               boolean inputAudio, boolean outputAudio, int outputSampleRate, int outputChannels,
+                               PixelFormat inputPixelFormat, PixelFormat outputPixelFormat,
+                               PixelFormat expectedPixelFormat) {
         static VerificationDetails of(Info input, Info output, boolean copy) {
             return new VerificationDetails(copy,Math.round(input.duration()*1000),Math.round(output.duration()*1000),
                     Math.round(input.fps()*1000),Math.round(output.fps()*1000),input.width(),input.height(),
                     output.width(),output.height(),input.rotation(),output.rotation(),input.audio(),output.audio(),
-                    output.sampleRate(),output.channels());
+                    output.sampleRate(),output.channels(),PixelFormat.fromProbe(input.pixel()),
+                    PixelFormat.fromProbe(output.pixel()),PixelFormat.fromProbe(EXPECTED_PIXEL_FORMAT));
         }
     }
     static final class VerificationFailure extends IOException {
@@ -153,7 +197,7 @@ final class CompanyThreadsLocalVideo {
 
     // A compliant small source is remuxed, not re-encoded. Unknown parameters choose the encoder.
     static boolean canCopy(Info v,long bytes){
-        return bytes<=MAX_OUTPUT-1_000_000 && "h264".equals(v.codec()) && "yuv420p".equals(v.pixel())
+        return bytes<=MAX_OUTPUT-1_000_000 && "h264".equals(v.codec()) && EXPECTED_PIXEL_FORMAT.equals(v.pixel())
                 && "progressive".equals(v.field()) && v.width()<=1920 && v.height()<=1920
                 && v.width()%2==0 && v.height()%2==0 && v.rotation()==0 && v.fps()>=23 && v.fps()<=60
                 && v.videoBitrate()>0 && v.videoBitrate()<=100_000_000
@@ -241,12 +285,15 @@ final class CompanyThreadsLocalVideo {
                     "-i",input.toString(),"-map","0:v:0","-map","0:a:0?","-map_metadata","-1","-map_chapters","-1"));
             if(copy) cmd.addAll(List.of("-c","copy"));
             else {
-                String filter="scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,setsar=1";
+                // Full-range H.264 can probe as yuvj420p even with -pix_fmt yuv420p.
+                // Scale performs the range conversion (input range auto-detected),
+                // rather than simply retagging full-range samples as limited-range.
+                String filter="scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos:out_range=tv,setsar=1,format="+EXPECTED_PIXEL_FORMAT;
                 if(!"progressive".equals(original.field())) filter="bwdif=mode=send_frame:deint=interlaced,"+filter;
                 if(original.fps()<23) filter+=",fps=30";
                 if(original.fps()>60) filter+=",fps=60";
                 cmd.addAll(List.of("-vf",filter,"-c:v","libx264","-preset",ENCODE_PRESET,"-crf","19","-maxrate","6M",
-                        "-bufsize","12M","-pix_fmt","yuv420p","-threads","2","-flags","+cgop",
+                        "-bufsize","12M","-pix_fmt",EXPECTED_PIXEL_FORMAT,"-color_range","tv","-threads","2","-flags","+cgop",
                         "-x264-params","open-gop=0:rc-lookahead=20","-g","120","-c:a","aac","-b:a","128k","-ar","48000","-ac",Integer.toString(Math.max(1,Math.min(2,original.channels())))));
             }
             cmd.addAll(List.of("-movflags","+faststart","-use_editlist","0","-f","mp4",output.toString()));
@@ -273,7 +320,7 @@ final class CompanyThreadsLocalVideo {
         if(Math.abs(actual/intended-1)>0.02) code=FailureCode.OUTPUT_ASPECT_MISMATCH;
         else if(bytes<12||bytes>MAX_OUTPUT) code=FailureCode.OUTPUT_BYTES_INVALID;
         else if(!"h264".equals(result.codec())) code=FailureCode.OUTPUT_VIDEO_CODEC;
-        else if(!"yuv420p".equals(result.pixel())) code=FailureCode.OUTPUT_PIXEL_FORMAT;
+        else if(!EXPECTED_PIXEL_FORMAT.equals(result.pixel())) code=FailureCode.OUTPUT_PIXEL_FORMAT;
         else if(result.width()>1920||result.height()>1920) code=FailureCode.OUTPUT_DIMENSIONS;
         else if(result.rotation()!=0) code=FailureCode.OUTPUT_ROTATION;
         else if(result.fps()<23||result.fps()>60) code=FailureCode.OUTPUT_FPS;
