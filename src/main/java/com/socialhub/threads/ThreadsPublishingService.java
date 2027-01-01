@@ -770,6 +770,22 @@ public class ThreadsPublishingService {
                 sql = sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs sj WHERE sj.job_id=j.id)");
             }
             if (company != null) {
+                if(company.selfHostedConfigured()){
+                    // Only allow a managed receipt in this existing company-scoped claim.
+                    // The binding, exact URL, workspace, HMAC and file are rechecked in checkLocalClaim.
+                    String owned="""
+                         EXISTS (SELECT 1 FROM drive_import_media_bindings b
+                           JOIN drive_persistent_media_mapping d ON d.workspace_id=b.workspace_id AND d.asset_key=b.asset_key
+                           WHERE b.post_media_id=m.id AND b.workspace_id=p.workspace_id
+                             AND b.source_url=m.source_url AND b.media_type=m.media_type
+                             AND d.public_url=m.public_url
+                             AND m.public_url ~ '^https://[a-z0-9.-]+/socialhub-media-v1/ref/')
+                        """;
+                    sql=sql.replace("OR (m.media_type='IMAGE' AND m.public_url !~* '^https://res[.]cloudinary[.]com/[^/?#]+/image/upload/[^?#]+([?][^#]*)?$')",
+                           "OR (m.media_type='IMAGE' AND NOT ("+owned+") AND m.public_url !~* '^https://res[.]cloudinary[.]com/[^/?#]+/image/upload/[^?#]+([?][^#]*)?$')")
+                          .replace("OR (m.media_type IN ('VIDEO','REEL') AND m.public_url !~* '^https://res[.]cloudinary[.]com/[^/?#]+/video/upload/[^?#]+([?][^#]*)?$')",
+                           "OR (m.media_type IN ('VIDEO','REEL') AND NOT ("+owned+") AND m.public_url !~* '^https://res[.]cloudinary[.]com/[^/?#]+/video/upload/[^?#]+([?][^#]*)?$')");
+                }
                 sql = sql.replace("FALSE /* company mixed carousel */", """
                         ((SELECT array_agg(cm.media_type::text ORDER BY cm.display_order,cm.id)
                             FROM post_media cm WHERE cm.post_id=p.id)=ARRAY['VIDEO','IMAGE']::text[]
@@ -833,7 +849,8 @@ public class ThreadsPublishingService {
             List<MediaItem> media = getPostMedia(claim.jobId());
             boolean mixedCompany = company != null &&
                     DriveThreadsImportRules.isCompanyMixedOrder(media.stream().map(MediaItem::sourceType).toList());
-            validateMedia(media, dependency != null || mixedCompany);
+            if(company==null)validateMedia(media, dependency != null);
+            else company.validateJobMedia(claim.jobId(),media,dependency != null || mixedCompany);
             if (claim.text().isBlank() && media.isEmpty())
                 throw new IllegalArgumentException("Empty Threads post requires media");
             if (dependency != null && !mediaSnapshot(media).equals(dependency.mediaHash()))
@@ -841,6 +858,7 @@ public class ThreadsPublishingService {
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             String subject = company == null ? null : verifyCompanyGuard(company, claim, media, userId, guardRecheck);
             if (!availability.stillAllowed(claim.accountId(),claim.appGate())) throw new IllegalStateException(ThreadsAppAvailability.HOLD);
+            Map<UUID,String> mediaTickets=company==null?Map.of():company.mediaTickets(claim.jobId(),media);
             requestStarted = true;
             log.info("[THREADS] Creating container | jobId={}", claim.jobId());
             var part = claim.part();
@@ -856,7 +874,7 @@ public class ThreadsPublishingService {
                 if (!topicSuffix.isEmpty())
                     log.info("[THREADS] Company Sheet topic included | jobId={}, sourceColumn={}",
                             claim.jobId(), claim.topic() != null && !claim.topic().isBlank() ? "F" : "B");
-                creationId = createThreadsContainer(http, base, token, part == null ? claim.text() : part.body(), claim.jobId(), claim.attempt(), media, sheetRunId != null, topicSuffix, company != null);
+                creationId = createThreadsContainer(http, base, token, part == null ? claim.text() : part.body(), claim.jobId(), claim.attempt(), media, sheetRunId != null, topicSuffix, company != null,mediaTickets);
             }
             log.info("[THREADS] Container created | jobId={}, creationId={}", claim.jobId(), creationId);
             // Video encoding can take longer than image processing.
@@ -1430,6 +1448,9 @@ public class ThreadsPublishingService {
     }
 
     public static void validateMedia(List<MediaItem> media, boolean allowMixedCarousel) {
+        validateMedia(media,allowMixedCarousel,item->false);
+    }
+    public static void validateMedia(List<MediaItem> media, boolean allowMixedCarousel, java.util.function.Predicate<MediaItem> authorizedManaged) {
         if (media.size() > 20)
             throw new IllegalArgumentException("Threads supports at most 20 media items per carousel");
         if (media.size() > 1 && media.stream().anyMatch(m -> "REEL".equals(m.sourceType())))
@@ -1437,7 +1458,7 @@ public class ThreadsPublishingService {
         if (!allowMixedCarousel && media.size() > 1 && media.stream().anyMatch(m -> "VIDEO".equals(m.mediaType())))
             throw new IllegalArgumentException("Legacy route accepts images or one video only");
         for (MediaItem item : media) {
-            if (!validThreadsMediaUrl(item.mediaType(), item.publicUrl()))
+            if (!validThreadsMediaUrl(item.mediaType(), item.publicUrl()) && !authorizedManaged.test(item))
                 throw new IllegalArgumentException("Use a public Cloudinary HTTPS upload URL matching IMAGE or VIDEO");
         }
     }
@@ -1466,19 +1487,27 @@ public class ThreadsPublishingService {
         return companySheet && text.isBlank() ? "" : "&text=" + enc(text);
     }
 
-    private String createThreadsContainer(HttpClient http, String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun, String topicSuffix, boolean companySheet) throws Exception {
+    // Only tickets returned by CompanySheetDispatchGuard after snapshot verification.
+    private static String ticketMediaForm(MediaItem item,boolean child,boolean companySheet,Map<UUID,String> tickets){
+        String ticket=tickets.get(item.id());
+        if(ticket==null)return containerMediaForm(item,child,companySheet);
+        if(!companySheet)throw new IllegalArgumentException("Managed media requires Company guard");
+        return ("VIDEO".equals(item.mediaType())?"media_type=VIDEO&video_url=":"media_type=IMAGE&image_url=")+enc(ticket)
+                +(child?"&is_carousel_item=true":"");
+    }
+    private String createThreadsContainer(HttpClient http, String base, String token, String text, UUID jobId, int attempt, List<MediaItem> media, boolean sheetRun, String topicSuffix, boolean companySheet,Map<UUID,String> tickets) throws Exception {
         if (media.isEmpty()) {
             if (text == null || text.isBlank()) throw new IllegalArgumentException("Empty Threads text post");
             return requireContainerId(post(http, base + "/threads", "media_type=TEXT&text=" + enc(text) + topicSuffix, token, jobId, attempt));
         }
         if (media.size() == 1) {
             MediaItem item = media.getFirst();
-            String body = containerMediaForm(item, false, companySheet);
+            String body = ticketMediaForm(item, false, companySheet,tickets);
             return requireContainerId(post(http, base + "/threads", body + mediaCaptionForm(text, companySheet) + topicSuffix, token, jobId, attempt));
         }
         List<String> children = new ArrayList<>();
         for (MediaItem item : media) {
-            String childId = requireContainerId(post(http, base + "/threads", containerMediaForm(item, true, companySheet), token, jobId, attempt));
+            String childId = requireContainerId(post(http, base + "/threads", ticketMediaForm(item, true, companySheet,tickets), token, jobId, attempt));
             log.info("[THREADS] Carousel child created | jobId={}, mediaId={}, childId={}", jobId, item.id(), childId);
             awaitContainerReady(http, childId, token, jobId, "VIDEO".equals(item.mediaType()) ? 60 : 6);
             children.add(childId);

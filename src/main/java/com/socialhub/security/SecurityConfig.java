@@ -78,6 +78,8 @@ public class SecurityConfig {
 
                 .authorizeHttpRequests(a -> a
                         .requestMatchers(deauthorize, deletion, deletionStatus).permitAll()
+                        .requestMatchers(HttpMethod.GET, "/socialhub-media-v1/fetch/{workspace}/{key}/{file}").permitAll()
+                        .requestMatchers(HttpMethod.HEAD, "/socialhub-media-v1/fetch/{workspace}/{key}/{file}").permitAll()
                         .requestMatchers(
                                 "/api/auth/register",
                                 "/api/auth/login",

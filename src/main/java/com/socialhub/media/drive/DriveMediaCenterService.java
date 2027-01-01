@@ -74,6 +74,17 @@ public class DriveMediaCenterService {
         }
         public Reason reason(){return reason;}
     }
+    private com.socialhub.media.selfhost.SelfHostedMedia selfHosted;
+    @org.springframework.beans.factory.annotation.Autowired
+    void selfHosted(com.socialhub.media.selfhost.SelfHostedMedia media){this.selfHosted=media;}
+    private boolean selfHostedWrite(boolean companyThreads) {
+        if(!companyThreads || selfHosted==null || !selfHosted.writes())return false;
+        if(!localVideoEnabled || !persistentMappingEnabled)throw new IllegalStateException("Self-hosted requires local video and persistent mapping");
+        return true;
+    }
+    public boolean validLocalVideoReceipt(UUID workspace,String key,String url){
+        return (selfHosted!=null && selfHosted.valid(workspace,key,"VIDEO",url)) || videoNormalizer.localReceipt(key,url);
+    }
     private final GoogleDriveMediaClient drive; private final CloudinaryStorageService cloudinary;
     private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry;
     private final WorkspaceGoogleIdentityService identities;
@@ -540,6 +551,10 @@ public class DriveMediaCenterService {
     }
     private String mediaKey(UUID workspace,DriveMediaPlan.Asset a,boolean companyThreads) {
         String key=DriveMediaPlan.assetKey(workspace,a);
+        if(selfHostedWrite(companyThreads)) {
+            String variant=optimizeVideo(a,companyThreads)?ThreadsVideoProfile.localVariantKey(key):key;
+            return "drive_v2_"+DriveMediaPlan.sha256(variant+"|self-host-v1");
+        }
         if(optimizeVideo(a,companyThreads)) return localVideoEnabled?ThreadsVideoProfile.localVariantKey(key):ThreadsVideoProfile.variantKey(key);
         return optimizeImage(a,companyThreads)?"drive_v2_"+DriveMediaPlan.sha256(key+"|threads-cloud-opt-v2"):key;
     }
@@ -675,11 +690,14 @@ public class DriveMediaCenterService {
             verifyAssetGrant(workspace,asset);
             client(workspace).verifyRevision(asset);
             String url;
-            try {url=cloudinary.uploadLargeVideo(prepared,ThreadsVideoProfile.localPublicId(key),size);}
+            try {
+                url=selfHostedWrite(true)?selfHosted.putVideo(workspace,key,prepared,size)
+                        :cloudinary.uploadLargeVideo(prepared,ThreadsVideoProfile.localPublicId(key),size);
+            }
             catch(IllegalStateException ex){if(Thread.currentThread().isInterrupted()) throw ex;localVideoBackoff(key,null);throw new ThreadsVideoNormalizer.Pending();}
             verifyAssetGrant(workspace,asset);
             client(workspace).verifyRevision(asset);
-            if(!videoNormalizer.localReceipt(key,url)) throw new IllegalStateException("Invalid local video delivery URL");
+            if(!validLocalVideoReceipt(workspace,key,url)) throw new IllegalStateException("Invalid local video delivery URL");
             return url;
         }catch(BoundedVideoBody.VerificationFailure ex){
             if(Thread.currentThread().isInterrupted()) throw new IllegalStateException("Threads video interrupted");
@@ -734,7 +752,7 @@ public class DriveMediaCenterService {
             var asset=choices.getFirst();
             String key=mediaKey(workspace,asset,true);
             var item=toItem(workspace,asset,true,true);
-            if(!videoNormalizer.localReceipt(key,item.publicUrl()))
+            if(!validLocalVideoReceipt(workspace,key,item.publicUrl()))
                 throw new ApiException(HttpStatus.CONFLICT,"VIDEO_MAPPING_INVALID");
             return new LocalVideoReceipt(key,item.publicUrl());
         }
@@ -762,6 +780,18 @@ public class DriveMediaCenterService {
                 }
             }
             return videoNormalizer.ready(originalKey,original);
+        }
+        if(selfHostedWrite(companyThreads) && "IMAGE".equals(asset.type())) {
+            if(!imageOptimizationSlot.tryAcquire())throw new MediaUploadPending();
+            try {
+                // Existing bounded Drive download + checksum/revision checks. JPEG/PNG only;
+                // unsupported still-image formats fail closed, no implicit Cloudinary fallback.
+                if(!CompanyThreadsImageOptimizer.supports(asset.mime())) throw new UnsupportedMediaMime();
+                byte[] original=client(workspace).download(asset,true);
+                byte[] prepared=CompanyThreadsImageOptimizer.prepareLarge(original,asset.mime(),1440,selfHosted.imageCap());
+                return selfHosted.putImage(workspace,key,prepared);
+            }catch(java.io.IOException ex){throw new MediaUploadPending();}
+            finally{imageOptimizationSlot.release();}
         }
         if(optimizeImage(asset,companyThreads)) {
             if(!imageOptimizationSlot.tryAcquire()) throw new MediaUploadPending();
@@ -803,6 +833,9 @@ public class DriveMediaCenterService {
         }
     }
     private boolean validCompanyAssetUrl(UUID workspace,DriveMediaPlan.Asset asset,String url,boolean companyThreads) {
+        if(selfHosted!=null && selfHosted.looksManaged(url))
+            return companyThreads && selfHosted.valid(workspace,mediaKey(workspace,asset,true),asset.type(),url);
+        if(selfHostedWrite(companyThreads)) return false; // new namespace cannot reuse an old cloud receipt
         return optimizeVideo(asset,companyThreads)
                 ? (localVideoEnabled?videoNormalizer.localReceipt(mediaKey(workspace,asset,true),url):videoNormalizer.matchesVariant(DriveMediaPlan.assetKey(workspace,asset),url))
                 : validAssetUrl(asset,url);

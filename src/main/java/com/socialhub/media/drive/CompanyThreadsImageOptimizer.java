@@ -48,6 +48,13 @@ final class CompanyThreadsImageOptimizer {
 
     /** Prepares a bounded, orientation-correct JPEG without a second lossy upload transform. */
     static byte[] prepareLarge(byte[] bytes, String mime) throws IOException {
+        return prepareLarge(bytes,mime,2048,TARGET,false);
+    }
+    static byte[] prepareLarge(byte[] bytes, String mime,int dimension,long target) throws IOException {
+        return prepareLarge(bytes,mime,dimension,target,true);
+    }
+    private static byte[] prepareLarge(byte[] bytes,String mime,int dimension,long target,boolean strict) throws IOException {
+        if(dimension<1||dimension>2048||target<1||target>TARGET)throw new IOException("Invalid image policy");
         if (!supports(mime) || bytes.length > CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX)
             throw new IOException("Unsupported optimization input");
         int orientation = "image/jpeg".equals(mime) ? orientation(bytes) : 1;
@@ -56,6 +63,13 @@ final class CompanyThreadsImageOptimizer {
             if (!readers.hasNext()) throw new IOException("No image decoder");
             var reader = readers.next();
             try {
+                if(strict) {
+                    String format=reader.getFormatName();
+                    if(("image/jpeg".equals(mime) && !"JPEG".equalsIgnoreCase(format))
+                            || ("image/png".equals(mime) && !"PNG".equalsIgnoreCase(format)))
+                        throw new IOException("Image MIME mismatch");
+                    if("image/png".equals(mime)) rejectAnimatedPng(bytes);
+                }
                 reader.setInput(in, true, true);
                 int w = reader.getWidth(0), h = reader.getHeight(0);
                 if (w < 1 || h < 1 || (long) w * h > 120_000_000L)
@@ -67,7 +81,7 @@ final class CompanyThreadsImageOptimizer {
                 try {
                     boolean swap = orientation >= 5;
                     int sw = source.getWidth(), sh = source.getHeight();
-                    double scale = Math.min(1.0, 2048.0 / Math.max(sw,sh));
+                    double scale = Math.min(1.0, (double)dimension / Math.max(sw,sh));
                     int dw = Math.max(1,(int)Math.round(sw*scale));
                     int dh = Math.max(1,(int)Math.round(sh*scale));
                     BufferedImage rgb = new BufferedImage(swap?dh:dw,swap?dw:dh,BufferedImage.TYPE_INT_RGB);
@@ -92,12 +106,23 @@ final class CompanyThreadsImageOptimizer {
                         } finally { g.dispose(); }
                         for (float q : new float[]{.96f,.94f,.92f,.90f,.88f}) {
                             byte[] encoded = jpeg(rgb,q);
-                            if (encoded.length <= TARGET) return encoded;
+                            if (encoded.length <= target) return encoded;
                         }
                         throw new IOException("Cannot optimize within quality floor");
                     } finally { rgb.flush(); }
                 } finally { source.flush(); }
             } finally { reader.dispose(); }
+        }
+    }
+
+    private static void rejectAnimatedPng(byte[] b) throws IOException {
+        // PNG chunk lengths are unsigned; do not scan compressed pixels for a marker.
+        for(int p=8;p+12<=b.length;) {
+            long n=((b[p]&255L)<<24)|((b[p+1]&255L)<<16)|((b[p+2]&255L)<<8)|(b[p+3]&255L);
+            if(n>b.length-p-12L)throw new IOException("Invalid PNG chunk");
+            if(b[p+4]=='a' && b[p+5]=='c' && b[p+6]=='T' && b[p+7]=='L')
+                throw new IOException("Animated PNG unsupported");
+            p+=(int)n+12;
         }
     }
 

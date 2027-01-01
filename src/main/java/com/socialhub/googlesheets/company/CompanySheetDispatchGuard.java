@@ -15,6 +15,52 @@ import java.util.*;
 /** Scoped permission, source and immutable media checks for the company dispatcher. */
 @Component
 public class CompanySheetDispatchGuard {
+    private com.socialhub.media.selfhost.SelfHostedMedia selfHosted;
+    @org.springframework.beans.factory.annotation.Autowired
+    void selfHosted(com.socialhub.media.selfhost.SelfHostedMedia media){this.selfHosted=media;}
+    public boolean selfHostedConfigured(){return selfHosted!=null && selfHosted.configured();}
+    private record ManagedBinding(UUID workspace,String key){}
+    private ManagedBinding managedBinding(UUID post,UUID workspace,ThreadsPublishingService.MediaItem item) {
+        if(!selfHostedConfigured() || !selfHosted.looksManaged(item.publicUrl()))return null;
+        var matches=db.query("""
+            SELECT b.workspace_id,b.asset_key
+            FROM post_media pm JOIN posts p ON p.id=pm.post_id
+            JOIN drive_import_media_bindings b ON b.post_media_id=pm.id AND b.workspace_id=p.workspace_id
+            JOIN drive_persistent_media_mapping d ON d.workspace_id=b.workspace_id AND d.asset_key=b.asset_key
+            WHERE p.id=? AND p.workspace_id=? AND pm.id=? AND pm.public_url=? AND d.public_url=pm.public_url
+              AND b.source_url=pm.source_url AND b.media_type=pm.media_type AND pm.media_type=?
+            """,(rs,n)->new ManagedBinding(rs.getObject(1,UUID.class),rs.getString(2)),
+                post,workspace,item.id(),item.publicUrl(),item.sourceType());
+        if(matches.size()!=1 || !selfHosted.valid(workspace,matches.getFirst().key(),("REEL".equals(item.sourceType())?"VIDEO":item.sourceType()),item.publicUrl()))
+            throw conflict("MEDIA_MAPPING_CHANGED");
+        return matches.getFirst();
+    }
+    private record JobScope(UUID post,UUID workspace){}
+    private JobScope companyScope(UUID job) {
+        var rows=db.query("""
+            SELECT p.id,p.workspace_id FROM publishing_jobs j JOIN posts p ON p.id=j.post_id
+            JOIN company_sheet_dispatch_jobs m ON m.job_id=j.id
+            JOIN company_sheet_sources s ON s.id=m.source_id AND s.workspace_id=p.workspace_id
+            WHERE j.id=? AND s.target_platform='THREADS'
+            """,(rs,n)->new JobScope(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class)),job);
+        if(rows.size()!=1)throw conflict("MEDIA_MAPPING_CHANGED");
+        return rows.getFirst();
+    }
+    public void validateJobMedia(UUID job,List<ThreadsPublishingService.MediaItem> items,boolean allowMixed) {
+        if(!selfHostedConfigured()){ThreadsPublishingService.validateMedia(items,allowMixed);return;}
+        var scope=companyScope(job);
+        ThreadsPublishingService.validateMedia(items,allowMixed,item->managedBinding(scope.post(),scope.workspace(),item)!=null);
+    }
+    public Map<UUID,String> mediaTickets(UUID job,List<ThreadsPublishingService.MediaItem> items) throws IOException {
+        if(!selfHostedConfigured())return Map.of();
+        var scope=companyScope(job);
+        Map<UUID,String> tickets=new HashMap<>();
+        for(var item:items){
+            var binding=managedBinding(scope.post(),scope.workspace(),item);
+            if(binding!=null) tickets.put(item.id(),selfHosted.ticket(binding.workspace(),binding.key(),("REEL".equals(item.sourceType())?"VIDEO":item.sourceType()),item.publicUrl()));
+        }
+        return Map.copyOf(tickets);
+    }
     private final JdbcTemplate db;
     private final AccessService access;
     private final CompanySheetWritebackGoogle google;
@@ -323,7 +369,8 @@ public class CompanySheetDispatchGuard {
             if (!CompanySheetDraftRules.matchesStoredMedia(source, stored.stream().map(Media::source).toList(),
                     stored.stream().map(Media::type).toList())) throw conflict("MEDIA_CHANGED");
             var media=stored.stream().map(m->new ThreadsPublishingService.MediaItem(m.id(),m.url(),m.type())).toList();
-            ThreadsPublishingService.validateMedia(media,"THREADS".equals(r.platform()) && "MIXED_CAROUSEL".equals(source.mediaType()));
+            ThreadsPublishingService.validateMedia(media,"THREADS".equals(r.platform()) && "MIXED_CAROUSEL".equals(source.mediaType()),
+                    item->"THREADS".equals(r.platform()) && managedBinding(r.post(),r.workspace(),item)!=null);
             if ("FACEBOOK_PAGE".equals(r.platform()) && media.size()>10) throw conflict("MEDIA_CHANGED");
             // Text has no media or Drive receipts; exact empty snapshot was checked above.
             if(!media.isEmpty() && !Boolean.TRUE.equals(db.queryForObject("SELECT public.drive_media_sheet_matches(?,string_to_array(?,chr(10)))",Boolean.class,r.post(),CompanySheetDraftRules.mediaCell(source))))
@@ -353,6 +400,14 @@ public class CompanySheetDispatchGuard {
                 WHERE a.platform='THREADS' AND r.state IN ('QUEUED','PREPARING','RUNNING')) FROM usage
             """,Boolean.class,job,cap,job));
         if(!ok) throw conflict("LOCAL_QUOTA_OR_COOLDOWN");
+        if(selfHostedConfigured()){
+            var items=db.query("""
+                SELECT pm.id,pm.public_url,pm.media_type FROM post_media pm
+                JOIN publishing_jobs j ON j.post_id=pm.post_id WHERE j.id=? ORDER BY pm.display_order,pm.id
+                """,(rs,n)->new ThreadsPublishingService.MediaItem(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3)),job);
+            // SQL mapping alone never grants access; recheck cryptographic receipt inside claim.
+            validateJobMedia(job,items,true);
+        }
     }
     public void checkFanpageLocalClaim(UUID job){
         boolean ok=Boolean.TRUE.equals(db.queryForObject("""

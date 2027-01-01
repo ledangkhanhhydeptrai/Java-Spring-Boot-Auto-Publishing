@@ -60,7 +60,7 @@ final class CompanySheetThreadsVideoDrafts {
                     || !Objects.equals(m.type(),m.bindingType()) || !Objects.equals(m.url(),m.mappedUrl()))
                 throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
             if(drive.localThreadsVideoEnabled()){
-                if(normalizer.localReceipt(m.key(),m.url())) continue;
+                if(drive.validLocalVideoReceipt(draft.workspace(),m.key(),m.url())) continue;
                 var prepared=drive.prepareExistingLocalVideo(draft.workspace(),m.source(),m.key());
                 changes.add(new Change(m,prepared.key(),prepared.url(),true));
                 continue;
@@ -81,7 +81,7 @@ final class CompanySheetThreadsVideoDrafts {
             throw CompanySheetDispatchGuard.conflict("MEDIA_CHANGED");
         for (var c:plan.changes()) {
             var old=c.old();
-            if (!(c.local()?normalizer.localReceipt(c.key(),c.url()):normalizer.matchesVariant(old.key(),c.url())))
+            if (!(c.local()?drive.validLocalVideoReceipt(draft.workspace(),c.key(),c.url()):normalizer.matchesVariant(old.key(),c.url())))
                 throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
             db.update("""
                 INSERT INTO drive_persistent_media_mapping(workspace_id,asset_key,public_url)
