@@ -629,8 +629,9 @@ public class DriveMediaCenterService {
         }
     }
     // Cache only immutable revision-specific definitive rejection reasons. No cached source access grant.
-    private final Map<String,CompanyThreadsLocalVideo.Reason> rejectedVideos=new LinkedHashMap<>(128,.75f,true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<String,CompanyThreadsLocalVideo.Reason> e){return size()>2048;}
+    private record VideoInputRejection(CompanyThreadsLocalVideo.Reason reason,long durationMs) {}
+    private final Map<String,VideoInputRejection> rejectedVideos=new LinkedHashMap<>(128,.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String,VideoInputRejection> e){return size()>2048;}
     };
     // Bounded, revision-keyed cooldown. Retain the precise local deferral signal during
     // cooldown; otherwise the next scan would mistake the same asset for a global wait.
@@ -642,9 +643,11 @@ public class DriveMediaCenterService {
         synchronized(localVideoRetry){localVideoRetry.put(key,new LocalVideoRetry(System.nanoTime(),reason));}
     }
     private String uploadLocalThreadsVideo(UUID workspace,DriveMediaPlan.Asset asset,String key) {
+        // Provider-neutral workspace/revision key. A newly edited Drive file can recover.
+        String rejectionKey=DriveMediaPlan.assetKey(workspace,asset);
         synchronized(rejectedVideos){
-            var reason=rejectedVideos.get(key);
-            if(reason!=null) throw new VideoRejected(reason);
+            var rejected=rejectedVideos.get(rejectionKey);
+            if(rejected!=null) throw new VideoRejected(rejected.reason());
         }
         synchronized(localVideoRetry){
             LocalVideoRetry last=localVideoRetry.get(key);
@@ -679,7 +682,10 @@ public class DriveMediaCenterService {
                     log.info("[DRIVE CENTER] Threads local video remux fallback reason={} metrics={} verification={}",
                             failure.code,failure.metrics,failure.details));}
             catch(CompanyThreadsLocalVideo.Rejected ex){
-                synchronized(rejectedVideos){rejectedVideos.put(key,ex.reason);}
+                synchronized(rejectedVideos){rejectedVideos.put(rejectionKey,new VideoInputRejection(ex.reason,ex.durationMs));}
+                if(ex.reason==CompanyThreadsLocalVideo.Reason.VIDEO_DURATION_EXCEEDED)
+                    log.warn("[DRIVE CENTER] Threads input rejected reason={} durationMs={} maxDurationMs={} inputBytes={}",
+                            ex.reason,ex.durationMs,CompanyThreadsLocalVideo.MAX_SECONDS*1000L,asset.size());
                 throw new VideoRejected(ex.reason);
             }
             stage="OUTPUT";

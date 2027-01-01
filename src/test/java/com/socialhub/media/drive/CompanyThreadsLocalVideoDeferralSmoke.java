@@ -40,17 +40,40 @@ public final class CompanyThreadsLocalVideoDeferralSmoke {
         var upload=DriveMediaCenterService.class.getDeclaredMethod("uploadLocalThreadsVideo",UUID.class,DriveMediaPlan.Asset.class,String.class);
         backoff.setAccessible(true); upload.setAccessible(true);
         var key="synthetic-local-revision";
+        var workspace=UUID.randomUUID();
+        var asset=new DriveMediaPlan.Asset("synthetic","synthetic-id",null,"test.mp4","video/mp4",100,"1","a".repeat(32),"VIDEO",null);
         backoff.invoke(drive,key,DriveMediaCenterService.LocalVideoDeferred.Reason.ENCODE);
         for(int i=0;i<3;i++) {
-            try{upload.invoke(drive,UUID.randomUUID(),null,key);throw new AssertionError("cooldown was ignored");}
+            try{upload.invoke(drive,workspace,asset,key);throw new AssertionError("cooldown was ignored");}
             catch(InvocationTargetException ex){
                 check(ex.getCause() instanceof DriveMediaCenterService.LocalVideoDeferred d
                     && d.reason()==DriveMediaCenterService.LocalVideoDeferred.Reason.ENCODE,"cooldown preserves local classification");
             }
         }
         backoff.invoke(drive,key,null);
-        try{upload.invoke(drive,UUID.randomUUID(),null,key);throw new AssertionError("global cooldown was ignored");}
+        try{upload.invoke(drive,workspace,asset,key);throw new AssertionError("global cooldown was ignored");}
         catch(InvocationTargetException ex){check(ex.getCause() instanceof ThreadsVideoNormalizer.Pending,"global pending must stay global");}
+        // Cache is workspace + immutable revision, independent of delivery provider key.
+        var cache=DriveMediaCenterService.class.getDeclaredField("rejectedVideos");
+        cache.setAccessible(true);
+        var entry=Class.forName("com.socialhub.media.drive.DriveMediaCenterService$VideoInputRejection")
+                .getDeclaredConstructor(CompanyThreadsLocalVideo.Reason.class,long.class);
+        entry.setAccessible(true);
+        java.util.Map.class.getMethod("put",Object.class,Object.class).invoke(cache.get(drive),
+                DriveMediaPlan.assetKey(workspace,asset),
+                entry.newInstance(CompanyThreadsLocalVideo.Reason.VIDEO_DURATION_EXCEEDED,301000L));
+        for(String providerKey:List.of(key,"different-provider")){
+            try{upload.invoke(drive,workspace,asset,providerKey);throw new AssertionError("permanent cache missed");}
+            catch(InvocationTargetException ex){
+                check(ex.getCause() instanceof DriveMediaCenterService.VideoRejected r && r.reason.equals("VIDEO_DURATION_EXCEEDED"),"same revision permanently rejected");
+            }
+        }
+        var replacement=new DriveMediaPlan.Asset("synthetic","synthetic-id",null,"test.mp4","video/mp4",100,"2","b".repeat(32),"VIDEO",null);
+        for(var pair:List.of(java.util.Map.entry(workspace,replacement),java.util.Map.entry(UUID.randomUUID(),asset))){
+            try{upload.invoke(drive,pair.getKey(),pair.getValue(),key);throw new AssertionError("transient sentinel expected");}
+            catch(InvocationTargetException ex){check(ex.getCause() instanceof ThreadsVideoNormalizer.Pending,"no cross-revision or cross-workspace permanent cache");}
+        }
+
     }
     public static void main(String[] args) throws Exception {
         var dir=Files.createTempDirectory("socialhub-video-deferral-test-");

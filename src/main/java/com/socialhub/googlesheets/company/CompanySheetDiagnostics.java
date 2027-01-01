@@ -31,7 +31,7 @@ final class CompanySheetDiagnostics {
         if ("AUTH_REQUIRED".equals(discoveryState)) return "AUTH_REQUIRED";
         if(CompanySheetDiscoveryRules.READ_QUOTA.equals(discoveryState)||CompanySheetDiscoveryRules.ORDER_QUOTA.equals(discoveryState))
             return discoveryState;
-        if(CompanySheetDiscoveryRules.ORDER_HEAD.equals(discoveryState)) return discoveryState;
+        if(CompanySheetDiscoveryRules.orderedHead(discoveryState)) return discoveryState;
         if (errors > 0) {
             if (discoveryState != null && discoveryState.matches("HEADER_MISMATCH_[A-MO-Y]"))
                 return "WAIT_" + discoveryState;

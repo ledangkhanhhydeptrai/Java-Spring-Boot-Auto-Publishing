@@ -82,6 +82,7 @@ public final class CompanyThreadsLocalVideoBudgetSmoke {
             context.getEnvironment().getPropertySources().remove("systemEnvironment");
             context.getEnvironment().getPropertySources().remove("systemProperties");
             context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("video-budget-test",properties));
+            context.register(com.socialhub.media.selfhost.SelfHostedMedia.class);
             context.registerBean(DriveMediaCenterService.class,()->new DriveMediaCenterService(null,null,null,null,null,null,null));
             try{context.refresh();}
             catch(BeanCreationException ex){

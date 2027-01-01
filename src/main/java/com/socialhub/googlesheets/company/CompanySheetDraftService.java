@@ -80,10 +80,10 @@ public class CompanySheetDraftService {
     }
 
     public record Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated,
-                         int deferredMediaRows, Integer mediaResumeRow, boolean mediaUploadRetry, int localVideoDeferredRows) {
+                         int deferredMediaRows, Integer mediaResumeRow, boolean mediaUploadRetry, int localVideoDeferredRows, Integer durationBlockedRow) {
         public Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated,
                       int deferredMediaRows) {
-            this(sourceId, importId, imported, nextRow, dispatchIntegrated, deferredMediaRows, null, false, 0);
+            this(sourceId, importId, imported, nextRow, dispatchIntegrated, deferredMediaRows, null, false, 0, null);
         }
     }
 
@@ -474,8 +474,9 @@ public class CompanySheetDraftService {
                 Integer resume = preparation == null ? null : preparation.resumeRow();
                 boolean uploadRetry = preparation != null && preparation.uploadRetry();
                 int localDeferred = preparation == null ? 0 : preparation.localVideoDeferredRows();
+                Integer durationBlocked = preparation == null ? null : preparation.durationBlockedRow();
                 if (selected.isEmpty())
-                    return new Result(source, null, 0, p.nextRow(), false, invalid, resume, uploadRetry, localDeferred);
+                    return new Result(source, null, 0, p.nextRow(), false, invalid, resume, uploadRetry, localDeferred, durationBlocked);
                 for (var row : selected) {
                     String media = CompanySheetDraftRules.mediaCell(row);
                     if (DriveMediaCenterService.containsDrive(media, "")) {
@@ -511,7 +512,7 @@ public class CompanySheetDraftService {
                             post, plan.heldRows().contains(row.rowNumber()) ? "CROSS_SOURCE_DUPLICATE" : null, row.subject()) != 1)
                         throw conflict("Không lưu được liên kết nguồn; rollback");
                 }
-                return new Result(source, imported.id(), selected.size(), p.nextRow(), false, invalid, resume, uploadRetry, localDeferred);
+                return new Result(source, imported.id(), selected.size(), p.nextRow(), false, invalid, resume, uploadRetry, localDeferred, durationBlocked);
             }));
         } finally {
             slots.release();
@@ -601,6 +602,14 @@ public class CompanySheetDraftService {
                             ? "MEDIA_REVISION_METADATA_MISSING"
                             : incremental && "THREADS".equals(platform) && ex instanceof DriveMediaCenterService.MediaSignatureRejected
                             ? "MEDIA_SIGNATURE_MISMATCH" : null;
+                    if (incremental && "THREADS".equals(platform) && "VIDEO".equals(media.expectedType())
+                            && "VIDEO_DURATION_EXCEEDED".equals(reason)
+                            && !Thread.currentThread().isInterrupted()) {
+                        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                                "Company Sheet video duration blocked source={} row={} column={} reason={}",
+                                source,row.rowNumber(),media.column(),reason);
+                        return batch.durationBlocked(row.rowNumber());
+                    }
                     if (reason != null) {
                         batch.invalid(row.rowNumber());
                         valid = false;

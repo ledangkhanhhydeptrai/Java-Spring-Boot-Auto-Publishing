@@ -15,6 +15,8 @@ import java.util.function.Consumer;
 /** Only server-owned, revision-verified MP4/MOV files. No network inputs or publish calls. */
 final class CompanyThreadsLocalVideo {
     static final long MAX_OUTPUT = 250_000_000L;
+    // Meta Threads Publishing API media specifications: inclusive 300 seconds.
+    // Storage provider and byte budget are independent of this platform limit.
     static final int MAX_SECONDS = 300;
     static final int MAX_ENCODE_TIMEOUT_SECONDS = 360;
     static final String ENCODE_PRESET = "veryfast";
@@ -25,7 +27,9 @@ final class CompanyThreadsLocalVideo {
     enum Reason { VIDEO_DURATION_EXCEEDED, VIDEO_UNSUPPORTED_STREAMS, VIDEO_UNSUPPORTED_DIMENSIONS }
     static final class Rejected extends IOException {
         final Reason reason;
-        Rejected(Reason reason) {super(reason.name());this.reason=reason;}
+        final long durationMs;
+        Rejected(Reason reason) {this(reason,-1);}
+        Rejected(Reason reason,long durationMs) {super(reason.name());this.reason=reason;this.durationMs=durationMs;}
     }
     enum Stage { INPUT_PROBE, ENCODE, OUTPUT_PROBE, OUTPUT_VERIFY }
     enum FailureCode { PROCESS_EXIT, PROCESS_TIMEOUT, ENCODE_TIMEOUT, OUTPUT_SIZE_LIMIT, PROCESS_START, INTERRUPTED, IO_OR_METADATA,
@@ -141,13 +145,17 @@ final class CompanyThreadsLocalVideo {
     }
 
     static Info inspect(Path input) throws IOException {
+        return inspect(input,Duration.ofSeconds(30));
+    }
+
+    private static Info inspect(Path input,Duration budget) throws IOException {
         Path receipt=Files.createTempFile(input.getParent(),"probe-",".json");
         try {
             var cmd=List.of("/usr/bin/ffprobe","-v","error","-max_alloc","134217728",
                     "-protocol_whitelist","file,pipe","-f","mov","-enable_drefs","0","-use_absolute_path","0",
                     "-show_entries","format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,pix_fmt,field_order,sample_aspect_ratio,bit_rate,sample_rate,channels,color_transfer:stream_disposition=attached_pic:stream_side_data=rotation",
                     "-of","json",input.toString());
-            run(cmd,receipt,receipt,MAX_PROBE,Duration.ofSeconds(30));
+            run(cmd,receipt,receipt,MAX_PROBE,budget.compareTo(Duration.ofSeconds(30))>0?Duration.ofSeconds(30):budget);
             return parse(JSON.readTree(receipt.toFile()));
         } finally {Files.deleteIfExists(receipt);}
     }
@@ -156,7 +164,7 @@ final class CompanyThreadsLocalVideo {
         if(doc==null) throw new IOException("Missing probe receipt");
         double duration=doc.path("format").path("duration").asDouble(-1);
         if(!Double.isFinite(duration)||duration<=0) throw new IOException("Unknown video duration");
-        if(duration>MAX_SECONDS) throw new Rejected(Reason.VIDEO_DURATION_EXCEEDED);
+        if(duration>MAX_SECONDS) throw new Rejected(Reason.VIDEO_DURATION_EXCEEDED,(long)Math.ceil(duration*1000));
         JsonNode video=null,audio=null;
         for(var stream:doc.path("streams")){
             switch(stream.path("codec_type").asText()){
@@ -230,20 +238,22 @@ final class CompanyThreadsLocalVideo {
     static boolean prepare(Path input,Path output,int timeoutSeconds,
                            Consumer<VerificationFailure> onFallback) throws IOException {
         Duration timeout=encodeTimeout(timeoutSeconds);
+        long start=System.nanoTime();
         Info original;
         boolean copy;
         try {
-            original=inspect(input);
+            original=inspect(input,requireRemaining(timeout,start));
             copy=canCopy(original,Files.size(input));
         } catch(Rejected ex) {
             throw ex;
         } catch(IOException ex) {
             throw new PreparationFailure(Stage.INPUT_PROBE,ex);
         }
-        long start=System.nanoTime();
         try {
-            prepareAttempt(input,output,original,copy,timeout);
+            prepareAttempt(input,output,original,copy,requireRemaining(timeout,start));
             return copy;
+        } catch(ProcessFailure exhausted) {
+            throw new PreparationFailure(Stage.ENCODE,exhausted);
         } catch(PreparationFailure ex) {
             if(!copy || ex.stage!=Stage.OUTPUT_VERIFY || ex.code!=FailureCode.OUTPUT_DURATION_MISMATCH
                     || !(ex.getCause() instanceof VerificationFailure failure)
@@ -274,6 +284,12 @@ final class CompanyThreadsLocalVideo {
         return Duration.ofNanos(Math.max(0,timeout.toNanos()-(now-start)));
     }
 
+    private static Duration requireRemaining(Duration timeout,long start) throws ProcessFailure {
+        Duration remaining=remainingEncodeBudget(timeout,start,System.nanoTime());
+        if(remaining.isZero()) throw processFailure(FailureCode.PROCESS_TIMEOUT,start,-1,MAX_OUTPUT,timeout);
+        return remaining;
+    }
+
     private static void prepareAttempt(Path input,Path output,Info original,boolean copy,Duration timeout)
             throws PreparationFailure {
         Stage stage=Stage.ENCODE;
@@ -300,7 +316,7 @@ final class CompanyThreadsLocalVideo {
             run(cmd,null,output,MAX_OUTPUT,timeout);
             long bytes=Files.size(output);
             stage=Stage.OUTPUT_PROBE;
-            var result=inspect(output);
+            var result=inspect(output,requireRemaining(timeout,start));
             stage=Stage.OUTPUT_VERIFY;
             verifyOutput(original,result,bytes,copy,new ProcessMetrics(
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start),bytes,MAX_OUTPUT,timeout.toMillis()));

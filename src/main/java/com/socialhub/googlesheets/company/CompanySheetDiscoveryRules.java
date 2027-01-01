@@ -32,10 +32,16 @@ public final class CompanySheetDiscoveryRules {
     }
 
     static final String ORDER_HEAD="WAIT_ORDER_HEAD";
+    static final String ORDER_DURATION="WAIT_ORDER_HEAD_VIDEO_DURATION";
+    static final int DURATION_RECHECK_SECONDS=900;
     static final String ORDER_QUOTA="WAIT_ORDER_HEAD_QUOTA";
     static final String READ_QUOTA="WAIT_GOOGLE_READ_QUOTA";
     static boolean orderedHead(String state) {
-        return ORDER_HEAD.equals(state)||ORDER_QUOTA.equals(state);
+        return ORDER_HEAD.equals(state)||ORDER_QUOTA.equals(state)||ORDER_DURATION.equals(state);
+    }
+    static Cursor durationBlockedCursor(int row) {
+        if(row<FIRST_ROW) throw new IllegalArgumentException("Invalid blocking row");
+        return new Cursor(row,false,DURATION_RECHECK_SECONDS);
     }
     static boolean keepOrderedHead(CompanySheetDraftService.Preview p,int imported) {
         if(imported>0) return false;

@@ -54,8 +54,13 @@ public final class SelfHostedMediaSmoke {
             String ref,vidRef; LocalMediaStore.Asset asset;
             Path tmpVideo=root.resolve("fixture.mp4"),normalized=root.resolve("normalized.mp4");
             ffmpeg(tmpVideo);
-            CompanyThreadsLocalVideo.prepare(tmpVideo,normalized,360);
-            check("yuv420p".equals(CompanyThreadsLocalVideo.inspect(normalized).pixel()),"real video pixel validation");
+            if (CompanyThreadsLocalVideo.available()) {
+                CompanyThreadsLocalVideo.prepare(tmpVideo,normalized,360);
+                check("yuv420p".equals(CompanyThreadsLocalVideo.inspect(normalized).pixel()),"real video pixel validation");
+            } else {
+                Files.copy(tmpVideo,normalized);
+                System.out.println("SKIP Linux FFmpeg normalization; testing storage with synthetic FFmpeg fixture");
+            }
             try(var store=new LocalMediaStore(root,origin,secret,reserve,7_500_000,250_000_000,600,clock)){
                 reject(()->new LocalMediaStore(root,origin,secret,reserve,7_500_000,250_000_000,600,clock),"second writer");
                 ref=store.put(w,key,"jpg",new ByteArrayInputStream(prepared),prepared.length);

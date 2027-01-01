@@ -3,7 +3,7 @@ package com.socialhub.googlesheets.company;
 import java.util.*;
 
 /** Pure ordered slice result. A row is ready only after all its attachments pass. */
-record CompanySheetMediaBatch(Set<Integer> readyRows, int invalidRows, Integer resumeRow, boolean uploadRetry, int localVideoDeferredRows) {
+record CompanySheetMediaBatch(Set<Integer> readyRows, int invalidRows, Integer resumeRow, boolean uploadRetry, int localVideoDeferredRows, Integer durationBlockedRow) {
     static final class Builder {
         private final List<Integer> rows;
         private final Set<Integer> ready=new LinkedHashSet<>();
@@ -23,22 +23,27 @@ record CompanySheetMediaBatch(Set<Integer> readyRows, int invalidRows, Integer r
         void deferLocalVideo(int row) {requireNext(row);localDeferred++;visited++;}
         CompanySheetMediaBatch yieldBefore(int row) {
             requireNext(row);
-            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,row,false,localDeferred);
+            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,row,false,localDeferred,null);
         }
         CompanySheetMediaBatch retryBefore(int row) {
             requireNext(row);
-            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,row,true,localDeferred);
+            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,row,true,localDeferred,null);
         }
         CompanySheetMediaBatch uploadFailed(int row) {
             requireNext(row);
             // Do not retry a failing upload immediately. Proceed to the next row/page,
             // then the ordinary full-cycle cursor returns to this unbound row.
             Integer next=visited+1<rows.size()?rows.get(visited+1):null;
-            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,next,true,localDeferred);
+            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,next,true,localDeferred,null);
+        }
+        CompanySheetMediaBatch durationBlocked(int row) {
+            requireNext(row);
+            // Stop before this approved row; commit only previously verified rows.
+            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid+1,row,false,localDeferred,row);
         }
         CompanySheetMediaBatch complete() {
             if(visited!=rows.size()) throw new IllegalStateException("Unverified rows remain");
-            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,null,false,localDeferred);
+            return new CompanySheetMediaBatch(Set.copyOf(ready),invalid,null,false,localDeferred,null);
         }
     }
 }

@@ -94,6 +94,28 @@ public final class CompanySheetLocalVideoDeferralSmoke {
         media.failures.clear();
         var recovered=drafts.prepareMediaBatch(WORKSPACE,SOURCE,CLAIM,List.of(rows.get(1),rows.get(3)),true);
         check(recovered.readyRows().equals(Set.of(34,36)) && recovered.localVideoDeferredRows()==0,"recovery");
+        // An actual typed permanent input rejection stops the whole ordered slice.
+        // Reflection only constructs the package-private production exception; no fake reason strings.
+        var reasonClass=Class.forName("com.socialhub.media.drive.CompanyThreadsLocalVideo$Reason");
+        var reason=Arrays.stream(reasonClass.getEnumConstants()).filter(x->x.toString().equals("VIDEO_DURATION_EXCEEDED")).findFirst().orElseThrow();
+        var constructor=DriveMediaCenterService.VideoRejected.class.getDeclaredConstructor(reasonClass);
+        constructor.setAccessible(true);
+        media.failures.put(VIDEO,(ApiException)constructor.newInstance(reason));
+        media.restore.clear();media.convert.clear();
+        batch=drafts.prepareMediaBatch(WORKSPACE,SOURCE,CLAIM,rows,true,"THREADS");
+        check(batch.readyRows().equals(Set.of(33)),"only earlier complete rows are ready");
+        check(batch.durationBlockedRow()==34 && batch.resumeRow()==34 && !batch.uploadRetry(),"permanent row exact head");
+        check(batch.invalidRows()==1 && batch.localVideoDeferredRows()==0,"permanent vs transient typed");
+        check(media.convert.equals(List.of(VIDEO)),"only one rejected conversion");
+        check(Collections.frequency(media.restore,IMAGE)==1,"later rows never restored");
+        var cursor=CompanySheetDiscoveryRules.durationBlockedCursor(34);
+        check(cursor.nextRow()==34 && !cursor.cycleComplete() && cursor.delaySeconds()==900,"bounded recheck, no cursor advance");
+        check(CompanySheetDiscoveryRules.orderedHead(CompanySheetDiscoveryRules.ORDER_DURATION),"permanent state remains ordered");
+        check(CompanySheetDiagnostics.dispatchWait(CompanySheetDiscoveryRules.ORDER_DURATION,0,false).equals(CompanySheetDiscoveryRules.ORDER_DURATION),"typed status shown");
+        check(CompanySheetStateLabels.label(CompanySheetDiscoveryRules.ORDER_DURATION).contains("5 phút"),"specific status label");
+        media.failures.clear();
+        batch=drafts.prepareMediaBatch(WORKSPACE,SOURCE,CLAIM,List.of(rows.get(1)),true,"THREADS");
+        check(batch.readyRows().equals(Set.of(34)) && batch.durationBlockedRow()==null,"replacement can recover");
         // A generic provider error must not gain row-local deferral semantics.
         for(var status:List.of(HttpStatus.FORBIDDEN,HttpStatus.UNAUTHORIZED,HttpStatus.TOO_MANY_REQUESTS,HttpStatus.SERVICE_UNAVAILABLE,HttpStatus.CONFLICT)){
             var error=new ApiException(status,"provider");
