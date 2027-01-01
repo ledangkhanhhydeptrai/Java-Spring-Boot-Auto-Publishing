@@ -372,11 +372,11 @@ public class ExcelImportServiceImpl implements ExcelImportService {
             // Missing or changed receipts abort the import transaction, never silently create a partial mapped import.
             List<DriveThreadsImportRules.Asset> mappedAssets = null;
             if ("MIXED_CAROUSEL".equalsIgnoreCase(Objects.toString(row.explicitType(),"").strip())) {
-                if (!companyThreads || (!row.mappedMedia() && (row.media().size()!=2
-                        || !"VIDEO".equals(row.media().get(0).mediaType())
-                        || !"IMAGE".equals(row.media().get(1).mediaType())
-                        || row.media().stream().anyMatch(m->m.publicUrl()==null))))
-                    throw badRequest("Mixed carousel requires one verified video and one verified image");
+                if (!companyThreads || (!row.mappedMedia() &&
+                        (!DriveThreadsImportRules.isCompanyMixedOrder(row.media().stream().map(ExcelMediaList.Item::mediaType).toList())
+                        || row.media().stream().anyMatch(m->m.publicUrl()==null || m.publicUrl().isBlank())
+                        || row.media().stream().map(ExcelMediaList.Item::sourceUrl).distinct().count()!=row.media().size())))
+                    throw badRequest("Mixed carousel requires verified ordered Company Threads media");
             }
             if(row.mappedMedia()){
                 mappedAssets = (companyThreads || companyFanpage || companyGroup)

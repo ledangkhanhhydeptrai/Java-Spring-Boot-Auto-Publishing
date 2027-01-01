@@ -2,6 +2,7 @@ package com.socialhub.threads;
 
 import com.socialhub.automation.ratelimit.PublishingClaimGuard;
 import com.socialhub.googlesheets.company.CompanySheetDispatchGuard;
+import com.socialhub.media.drive.DriveThreadsImportRules;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.socialhub.common.ApiException;
@@ -737,7 +738,7 @@ public class ThreadsPublishingService {
                       AND (SELECT COUNT(*) FROM post_media m WHERE m.post_id=p.id) <= 20
                       AND (NOT EXISTS (SELECT 1 FROM post_media rm WHERE rm.post_id=p.id AND rm.media_type='REEL')
                            OR (SELECT COUNT(*) FROM post_media rm WHERE rm.post_id=p.id)=1)
-                      AND (FALSE /* sheet carousel mode */ OR FALSE /* company exact mixed pair */ OR
+                      AND (FALSE /* sheet carousel mode */ OR FALSE /* company mixed carousel */ OR
                           NOT EXISTS (SELECT 1 FROM post_media vm WHERE vm.post_id=p.id AND vm.media_type IN ('VIDEO','REEL'))
                           OR (SELECT COUNT(*) FROM post_media vm WHERE vm.post_id=p.id) = 1
                       )
@@ -769,10 +770,17 @@ public class ThreadsPublishingService {
                 sql = sql.replace("AND j.status='PENDING'", "AND j.status='PENDING' AND NOT EXISTS (SELECT 1 FROM threads_sheet_auto_jobs sj WHERE sj.job_id=j.id)");
             }
             if (company != null) {
-                sql = sql.replace("FALSE /* company exact mixed pair */", """
-                        ((SELECT COUNT(*) FROM post_media cm WHERE cm.post_id=p.id)=2
-                         AND (SELECT COUNT(*) FROM post_media cm WHERE cm.post_id=p.id AND cm.media_type='VIDEO')=1
-                         AND (SELECT COUNT(*) FROM post_media cm WHERE cm.post_id=p.id AND cm.media_type='IMAGE')=1)
+                sql = sql.replace("FALSE /* company mixed carousel */", """
+                        ((SELECT array_agg(cm.media_type::text ORDER BY cm.display_order,cm.id)
+                            FROM post_media cm WHERE cm.post_id=p.id)=ARRAY['VIDEO','IMAGE']::text[]
+                         OR (
+                            (SELECT COUNT(*) FROM post_media cm WHERE cm.post_id=p.id) BETWEEN 3 AND 11
+                            AND (SELECT COUNT(*) FROM post_media cm WHERE cm.post_id=p.id AND cm.media_type='VIDEO')=1
+                            AND (SELECT COUNT(*) FROM post_media cm WHERE cm.post_id=p.id AND cm.media_type='IMAGE')=
+                                (SELECT COUNT(*)-1 FROM post_media cm WHERE cm.post_id=p.id)
+                            AND (SELECT cm.media_type FROM post_media cm WHERE cm.post_id=p.id
+                                 ORDER BY cm.display_order DESC,cm.id DESC LIMIT 1)='VIDEO'
+                         ))
                         """);
                 // Only this scoped claim accepts the durable machine proof. Legacy/manual entry points do not.
                 sql = sql.replace("/* COMPANY_SAFE_RETRY */ FALSE", "(" + CompanyThreadsRetryPolicy.CLAIM + ") OR (" + CompanyThreadsLongText.CLAIM + ")");
@@ -823,8 +831,8 @@ public class ThreadsPublishingService {
             requireApprovedForPublish(claim.jobId(), claim.attempt());
             requireSheetSnapshot(claim.jobId(), claim.attempt(), dependency);
             List<MediaItem> media = getPostMedia(claim.jobId());
-            boolean mixedCompany = company != null && media.size() == 2
-                    && "VIDEO".equals(media.get(0).sourceType()) && "IMAGE".equals(media.get(1).sourceType());
+            boolean mixedCompany = company != null &&
+                    DriveThreadsImportRules.isCompanyMixedOrder(media.stream().map(MediaItem::sourceType).toList());
             validateMedia(media, dependency != null || mixedCompany);
             if (claim.text().isBlank() && media.isEmpty())
                 throw new IllegalArgumentException("Empty Threads post requires media");

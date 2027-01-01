@@ -1,9 +1,16 @@
 package com.socialhub.media.drive;
 import java.util.*;
-/** Only registered Company Threads may opt into an exact video + image pair. */
+/** Only registered Company Threads may opt into the ordered mixed media layouts. */
 public final class DriveThreadsImportRules {
     private DriveThreadsImportRules(){}
     public record Asset(String sourceUrl,String publicUrl,String type,String mappingKey,int sourceOrdinal){}
+    /** The original pair is VIDEO, IMAGE. The new explicit Sheet layout is 2–10 IMAGEs, then VIDEO.
+     * Do not reorder at import or publish: the approved fingerprint and media snapshot bind that order. */
+    public static boolean isCompanyMixedOrder(List<String> types) {
+        if (types.equals(List.of("VIDEO","IMAGE"))) return true;
+        if (types.size()<3 || types.size()>11 || !"VIDEO".equals(types.getLast())) return false;
+        return types.subList(0,types.size()-1).stream().allMatch("IMAGE"::equals);
+    }
     public static List<Asset> validate(List<Asset> items,String explicitType){
         return validate(items,explicitType,false);
     }
@@ -12,10 +19,15 @@ public final class DriveThreadsImportRules {
         if(items.isEmpty()||items.size()>20)throw new IllegalArgumentException("Threads requires 1 to 20 media for mapped rows");
         long videos=items.stream().filter(a->"VIDEO".equals(a.type())).count();
         if (type.equals("MIXED_CAROUSEL")) {
-            if(!companyThreads || items.size()!=2 || videos!=1
-                    || !"VIDEO".equals(items.get(0).type()) || !"IMAGE".equals(items.get(1).type())
-                    || items.get(0).sourceOrdinal()!=1 || items.get(1).sourceOrdinal()!=2)
-                throw new IllegalArgumentException("Company mixed carousel requires one video then one image");
+            if(!companyThreads || !isCompanyMixedOrder(items.stream().map(Asset::type).toList()))
+                throw new IllegalArgumentException("Company mixed carousel requires the legacy video/image pair or 2-10 images followed by one video");
+            Set<String> sources=new HashSet<>();
+            for(int i=0;i<items.size();i++){
+                var a=items.get(i);
+                if(a.sourceOrdinal()!=i+1 || a.sourceUrl()==null || a.sourceUrl().isBlank()
+                        || a.publicUrl()==null || a.publicUrl().isBlank() || !sources.add(a.sourceUrl()))
+                    throw new IllegalArgumentException("Invalid mixed carousel source mapping or order");
+            }
             return List.copyOf(items);
         }
         if(items.stream().anyMatch(a->!Set.of("IMAGE","VIDEO").contains(a.type()))||videos>0&&items.size()!=1)

@@ -116,7 +116,15 @@ public final class CompanySheetRows {
                     "URL không hợp lệ, sai cột hoặc trùng media ở O:Y");
         }
         long videos = media.stream().filter(m -> m.expectedType().equals("VIDEO")).count();
-        boolean mixed = allowMixedThreads && videos == 1 && media.size() == 2;
+        // Keep the legacy pair (O then P) byte-for-byte stable for existing fingerprints.
+        // Only the explicit new K label changes ordering and permits 2-10 images.
+        boolean multiplePhotosVideo = type.equals("multiple photos + video");
+        boolean mixed = allowMixedThreads && videos == 1 &&
+                (multiplePhotosVideo ? media.size() >= 3 : media.size() == 2);
+        if (mixed && multiplePhotosVideo) {
+            // The parser collects O first, then P:Y. Move only O to the end.
+            media.add(media.removeFirst());
+        }
         String actual = mixed ? "MIXED_CAROUSEL" : videos == 1 ? "VIDEO" : media.size() == 1 ? "IMAGE" : "CAROUSEL";
         boolean match = mixed || videos == 0 || media.size() == 1;
         match &= switch (type) {
@@ -126,10 +134,11 @@ public final class CompanySheetRows {
             case "single photo", "image", "photo", "ảnh" -> actual.equals("IMAGE");
             case "multi photo", "multiple photos", "multiple photo", "carousel", "nhiều ảnh" -> mixed || actual.equals("CAROUSEL");
             case "mixed", "video + image", "video + ảnh", "video + photo", "single photo + video" -> mixed;
+            case "multiple photos + video" -> mixed;
             default -> false;
         };
         if (!match) return rejected(number, Reason.TYPE_MISMATCH, content, topic, subject, status, cta, aggregate,
-                allowMixedThreads ? "Loại K không khớp; Threads hỗ trợ thêm đúng 1 video và 1 ảnh" : "Loại bài viết K không khớp media; không trộn video với ảnh");
+                allowMixedThreads ? "Loại K không khớp; Threads: Multiple Photos + Video cần 2–10 ảnh và 1 video; các loại hỗn hợp cũ cần đúng 1 ảnh và 1 video" : "Loại bài viết K không khớp media; không trộn video với ảnh");
         if (!mixed && (type.equals("reel") || type.equals("reels"))) actual = "REEL";
         return eligible(number, main, cta, topic, subject, content, status, aggregate, actual, media);
     }
