@@ -26,6 +26,9 @@ public final class LocalMediaStore implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicBoolean closed=new java.util.concurrent.atomic.AtomicBoolean();
     private final java.nio.channels.FileChannel ownerChannel;
     private final java.nio.channels.FileLock ownerLock;
+    public static final class WriterBusy extends IOException {
+        public WriterBusy(){super("Media writer busy");}
+    }
     public record Asset(UUID workspace, String key, String hash, String ext) {
         public Asset {
             if(workspace==null || key==null || !key.matches(KEY) || hash==null || !hash.matches(HASH)
@@ -102,12 +105,14 @@ public final class LocalMediaStore implements AutoCloseable {
     }
     /** No delivery URL can be created from the private vault. */
     Path findOriginal(UUID workspace,String key,long bytes,String checksum,long max) throws IOException {
-        if(closed.get()||!writer.tryAcquire())throw new IOException("Media writer busy");
+        if(closed.get())throw new IOException("Media store closed");
+        if(!writer.tryAcquire())throw new WriterBusy();
         try{if(closed.get())throw new IOException("Media store closed");return originals.find(workspace,key,bytes,checksum,max);}
         finally{writer.release();}
     }
     Path putOriginal(UUID workspace,String key,InputStream in,long bytes,String checksum,long max) throws IOException {
-        if(closed.get()||!writer.tryAcquire())throw new IOException("Media writer busy");
+        if(closed.get())throw new IOException("Media store closed");
+        if(!writer.tryAcquire())throw new WriterBusy();
         try{if(closed.get())throw new IOException("Media store closed");return originals.put(workspace,key,in,bytes,checksum,max);}
         finally{writer.release();}
     }
@@ -145,9 +150,16 @@ public final class LocalMediaStore implements AutoCloseable {
     /** Caller must have already checked source authorization, revision and prepared output. */
     public String put(UUID workspace,String key,String ext,InputStream source,long expected) throws IOException {
         if(expected<1 || expected>cap(ext)) throw new IOException("Media output exceeds policy");
-        if(closed.get() || !writer.tryAcquire()) throw new IOException("Media writer busy");
+        if(closed.get())throw new IOException("Media store closed");
+        // A verified encoded video is expensive to recreate. Allow a short,
+        // interruptible wait for the single storage writer, never a second writer.
+        boolean acquired;
+        try { acquired="mp4".equals(ext)?writer.tryAcquire(15,java.util.concurrent.TimeUnit.SECONDS):writer.tryAcquire(); }
+        catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new InterruptedIOException("Media writer wait interrupted");}
+        if(!acquired)throw new WriterBusy();
         Path temp=null;
         try {
+            if(closed.get())throw new IOException("Media store closed");
             Path dir=directory(workspace,key,true);
             if(Files.getFileStore(dir).getUsableSpace()<Math.addExact(reserve,expected)) throw new IOException("Media disk reserve");
             temp=Files.createTempFile(dir,".incoming-",".part");

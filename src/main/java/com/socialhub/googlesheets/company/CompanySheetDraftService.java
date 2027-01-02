@@ -80,10 +80,10 @@ public class CompanySheetDraftService {
     }
 
     public record Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated,
-                         int deferredMediaRows, Integer mediaResumeRow, boolean mediaUploadRetry, int localVideoDeferredRows, Integer durationBlockedRow) {
+                         int deferredMediaRows, Integer mediaResumeRow, boolean mediaUploadRetry, int localVideoDeferredRows, Integer durationBlockedRow, String imageWaitState) {
         public Result(UUID sourceId, UUID importId, int imported, Integer nextRow, boolean dispatchIntegrated,
                       int deferredMediaRows) {
-            this(sourceId, importId, imported, nextRow, dispatchIntegrated, deferredMediaRows, null, false, 0, null);
+            this(sourceId, importId, imported, nextRow, dispatchIntegrated, deferredMediaRows, null, false, 0, null, null);
         }
     }
 
@@ -475,8 +475,9 @@ public class CompanySheetDraftService {
                 boolean uploadRetry = preparation != null && preparation.uploadRetry();
                 int localDeferred = preparation == null ? 0 : preparation.localVideoDeferredRows();
                 Integer durationBlocked = preparation == null ? null : preparation.durationBlockedRow();
+                String imageWait = preparation == null ? null : preparation.imageWaitState();
                 if (selected.isEmpty())
-                    return new Result(source, null, 0, p.nextRow(), false, invalid, resume, uploadRetry, localDeferred, durationBlocked);
+                    return new Result(source, null, 0, p.nextRow(), false, invalid, resume, uploadRetry, localDeferred, durationBlocked, imageWait);
                 for (var row : selected) {
                     String media = CompanySheetDraftRules.mediaCell(row);
                     if (DriveMediaCenterService.containsDrive(media, "")) {
@@ -512,7 +513,7 @@ public class CompanySheetDraftService {
                             post, plan.heldRows().contains(row.rowNumber()) ? "CROSS_SOURCE_DUPLICATE" : null, row.subject()) != 1)
                         throw conflict("Không lưu được liên kết nguồn; rollback");
                 }
-                return new Result(source, imported.id(), selected.size(), p.nextRow(), false, invalid, resume, uploadRetry, localDeferred, durationBlocked);
+                return new Result(source, imported.id(), selected.size(), p.nextRow(), false, invalid, resume, uploadRetry, localDeferred, durationBlocked, imageWait);
             }));
         } finally {
             slots.release();
@@ -653,6 +654,14 @@ public class CompanySheetDraftService {
                         org.slf4j.LoggerFactory.getLogger(getClass()).info(
                                 "Company Sheet video normalization pending source={} row={} column={}", source, row.rowNumber(), media.column());
                         return batch.retryBefore(row.rowNumber());
+                    }
+                    if (incremental && "THREADS".equals(platform) && "IMAGE".equals(media.expectedType())
+                            && "CONVERT".equals(stage) && ex instanceof DriveMediaCenterService.ImagePreparationDeferred image
+                            && !Thread.currentThread().isInterrupted()) {
+                        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                                "Company Sheet image deferred source={} row={} column={} stage={} reason={} state={} retrySeconds={}",
+                                source,row.rowNumber(),media.column(),image.stage(),image.reason(),image.state(),image.retrySeconds());
+                        return batch.imageBlocked(row.rowNumber(),image.state());
                     }
                     if (incremental && "CONVERT".equals(stage) && ex instanceof DriveMediaCenterService.MediaUploadPending) {
                         // Stop provider work for this slice. Threads must retry this row

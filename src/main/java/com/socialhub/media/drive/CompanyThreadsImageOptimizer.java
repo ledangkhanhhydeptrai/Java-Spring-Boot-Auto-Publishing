@@ -9,6 +9,15 @@ import javax.imageio.stream.*;
 final class CompanyThreadsImageOptimizer {
     private static final int TARGET = 7_500_000;
     private static final long MAX_PIXELS = 24_000_000L;
+    enum Rejection {
+        UNSUPPORTED_INPUT, NO_DECODER, MIME_MISMATCH, PIXEL_LIMIT, QUALITY_FLOOR,
+        INVALID_PNG, ANIMATED_PNG, INVALID_JPEG_METADATA, INVALID_EXIF
+    }
+    static final class Rejected extends IOException {
+        final Rejection reason;
+        Rejected(Rejection reason){super(reason.name());this.reason=reason;}
+        Rejected(Rejection reason,Throwable cause){super(reason.name(),cause);this.reason=reason;}
+    }
     private CompanyThreadsImageOptimizer() {}
     static boolean supports(String mime) { return "image/jpeg".equals(mime) || "image/png".equals(mime); }
     static byte[] optimize(byte[] bytes,String mime) throws IOException {
@@ -56,24 +65,24 @@ final class CompanyThreadsImageOptimizer {
     private static byte[] prepareLarge(byte[] bytes,String mime,int dimension,long target,boolean strict) throws IOException {
         if(dimension<1||dimension>2048||target<1||target>TARGET)throw new IOException("Invalid image policy");
         if (!supports(mime) || bytes.length > CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX)
-            throw new IOException("Unsupported optimization input");
+            throw new Rejected(Rejection.UNSUPPORTED_INPUT);
         int orientation = "image/jpeg".equals(mime) ? orientation(bytes) : 1;
         try (var in = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
             var readers = ImageIO.getImageReaders(in);
-            if (!readers.hasNext()) throw new IOException("No image decoder");
+            if (!readers.hasNext()) throw new Rejected(Rejection.NO_DECODER);
             var reader = readers.next();
             try {
                 if(strict) {
                     String format=reader.getFormatName();
                     if(("image/jpeg".equals(mime) && !"JPEG".equalsIgnoreCase(format))
                             || ("image/png".equals(mime) && !"PNG".equalsIgnoreCase(format)))
-                        throw new IOException("Image MIME mismatch");
+                        throw new Rejected(Rejection.MIME_MISMATCH);
                     if("image/png".equals(mime)) rejectAnimatedPng(bytes);
                 }
                 reader.setInput(in, true, true);
                 int w = reader.getWidth(0), h = reader.getHeight(0);
                 if (w < 1 || h < 1 || (long) w * h > 120_000_000L)
-                    throw new IOException("Image pixel budget exceeded");
+                    throw new Rejected(Rejection.PIXEL_LIMIT);
                 int sample = Math.max(1, (Math.max(w,h) + 4095) / 4096);
                 var param = reader.getDefaultReadParam();
                 param.setSourceSubsampling(sample,sample,0,0);
@@ -108,7 +117,31 @@ final class CompanyThreadsImageOptimizer {
                             byte[] encoded = jpeg(rgb,q);
                             if (encoded.length <= target) return encoded;
                         }
-                        throw new IOException("Cannot optimize within quality floor");
+                        // Only self-hosted strict mode: preserve the quality floor and aspect ratio,
+                        // use a bounded smaller derivative if the configured cap is unusually low.
+                        // Original bytes remain archived; never upscale or shrink below a 720px long edge.
+                        if(strict) {
+                            int max=Math.max(rgb.getWidth(),rgb.getHeight());
+                            for(int bound:new int[]{1080,900,720}) {
+                                if(bound>=max)continue;
+                                double factor=(double)bound/max;
+                                var smaller=new BufferedImage(Math.max(1,(int)Math.round(rgb.getWidth()*factor)),
+                                        Math.max(1,(int)Math.round(rgb.getHeight()*factor)),BufferedImage.TYPE_INT_RGB);
+                                try {
+                                    var scaled=smaller.createGraphics();
+                                    try{
+                                        scaled.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION,
+                                                java.awt.RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                                        scaled.drawImage(rgb,0,0,smaller.getWidth(),smaller.getHeight(),null);
+                                    }finally{scaled.dispose();}
+                                    for(float q:new float[]{.96f,.94f,.92f,.90f,.88f}){
+                                        byte[] encoded=jpeg(smaller,q);
+                                        if(encoded.length<=target)return encoded;
+                                    }
+                                }finally{smaller.flush();}
+                            }
+                        }
+                        throw new Rejected(Rejection.QUALITY_FLOOR);
                     } finally { rgb.flush(); }
                 } finally { source.flush(); }
             } finally { reader.dispose(); }
@@ -119,9 +152,9 @@ final class CompanyThreadsImageOptimizer {
         // PNG chunk lengths are unsigned; do not scan compressed pixels for a marker.
         for(int p=8;p+12<=b.length;) {
             long n=((b[p]&255L)<<24)|((b[p+1]&255L)<<16)|((b[p+2]&255L)<<8)|(b[p+3]&255L);
-            if(n>b.length-p-12L)throw new IOException("Invalid PNG chunk");
+            if(n>b.length-p-12L)throw new Rejected(Rejection.INVALID_PNG);
             if(b[p+4]=='a' && b[p+5]=='c' && b[p+6]=='T' && b[p+7]=='L')
-                throw new IOException("Animated PNG unsupported");
+                throw new Rejected(Rejection.ANIMATED_PNG);
             p+=(int)n+12;
         }
     }
@@ -133,30 +166,30 @@ final class CompanyThreadsImageOptimizer {
             if (marker==0xda || marker==0xd9) break;
             if (marker==0xff) { p++; continue; }
             int n=((b[p+2]&255)<<8)|(b[p+3]&255);
-            if (n<2 || p+2L+n>b.length) throw new IOException("Invalid JPEG metadata");
+            if (n<2 || p+2L+n>b.length) throw new Rejected(Rejection.INVALID_JPEG_METADATA);
             if (marker==0xe1 && n>=8 && b[p+4]=='E' && b[p+5]=='x' &&
                     b[p+6]=='i' && b[p+7]=='f' && b[p+8]==0 && b[p+9]==0) {
                 try {
                     var t=java.nio.ByteBuffer.wrap(b,p+10,n-8).slice();
                     short order=t.getShort(0);
                     if(order==0x4949) t.order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                    else if(order!=0x4d4d) throw new IOException("Invalid EXIF byte order");
-                    if(t.getShort(2)!=42) throw new IOException("Invalid EXIF header");
+                    else if(order!=0x4d4d) throw new Rejected(Rejection.INVALID_EXIF);
+                    if(t.getShort(2)!=42) throw new Rejected(Rejection.INVALID_EXIF);
                     int offset=t.getInt(4);
                     int count=Short.toUnsignedInt(t.getShort(offset));
                     for(int i=0;i<count;i++) {
                         int e=Math.addExact(offset,2+12*i);
                         if(Short.toUnsignedInt(t.getShort(e))==0x112) {
                             if(t.getShort(e+2)!=3 || t.getInt(e+4)!=1)
-                                throw new IOException("Invalid EXIF orientation");
+                                throw new Rejected(Rejection.INVALID_EXIF);
                             int value=Short.toUnsignedInt(t.getShort(e+8));
-                            if(value<1 || value>8) throw new IOException("Invalid EXIF orientation");
+                            if(value<1 || value>8) throw new Rejected(Rejection.INVALID_EXIF);
                             return value;
                         }
                     }
                     return 1;
                 } catch (IndexOutOfBoundsException | ArithmeticException ex) {
-                    throw new IOException("Invalid EXIF metadata",ex);
+                    throw new Rejected(Rejection.INVALID_EXIF,ex);
                 }
             }
             p+=2+n;

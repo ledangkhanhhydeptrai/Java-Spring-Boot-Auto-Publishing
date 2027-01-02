@@ -122,10 +122,10 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                 // Serialize with claim() on the discovery row. Never clear a live lease.
                 int changed=db.update("""
                     UPDATE company_sheet_discovery SET
-                        next_row=CASE WHEN last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_GOOGLE_READ_QUOTA') THEN next_row ELSE ? END,
+                        next_row=CASE WHEN last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_ORDER_HEAD_IMAGE_REJECTED','WAIT_ORDER_HEAD_IMAGE_IO','WAIT_ORDER_HEAD_IMAGE_BUSY','WAIT_GOOGLE_READ_QUOTA') THEN next_row ELSE ? END,
                         next_due_at=CASE WHEN last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_GOOGLE_READ_QUOTA') THEN next_due_at ELSE now() END,updated_at=now(),
                         last_state=CASE WHEN consecutive_errors=0 AND NOT last_scan_limit_reached
-                            AND last_state NOT IN ('AUTH_REQUIRED','WAIT_MEDIA_INVALID','WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_GOOGLE_READ_QUOTA') THEN 'WAIT_SCAN' ELSE last_state END
+                            AND last_state NOT IN ('AUTH_REQUIRED','WAIT_MEDIA_INVALID','WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_ORDER_HEAD_IMAGE_REJECTED','WAIT_ORDER_HEAD_IMAGE_IO','WAIT_ORDER_HEAD_IMAGE_BUSY','WAIT_GOOGLE_READ_QUOTA') THEN 'WAIT_SCAN' ELSE last_state END
                     WHERE source_id=? AND auto_enabled=true AND actor_user_id=?
                       AND lease_token IS NULL AND lease_until IS NULL
                     """,CompanySheetDiscoveryRules.FIRST_ROW,source,access.userId());
@@ -159,7 +159,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                 SELECT EXISTS(SELECT 1 FROM company_sheet_discovery d JOIN company_sheet_sources s ON s.id=d.source_id
                     WHERE d.source_id=? AND s.workspace_id=? AND s.desired_enabled AND d.auto_enabled
                     AND d.actor_user_id=? AND d.next_row<?
-                    AND d.last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION'))
+                    AND d.last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_ORDER_HEAD_IMAGE_REJECTED','WAIT_ORDER_HEAD_IMAGE_IO','WAIT_ORDER_HEAD_IMAGE_BUSY'))
                 """,Boolean.class,source,workspace,actor,candidateRow))) return true;
         Integer earlier=sources.earlierUnboundApproval(workspace,source,candidateRow,previouslyBound);
         if(earlier==null) return false;
@@ -167,14 +167,14 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                 UPDATE company_sheet_discovery d
                 SET next_row=?,last_state='WAIT_ORDER_HEAD',
                     next_due_at=CASE WHEN d.last_state IN ('WAIT_MEDIA','WAIT_MEDIA_DEFERRED','WAIT_ORDER_HEAD',
-                       'WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_GOOGLE_READ_QUOTA') THEN greatest(d.next_due_at,now())
+                       'WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_ORDER_HEAD_IMAGE_REJECTED','WAIT_ORDER_HEAD_IMAGE_IO','WAIT_ORDER_HEAD_IMAGE_BUSY','WAIT_GOOGLE_READ_QUOTA') THEN greatest(d.next_due_at,now())
                        ELSE least(d.next_due_at,now()) END,updated_at=now()
                 FROM company_sheet_sources s
                 WHERE s.id=d.source_id AND s.id=? AND s.workspace_id=? AND s.target_platform='THREADS'
                   AND s.desired_enabled AND d.auto_enabled AND d.actor_user_id=?
                   AND d.consecutive_errors=0 AND NOT d.last_scan_limit_reached
                   AND (d.lease_until IS NULL OR d.lease_until<=now())
-                  AND (d.next_row<>? OR d.last_state NOT IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION'))
+                  AND (d.next_row<>? OR d.last_state NOT IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_ORDER_HEAD_IMAGE_REJECTED','WAIT_ORDER_HEAD_IMAGE_IO','WAIT_ORDER_HEAD_IMAGE_BUSY'))
                 """,earlier,source,workspace,actor,earlier);
         LoggerFactory.getLogger(getClass()).info("Company Sheet ordered wait source={} candidateRow={} earlierRow={}",source,candidateRow,earlier);
         return true;
@@ -204,7 +204,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                     WHERE d.auto_enabled=true AND s.desired_enabled=true AND d.next_due_at<=now()
                       AND (s.target_platform='THREADS' OR (s.target_platform='FACEBOOK_PAGE' AND ?) OR (s.target_platform='FACEBOOK_GROUP' AND ?))
                       AND (d.lease_until IS NULL OR d.lease_until<=now())
-                    ORDER BY d.next_due_at,CASE WHEN d.last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION') THEN 0 ELSE 1 END,s.priority,s.created_at,s.id
+                    ORDER BY d.next_due_at,CASE WHEN d.last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_ORDER_HEAD_IMAGE_REJECTED','WAIT_ORDER_HEAD_IMAGE_IO','WAIT_ORDER_HEAD_IMAGE_BUSY') THEN 0 ELSE 1 END,s.priority,s.created_at,s.id
                     LIMIT 1 FOR UPDATE OF d SKIP LOCKED
                 )
                 UPDATE company_sheet_discovery d SET lease_token=?,lease_until=now()+interval '20 minutes',
@@ -254,6 +254,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             Integer mediaResumeRow=null;
             boolean mediaUploadRetry=false;
             Integer durationBlockedRow=null;
+            String imageWaitState=null;
             if(p.eligible()>0) {
                 stage="CONFIRM_DRAFT";
                 var confirmation=new CompanySheetDraftService.Request(c.row(),p.fingerprint(),true);
@@ -265,6 +266,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                 mediaResumeRow=r.mediaResumeRow();
                 mediaUploadRetry=r.mediaUploadRetry();
                 durationBlockedRow=r.durationBlockedRow();
+                imageWaitState=r.imageWaitState();
             }
             stage="ADVANCE_CURSOR";
             Integer nextRow=mediaResumeRow!=null?mediaResumeRow:p.nextRow();
@@ -279,11 +281,11 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                 }
             }
             boolean keepHead=ordered && CompanySheetDiscoveryRules.keepOrderedHead(p,imported);
-            var next=durationBlockedRow!=null?CompanySheetDiscoveryRules.durationBlockedCursor(durationBlockedRow):keepHead?new CompanySheetDiscoveryRules.Cursor(c.row(),false,120):
+            var next=imageWaitState!=null?CompanySheetDiscoveryRules.imageBlockedCursor(mediaResumeRow,imageWaitState):durationBlockedRow!=null?CompanySheetDiscoveryRules.durationBlockedCursor(durationBlockedRow):keepHead?new CompanySheetDiscoveryRules.Cursor(c.row(),false,120):
                     CompanySheetDiscoveryRules.afterPage(nextRow);
             boolean localDeferral=CompanySheetDiscoveryRules.localDeferralInSweep(
                     c.previousState(),c.row(),localVideoDeferredRows);
-            String state=durationBlockedRow!=null?CompanySheetDiscoveryRules.ORDER_DURATION:keepHead?CompanySheetDiscoveryRules.ORDER_HEAD:p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
+            String state=imageWaitState!=null?imageWaitState:durationBlockedRow!=null?CompanySheetDiscoveryRules.ORDER_DURATION:keepHead?CompanySheetDiscoveryRules.ORDER_HEAD:p.sharedAccounts().isEmpty()&&p.sharedGroupAccounts().isEmpty()?"WAIT_ACCOUNT":
                     p.scanLimitReached()&&next.cycleComplete()?"SCAN_LIMIT":
                     mediaUploadRetry?"WAIT_DISCOVERY_ERROR":
                     localDeferral?CompanySheetDiscoveryRules.LOCAL_VIDEO_DEFERRED:
@@ -321,7 +323,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                         UPDATE company_sheet_dispatch_status SET next_check_at=least(next_check_at,now()),updated_at=now()
                         WHERE source_id=? AND actor_user_id=? AND live_enabled
                           AND state IN ('IDLE','WAIT_NEW_CONTENT','WAIT_SCAN','WAIT_DISCOVERY_ERROR',
-                            'WAIT_EARLIER_APPROVED_ROW','WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_VIDEO_DURATION','SHEET_CAUGHT_UP','SHEET_COMPLETED_DRAFTS','SHEET_ACCOUNT_DELETED_PUBLISHED')
+                            'WAIT_EARLIER_APPROVED_ROW','WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_ORDER_HEAD_IMAGE_REJECTED','WAIT_ORDER_HEAD_IMAGE_IO','WAIT_ORDER_HEAD_IMAGE_BUSY','SHEET_CAUGHT_UP','SHEET_COMPLETED_DRAFTS','SHEET_ACCOUNT_DELETED_PUBLISHED')
                         """,c.source(),c.actor());
             }
             // Informational read last: a quota refusal must not postpone a ready import.

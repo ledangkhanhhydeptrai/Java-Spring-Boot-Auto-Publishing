@@ -36,8 +36,20 @@ public final class CompanySheetDiscoveryRules {
     static final int DURATION_RECHECK_SECONDS=900;
     static final String ORDER_QUOTA="WAIT_ORDER_HEAD_QUOTA";
     static final String READ_QUOTA="WAIT_GOOGLE_READ_QUOTA";
+    static boolean imageHold(String state) {
+        return "WAIT_ORDER_HEAD_IMAGE_REJECTED".equals(state)||"WAIT_ORDER_HEAD_IMAGE_IO".equals(state)
+                ||"WAIT_ORDER_HEAD_IMAGE_BUSY".equals(state);
+    }
+    static Cursor imageBlockedCursor(int row,String state) {
+        if(row<FIRST_ROW || !imageHold(state))throw new IllegalArgumentException("Invalid image hold");
+        return new Cursor(row,false,switch(state){
+            case "WAIT_ORDER_HEAD_IMAGE_REJECTED" -> 900;
+            case "WAIT_ORDER_HEAD_IMAGE_BUSY" -> 60;
+            default -> 120;
+        });
+    }
     static boolean orderedHead(String state) {
-        return ORDER_HEAD.equals(state)||ORDER_QUOTA.equals(state)||ORDER_DURATION.equals(state);
+        return ORDER_HEAD.equals(state)||ORDER_QUOTA.equals(state)||ORDER_DURATION.equals(state)||imageHold(state);
     }
     static Cursor durationBlockedCursor(int row) {
         if(row<FIRST_ROW) throw new IllegalArgumentException("Invalid blocking row");

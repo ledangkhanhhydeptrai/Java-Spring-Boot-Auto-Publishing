@@ -178,6 +178,31 @@ public final class CompanySheetLocalVideoDeferralSmoke {
         }
         db.enoughLease=true;
 
+        // V114.18: use production prepareMediaBatch with typed image failures.
+        media.failures.clear();media.needsUpload.add(EXTRA);
+        for(var imageReason:DriveMediaCenterService.ImagePreparationDeferred.Reason.values()){
+            var imageFailure=new DriveMediaCenterService.ImagePreparationDeferred(
+                    DriveMediaCenterService.ImagePreparationDeferred.Stage.NORMALIZE,imageReason);
+            media.failures.put(EXTRA,imageFailure);
+            media.restore.clear();media.convert.clear();
+            var imageBatch=drafts.prepareMediaBatch(WORKSPACE,SOURCE,CLAIM,
+                    List.of(row(5,image(IMAGE)),row(6,image(IMAGE),image(EXTRA)),row(7,video())),true,"THREADS");
+            check(imageBatch.readyRows().equals(Set.of(5)),"earlier row only; mixed failing row unbound");
+            check(imageBatch.resumeRow()==6 && imageFailure.state().equals(imageBatch.imageWaitState()),"exact image hold");
+            check(!media.restore.contains(VIDEO) && media.convert.equals(List.of(EXTRA)),"no later media processed");
+        }
+        media.failures.clear();
+        var imageRecovery=drafts.prepareMediaBatch(WORKSPACE,SOURCE,CLAIM,List.of(row(6,image(EXTRA))),true,"THREADS");
+        check(imageRecovery.readyRows().equals(Set.of(6)) && imageRecovery.imageWaitState()==null,"typed image recovery");
+        media.failures.put(EXTRA,new DriveMediaCenterService.ImagePreparationDeferred(
+                DriveMediaCenterService.ImagePreparationDeferred.Stage.ORIGINAL_LOOKUP,
+                DriveMediaCenterService.ImagePreparationDeferred.Reason.IO));
+        for(String platform:List.of("FACEBOOK_PAGE","FACEBOOK_GROUP")){
+            try{drafts.prepareMediaBatch(WORKSPACE,SOURCE,CLAIM,List.of(row(6,image(EXTRA))),true,platform);
+                throw new AssertionError("image retry leaked into another platform");}
+            catch(DriveMediaCenterService.ImagePreparationDeferred expected){checks++;}
+        }
+        media.failures.clear();
         var builder=new CompanySheetMediaBatch.Builder(List.of(34,35,36));
         builder.deferLocalVideo(34);builder.ready(35);
         var slice=builder.yieldBefore(36);

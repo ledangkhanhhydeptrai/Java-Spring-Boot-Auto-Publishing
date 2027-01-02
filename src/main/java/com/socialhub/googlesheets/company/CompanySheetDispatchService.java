@@ -538,6 +538,12 @@ public class CompanySheetDispatchService implements DisposableBean {
                 state(s,CompanySheetDiscoveryRules.ORDER_DURATION,CompanySheetDiscoveryRules.DURATION_RECHECK_SECONDS);
                 return;
             }
+            if ("THREADS".equals(s.platform()) && e instanceof com.socialhub.media.drive.DriveMediaCenterService.ImagePreparationDeferred image) {
+                LoggerFactory.getLogger(getClass()).warn("Company dispatch image deferred source={} stage={} reason={} state={} retrySeconds={}",
+                        s.source(),image.stage(),image.reason(),image.state(),image.retrySeconds());
+                state(s,image.state(),image.retrySeconds());
+                return;
+            }
             String code=CompanySheetDiagnostics.dispatchFailure(e);
             if ("CHECK_REQUIRED".equals(code) || "WAIT_MEDIA_BUSY".equals(code) || "CHECK_HTTP_429".equals(code))
                 LoggerFactory.getLogger(getClass()).warn("Company dispatch source {}: http={} type={} state={}",
@@ -626,9 +632,9 @@ public class CompanySheetDispatchService implements DisposableBean {
         // Align only this source with its blocking row's scheduled retry. Do not
         // occupy the account or modify other brands' due times or quota.
         db.update("""
-                UPDATE company_sheet_dispatch_status l SET state=CASE WHEN d.last_state='WAIT_ORDER_HEAD_VIDEO_DURATION'
+                UPDATE company_sheet_dispatch_status l SET state=CASE WHEN d.last_state IN ('WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_ORDER_HEAD_IMAGE_REJECTED','WAIT_ORDER_HEAD_IMAGE_IO','WAIT_ORDER_HEAD_IMAGE_BUSY')
                         THEN d.last_state ELSE 'WAIT_EARLIER_APPROVED_ROW' END,
-                    next_check_at=CASE WHEN d.last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION')
+                    next_check_at=CASE WHEN d.last_state IN ('WAIT_ORDER_HEAD','WAIT_ORDER_HEAD_QUOTA','WAIT_ORDER_HEAD_VIDEO_DURATION','WAIT_ORDER_HEAD_IMAGE_REJECTED','WAIT_ORDER_HEAD_IMAGE_IO','WAIT_ORDER_HEAD_IMAGE_BUSY')
                         THEN greatest(now()+interval '15 seconds',d.next_due_at)
                         ELSE now()+interval '60 seconds' END,updated_at=now()
                 FROM company_sheet_discovery d WHERE d.source_id=l.source_id AND l.source_id=?

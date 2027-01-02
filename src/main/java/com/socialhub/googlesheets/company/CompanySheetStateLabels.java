@@ -12,6 +12,10 @@ final class CompanySheetStateLabels {
         return switch (code) {
             case "PAUSED" -> "Tạm dừng";
             case "WAIT_ORDER_HEAD" -> "Ưu tiên kiểm tra dòng Đăng phía trên — không đăng vượt dòng";
+            case "WAIT_ORDER_HEAD_IMAGE_REJECTED" -> "Ảnh dòng Đăng phía trên không đạt điều kiện xử lý — giữ nguyên thứ tự, kiểm tra lại sau";
+            case "WAIT_ORDER_HEAD_IMAGE_IO" -> "Chưa đọc hoặc lưu được ảnh dòng Đăng phía trên — tự thử lại";
+            case "WAIT_ORDER_HEAD_IMAGE_BUSY" -> "Kho media đang bận — tự thử lại ảnh dòng Đăng phía trên";
+            case "WAIT_IMAGE_PREPARATION" -> "Chưa chuẩn bị được ảnh — giữ nguyên bài";
             case "WAIT_ORDER_HEAD_VIDEO_DURATION" -> "Video dòng Đăng phía trên vượt giới hạn Threads 5 phút — cần phương án được duyệt, giữ nguyên video và thứ tự";
             case "WAIT_ORDER_HEAD_QUOTA" -> "Dòng Đăng phía trên chờ Google Sheets — tự thử lại";
             case "WAIT_GOOGLE_READ_QUOTA" -> "Google Sheets chờ hạn mức hoặc dịch vụ — tự thử lại";

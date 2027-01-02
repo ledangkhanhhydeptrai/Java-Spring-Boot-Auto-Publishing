@@ -47,6 +47,24 @@ public class DriveMediaCenterService {
             super(HttpStatus.SERVICE_UNAVAILABLE,"Media upload not completed; retry with fresh preview");
         }
     }
+    /** Only private image preparation failures; no provider body or URL in diagnostics. */
+    public static final class ImagePreparationDeferred extends ApiException {
+        public enum Stage { ADMISSION, ORIGINAL_LOOKUP, DOWNLOAD, ORIGINAL_ARCHIVE, ORIGINAL_READ, NORMALIZE, DELIVERY_STORE }
+        public enum Reason { IO, WRITER_BUSY, IMAGE_SLOT_BUSY, UNSUPPORTED_INPUT, NO_DECODER, MIME_MISMATCH,
+            PIXEL_LIMIT, QUALITY_FLOOR, INVALID_PNG, ANIMATED_PNG, INVALID_JPEG_METADATA, INVALID_EXIF }
+        private final Stage stage;
+        private final Reason reason;
+        public ImagePreparationDeferred(Stage stage,Reason reason){
+            super(HttpStatus.SERVICE_UNAVAILABLE,"WAIT_IMAGE_PREPARATION");
+            this.stage=Objects.requireNonNull(stage);this.reason=Objects.requireNonNull(reason);
+        }
+        public Stage stage(){return stage;}
+        public Reason reason(){return reason;}
+        public boolean rejected(){return reason!=Reason.IO && reason!=Reason.WRITER_BUSY && reason!=Reason.IMAGE_SLOT_BUSY;}
+        public String state(){return rejected()?"WAIT_ORDER_HEAD_IMAGE_REJECTED":(reason==Reason.WRITER_BUSY||reason==Reason.IMAGE_SLOT_BUSY)
+                ?"WAIT_ORDER_HEAD_IMAGE_BUSY":"WAIT_ORDER_HEAD_IMAGE_IO";}
+        public int retrySeconds(){return rejected()?900:(reason==Reason.WRITER_BUSY||reason==Reason.IMAGE_SLOT_BUSY)?60:120;}
+    }
     /** A complete, checksum-matching file does not match the declared standard media MIME. */
     public static final class MediaSignatureRejected extends ApiException {
         public MediaSignatureRejected(){super(HttpStatus.BAD_REQUEST,"Drive media signature does not match MIME");}
@@ -81,6 +99,9 @@ public class DriveMediaCenterService {
     private com.socialhub.media.selfhost.SelfHostedMedia selfHosted;
     @org.springframework.beans.factory.annotation.Autowired
     void selfHosted(com.socialhub.media.selfhost.SelfHostedMedia media){this.selfHosted=media;}
+    @Value("${app.media.drive-center.company-self-hosted-shared-admission:true}")
+    private boolean sharedCompanyAdmission=true;
+    private boolean companyShared(boolean threads){return sharedCompanyAdmission && selfHostedWrite(threads);}
     private boolean selfHostedWrite(boolean companyThreads) {
         if(!companyThreads || selfHosted==null || !selfHosted.writes())return false;
         if(!localVideoEnabled || !persistentMappingEnabled)throw new IllegalStateException("Self-hosted requires local video and persistent mapping");
@@ -93,10 +114,13 @@ public class DriveMediaCenterService {
     private final AccessService access; private final JdbcTemplate db; private final DriveRootRegistry registry;
     private final WorkspaceGoogleIdentityService identities;
     private final ThreadsVideoNormalizer videoNormalizer;
-    // Per-workspace exclusion, with bounded concurrency across workspaces in this JVM.
+    // Exclusive generic operations; opt-in bounded stateless self-hosted Company Threads lanes.
     private final DriveMediaAdmission admission=new DriveMediaAdmission(3,2);
     private DriveMediaAdmission.Lease admit(UUID workspace,boolean upload) {
-        var slot=admission.tryEnter(workspace,upload);
+        return admit(workspace,upload,false);
+    }
+    private DriveMediaAdmission.Lease admit(UUID workspace,boolean upload,boolean companyShared) {
+        var slot=admission.tryEnter(workspace,upload,companyShared);
         if(slot==null) throw new MediaAdmissionBusy("Drive media center busy; retry later");
         return slot;
     }
@@ -272,12 +296,12 @@ public class DriveMediaCenterService {
         authorize(workspace);
         if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
         if(!persistentMappingEnabled)throw new ApiException(HttpStatus.FORBIDDEN,"Persistent Drive mapping not enabled");
-        return execute(workspace,new Cells(req.first(),req.second()),null,false,false,false,true,companyLimits(platform));
+        return execute(workspace,new Cells(req.first(),req.second()),null,false,false,false,true,companyLimits(platform),companyShared("THREADS".equals(platform)));
     }
     public Result convertCompanyMedia(UUID workspace,Request req,String platform) {
         authorize(workspace);
         if(req==null) throw new ApiException(HttpStatus.BAD_REQUEST,"Request required");
-        return execute(workspace,new Cells(req.first(),req.second()),req.fingerprint(),req.confirmUpload(),true,false,false,companyLimits(platform));
+        return execute(workspace,new Cells(req.first(),req.second()),req.fingerprint(),req.confirmUpload(),true,false,false,companyLimits(platform),companyShared("THREADS".equals(platform)));
     }
     public record RestoreStatus(String state,Result plan,String note) {}
     /** One source, read-only; missing source permission is a normal result. Role denial stays 403. */
@@ -372,7 +396,7 @@ public class DriveMediaCenterService {
     private List<DriveThreadsImportRules.Asset> resolveThreadsImport(ThreadsImportSession session,String first,String second,String explicitType,boolean companyThreads,String companyPlatform){
         UUID workspace=session.workspace;
         if(!mappedThreadsImport(workspace))throw new ApiException(HttpStatus.FORBIDDEN,"Mapped Threads import disabled");
-        var slot=admit(workspace,false);
+        var slot=admit(workspace,false,companyShared(companyThreads));
         try(slot;var lease=MaintenanceGate.tryEnter()) {
             if(lease==null)throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
             List<DriveThreadsImportRules.Asset> out=new ArrayList<>(); Set<String> unique=new HashSet<>(); int ordinal=0; long totalBytes=0;
@@ -431,11 +455,11 @@ public class DriveMediaCenterService {
         return execute(workspace,cells,expected,confirm,convert,savePlan,false);
     }
     private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert,boolean savePlan,boolean restore) {
-        return execute(workspace,cells,expected,confirm,convert,savePlan,restore,limits());
+        return execute(workspace,cells,expected,confirm,convert,savePlan,restore,limits(),false);
     }
-    private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert,boolean savePlan,boolean restore,DriveMediaPlan.Limits bounds) {
+    private Result execute(UUID workspace,Cells cells,String expected,boolean confirm,boolean convert,boolean savePlan,boolean restore,DriveMediaPlan.Limits bounds,boolean companyShared) {
         if(convert&&(!confirm||expected==null||!expected.matches("[a-f0-9]{64}"))) throw new ApiException(HttpStatus.BAD_REQUEST,"Preview first and confirm upload with fingerprint");
-        var slot=admit(workspace,convert);
+        var slot=admit(workspace,convert,companyShared);
         try(slot;var lease=MaintenanceGate.tryEnter()) {
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"Maintenance in progress");
             var plan=scopedPlan(workspace,cells,bounds);
@@ -583,7 +607,20 @@ public class DriveMediaCenterService {
     private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert) {
         return toItem(workspace,a,convert,false);
     }
+    private final java.util.concurrent.locks.ReentrantLock[] mappingLocks=java.util.stream.IntStream.range(0,64)
+            .mapToObj(i->new java.util.concurrent.locks.ReentrantLock())
+            .toArray(java.util.concurrent.locks.ReentrantLock[]::new);
     private Item toItem(UUID workspace,DriveMediaPlan.Asset a,boolean convert,boolean companyThreads) {
+        if(convert && a.publicUrl()==null && selfHostedWrite(companyThreads)) {
+            String key=mediaKey(workspace,a,companyThreads);
+            var lock=mappingLocks[Math.floorMod(Objects.hash(workspace,key),mappingLocks.length)];
+            if(!lock.tryLock())throw new MediaAdmissionBusy("Media mapping busy; retry later");
+            try{return toItemExclusive(workspace,a,convert,companyThreads);}
+            finally{lock.unlock();}
+        }
+        return toItemExclusive(workspace,a,convert,companyThreads);
+    }
+    private Item toItemExclusive(UUID workspace,DriveMediaPlan.Asset a,boolean convert,boolean companyThreads) {
         verifyAssetGrant(workspace,a);
         String url=a.publicUrl(); String status=url!=null?"DIRECT":"PLANNED";
         if(convert&&url==null) {
@@ -817,7 +854,7 @@ public class DriveMediaCenterService {
         if(!selfHostedThreadsWritesEnabled())
             throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
         String normalized="REEL".equals(type)?"VIDEO":type;
-        var slot=admit(workspace,true);
+        var slot=admit(workspace,true,companyShared(true));
         try(slot;var lease=MaintenanceGate.tryEnter()){
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"WAIT_MEDIA");
             var plan=scopedPlan(workspace,new Cells(source,null),companyLimits("THREADS"));
@@ -886,7 +923,8 @@ public class DriveMediaCenterService {
             return videoNormalizer.ready(originalKey,original);
         }
         if(selfHostedWrite(companyThreads) && "IMAGE".equals(asset.type())) {
-            if(!imageOptimizationSlot.tryAcquire())throw new MediaUploadPending();
+            if(!imageOptimizationSlot.tryAcquire())throw new ImagePreparationDeferred(ImagePreparationDeferred.Stage.ADMISSION,ImagePreparationDeferred.Reason.IMAGE_SLOT_BUSY);
+            var stage=ImagePreparationDeferred.Stage.ORIGINAL_LOOKUP;
             try {
                 // Existing bounded Drive download + checksum/revision checks. JPEG/PNG only;
                 // unsupported still-image formats fail closed, no implicit Cloudinary fallback.
@@ -897,14 +935,17 @@ public class DriveMediaCenterService {
                 var archived=selfHosted.findOriginal(workspace,originalKey,asset.size(),asset.md5());
                 byte[] original;
                 if(archived==null){
+                    stage=ImagePreparationDeferred.Stage.DOWNLOAD;
                     original=client(workspace).download(asset,true);
                     verifyAssetGrant(workspace,asset);
                     client(workspace).verifyRevision(asset,true);
+                    stage=ImagePreparationDeferred.Stage.ORIGINAL_ARCHIVE;
                     try(var in=new java.io.ByteArrayInputStream(original)){
                         selfHosted.putOriginal(workspace,originalKey,in,asset.size(),asset.md5());
                     }
                     log.info("[DRIVE CENTER] Private original archived type=IMAGE bytes={}",asset.size());
                 }else{
+                    stage=ImagePreparationDeferred.Stage.ORIGINAL_READ;
                     if(asset.size()>CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX)throw new java.io.IOException("Image storage budget");
                     try(var in=java.nio.file.Files.newInputStream(archived)){
                         original=in.readNBytes(Math.toIntExact(asset.size())+1);
@@ -913,9 +954,20 @@ public class DriveMediaCenterService {
                 }
                 verifyAssetGrant(workspace,asset);
                 client(workspace).verifyRevision(asset,true);
+                stage=ImagePreparationDeferred.Stage.NORMALIZE;
                 byte[] prepared=CompanyThreadsImageOptimizer.prepareLarge(original,asset.mime(),1440,selfHosted.imageCap());
+                stage=ImagePreparationDeferred.Stage.DELIVERY_STORE;
                 return selfHosted.putImage(workspace,key,prepared);
-            }catch(java.io.IOException ex){throw new MediaUploadPending();}
+            }catch(java.io.IOException ex){
+                if(Thread.currentThread().isInterrupted())throw new IllegalStateException("Image preparation interrupted");
+                var reason=ex instanceof CompanyThreadsImageOptimizer.Rejected r
+                        ?ImagePreparationDeferred.Reason.valueOf(r.reason.name())
+                        :ex instanceof com.socialhub.media.selfhost.LocalMediaStore.WriterBusy
+                        ?ImagePreparationDeferred.Reason.WRITER_BUSY:ImagePreparationDeferred.Reason.IO;
+                log.warn("[DRIVE CENTER] Threads image deferred stage={} reason={} inputBytes={} mime={} errorType={}",
+                        stage,reason,asset.size(),asset.mime(),ex.getClass().getSimpleName());
+                throw new ImagePreparationDeferred(stage,reason);
+            }
             finally{imageOptimizationSlot.release();}
         }
         if(optimizeImage(asset,companyThreads)) {
