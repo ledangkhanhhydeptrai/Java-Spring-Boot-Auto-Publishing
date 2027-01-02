@@ -19,6 +19,23 @@ final class CompanyThreadsHeifDecoder {
     private static final Path PRLIMIT = Path.of("/usr/bin/prlimit");
     private static final long PNG_CAP = CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX;
     private static final long PIXELS = 24_000_000L;
+    // Virtual address space is distinct from resident RAM. Actual iPhone
+    // multi-grid HEIC stalled at 1.125 GiB AS; 3 GiB AS + one codec thread
+    // decoded the complete 3024x4032 primary image in three seconds.
+    private static final long HEIF_ADDRESS_BYTES = 3L * 1024 * 1024 * 1024;
+    private static final long HEIF_RSS_KIB = 768L * 1024;
+    private static final long MIN_CGROUP_HEADROOM = 256L * 1024 * 1024;
+    private static final Path CGROUP_MAX = Path.of("/sys/fs/cgroup/memory.max");
+    private static final Path CGROUP_CURRENT = Path.of("/sys/fs/cgroup/memory.current");
+    static final class ResidentBudgetExceeded extends IOException {
+        ResidentBudgetExceeded() { super("HEIF resident memory budget"); }
+    }
+    static final class MemoryHeadroomUnavailable extends IOException {
+        MemoryHeadroomUnavailable() { super("HEIF cgroup memory headroom"); }
+    }
+    static final class DecodeTimedOut extends IOException {
+        DecodeTimedOut() { super("HEIF decode timeout"); }
+    }
     private static final ObjectMapper JSON = new ObjectMapper();
     private CompanyThreadsHeifDecoder() {}
     static boolean supports(String mime) {
@@ -76,8 +93,8 @@ final class CompanyThreadsHeifDecoder {
     // Package-private to exercise the real native decoder without changing the
     // production path or allowing request-controlled executable names.
     static void runLibheif(Path dir, Path input, Path output, Path decoder, Path prlimit) throws IOException {
-        var cmd = List.of(prlimit.toString(), "--as=1207959552", "--fsize="+PNG_CAP,
-                "--cpu=30", "--", decoder.toString(), input.toString(), output.toString());
+        checkCgroupHeadroom();
+        var cmd = libheifCommand(input,output,decoder,prlimit);
         var process = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.DISCARD)
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
         long deadline = System.nanoTime() + Duration.ofSeconds(45).toNanos();
@@ -94,7 +111,9 @@ final class CompanyThreadsHeifDecoder {
                             throw rejected(CompanyThreadsImageOptimizer.Rejection.PIXEL_LIMIT);
                     }
                 }
-                if (System.nanoTime() >= deadline) throw new IOException("HEIF decode timeout");
+                if (System.nanoTime() >= deadline) throw new DecodeTimedOut();
+                checkCgroupHeadroom();
+                checkResidentMemory(process);
                 if (process.waitFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                     if (process.exitValue() != 0)
                         throw rejected(CompanyThreadsImageOptimizer.Rejection.NO_DECODER);
@@ -115,6 +134,66 @@ final class CompanyThreadsHeifDecoder {
                 catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
             }
         }
+    }
+
+    static List<String> libheifCommand(Path input, Path output, Path decoder, Path prlimit) {
+        return List.of(prlimit.toString(), "--as="+HEIF_ADDRESS_BYTES, "--fsize="+PNG_CAP,
+                "--cpu=30", "--", decoder.toString(), "--codec-threads", "1",
+                input.toString(), output.toString());
+    }
+
+    // Keep the container's existing hard cgroup cap. The native address cap
+    // permits virtual reservations, not physical allocation. Poll both RSS
+    // and cgroup headroom while the decoder is alive as additional guards.
+    // Polling is best effort; the cgroup remains the OS hard memory limit.
+    private static void checkCgroupHeadroom() throws IOException {
+        if (!Files.isReadable(CGROUP_MAX) || !Files.isReadable(CGROUP_CURRENT)) return;
+        String limit=Files.readString(CGROUP_MAX).strip();
+        if ("max".equals(limit)) return;
+        try {
+            long cap=Long.parseLong(limit);
+            long used=Long.parseLong(Files.readString(CGROUP_CURRENT).strip());
+            if (!hasHeadroom(cap,used)) throw new MemoryHeadroomUnavailable();
+        } catch(NumberFormatException ex) {
+            throw new IOException("Invalid cgroup counter");
+        }
+    }
+
+    static boolean hasHeadroom(long cap,long used) {
+        return cap>0 && used>=0 && used<=cap && cap-used>=MIN_CGROUP_HEADROOM;
+    }
+
+    static long residentKiB(List<String> lines) throws IOException {
+        for (String line:lines) {
+            if (line.startsWith("VmRSS:")) {
+                String[] parts=line.trim().split("\\s+");
+                if(parts.length!=3 || !"kB".equals(parts[2])) throw new IOException("Invalid process RSS");
+                try {
+                    long value=Long.parseLong(parts[1]);
+                    if(value<0) throw new IOException("Invalid process RSS");
+                    return value;
+                } catch(NumberFormatException ex) { throw new IOException("Invalid process RSS"); }
+            }
+        }
+        // An exited process (zombie) may briefly have no RSS field.
+        return -1;
+    }
+
+    private static void checkResidentMemory(Process process) throws IOException {
+        if (!process.isAlive()) return;
+        Path status=Path.of("/proc",Long.toString(process.pid()),"status");
+        long rss;
+        try { rss=residentKiB(Files.readAllLines(status)); }
+        catch(java.nio.file.NoSuchFileException ex) {
+            if (!process.isAlive()) return;
+            throw ex;
+        }
+        if(rss<0 && process.isAlive()) {
+            // A task may have just exited before Process reaper observes it.
+            // A subsequent poll still verifies the process or its exit status.
+            return;
+        }
+        if(rss>HEIF_RSS_KIB) throw new ResidentBudgetExceeded();
     }
 
     private static void decodeSingle(Path input, Path output, Path probe) throws IOException {

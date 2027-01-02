@@ -36,6 +36,24 @@ final class CompanyThreadsHeifRecoverySmoke {
         } catch(CompanyThreadsImageOptimizer.Rejected expected) {
             require(expected.reason==CompanyThreadsImageOptimizer.Rejection.UNSUPPORTED_INPUT,"Sequence rejection");
         }
+        var command=CompanyThreadsHeifDecoder.libheifCommand(Path.of("in.heic"),Path.of("out.png"),
+                Path.of("/usr/bin/heif-convert"),Path.of("/usr/bin/prlimit"));
+        require(command.contains("--as=3221225472"),"Verified address budget");
+        require(command.contains("--cpu=30"),"CPU bound retained");
+        require(command.contains("--fsize=52428800"),"File bound retained");
+        require(command.get(command.indexOf("--codec-threads")+1).equals("1"),"Bounded codec threads");
+        require(!command.contains("--disable-limits"),"Decoder security checks retained");
+        require(CompanyThreadsHeifDecoder.hasHeadroom(2147483648L,720252928L),"Observed container headroom");
+        require(!CompanyThreadsHeifDecoder.hasHeadroom(2147483648L,2000000000L),"Low container headroom");
+        require(!CompanyThreadsHeifDecoder.hasHeadroom(10,11),"Invalid counter");
+        require(CompanyThreadsHeifDecoder.residentKiB(java.util.List.of("Name: heif-convert","VmRSS:  27400 kB"))==27400,
+                "Resident counter parsing");
+        require(CompanyThreadsHeifDecoder.residentKiB(java.util.List.of("State: Z"))==-1,"Exited process");
+        try {
+            CompanyThreadsHeifDecoder.residentKiB(java.util.List.of("VmRSS: nope kB"));
+            throw new AssertionError("Bad counter accepted");
+        } catch(java.io.IOException expected) {}
+        System.out.println("HEIF NATIVE BUDGET POLICY PASS");
         System.out.println("HEIF POLICY PASS");
     }
     static void checkJpeg(byte[] result,int w,int h) throws Exception {
