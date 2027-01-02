@@ -87,7 +87,7 @@ public final class ThreadsAnalyticsService {
     Sources sources(UUID workspace) {
         return new Sources(enabled, db.query("""
                 SELECT id,brand_name,tab_name FROM company_sheet_sources
-                WHERE workspace_id=? AND target_platform='THREADS' ORDER BY brand_name,tab_name,id
+                WHERE workspace_id=? AND archived_at IS NULL AND target_platform='THREADS' ORDER BY brand_name,tab_name,id
                 """, (r,n) -> new Source(r.getObject(1, UUID.class),r.getString(2),r.getString(3)), workspace));
     }
 

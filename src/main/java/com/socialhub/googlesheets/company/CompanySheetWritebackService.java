@@ -57,7 +57,7 @@ public class CompanySheetWritebackService implements DisposableBean {
         JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=s.workspace_id
         LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
         LEFT JOIN company_sheet_receipt_writeback w ON w.source_id=s.id AND w.source_row_number=d.source_row_number
-        WHERE a.platform=s.target_platform AND s.target_platform IN ('THREADS','FACEBOOK_PAGE') AND j.status='PUBLISHED'
+        WHERE s.archived_at IS NULL AND a.platform=s.target_platform AND s.target_platform IN ('THREADS','FACEBOOK_PAGE') AND j.status='PUBLISHED'
           AND j.published_at IS NOT NULL AND nullif(btrim(j.external_post_id),'') IS NOT NULL
           AND nullif(btrim(j.published_url),'') IS NOT NULL
           AND NOT EXISTS(SELECT 1 FROM publishing_jobs other WHERE other.post_id=p.id AND other.id<>j.id)
@@ -75,7 +75,7 @@ public class CompanySheetWritebackService implements DisposableBean {
         JOIN group_dispatch_outbox o ON o.event_id=i.event_id AND o.task_id=j.id AND o.state='DIRECT_RESERVED'
         LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
         LEFT JOIN company_sheet_receipt_writeback w ON w.source_id=s.id AND w.source_row_number=d.source_row_number
-        WHERE s.target_platform='FACEBOOK_GROUP' AND j.status='PUBLISHED' AND j.published_at IS NOT NULL
+        WHERE s.archived_at IS NULL AND s.target_platform='FACEBOOK_GROUP' AND j.status='PUBLISHED' AND j.published_at IS NOT NULL
           AND nullif(btrim(j.published_url),'') IS NOT NULL
           AND NOT EXISTS(SELECT 1 FROM group_publishing_tasks other WHERE other.post_id=p.id AND other.id<>j.id)
           AND NOT EXISTS(SELECT 1 FROM publishing_jobs other WHERE other.post_id=p.id)
@@ -87,7 +87,7 @@ public class CompanySheetWritebackService implements DisposableBean {
     }
     public Report report(UUID workspace,UUID source){
         access.admin(workspace);
-        if(!Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_sources WHERE id=? AND workspace_id=?)",
+        if(!Boolean.TRUE.equals(db.queryForObject("SELECT EXISTS(SELECT 1 FROM company_sheet_sources WHERE id=? AND workspace_id=? AND archived_at IS NULL)",
             Boolean.class,source,workspace))) throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy Sheet");
         return db.queryForObject("""
             SELECT count(*) FILTER(WHERE state='WRITTEN'),count(*) FILTER(WHERE state='RETRY'),
@@ -116,7 +116,7 @@ public class CompanySheetWritebackService implements DisposableBean {
                 // Serialize with the source enable transition for this one receipt.
                 var platforms=db.query("""
                         SELECT target_platform FROM company_sheet_sources
-                        WHERE id=? AND workspace_id=? AND desired_enabled=false FOR SHARE
+                        WHERE id=? AND workspace_id=? AND archived_at IS NULL AND desired_enabled=false FOR SHARE
                         """,(rs,n)->rs.getString(1),source,workspace);
                 if(platforms.size()!=1) throw new ApiException(HttpStatus.CONFLICT,
                         "Tạm dừng đúng Sheet trước khi ghi lại kết quả đã đăng");

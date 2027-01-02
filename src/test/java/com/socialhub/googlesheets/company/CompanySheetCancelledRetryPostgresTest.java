@@ -29,7 +29,7 @@ class CompanySheetCancelledRetryPostgresTest {
             tx.executeWithoutResult(st->{
                 try {
                     for(String ddl:new String[]{
-                        "CREATE TEMP TABLE company_sheet_sources(id uuid,workspace_id uuid,target_platform text,spreadsheet_id text,tab_gid int,desired_enabled boolean) ON COMMIT DROP",
+                        "CREATE TEMP TABLE company_sheet_sources(id uuid,workspace_id uuid,target_platform text,spreadsheet_id text,tab_gid int,desired_enabled boolean,archived_at timestamptz,republish_root_id uuid) ON COMMIT DROP",
                         "CREATE TEMP TABLE company_sheet_discovery(source_id uuid,actor_user_id uuid,lease_token uuid) ON COMMIT DROP",
                         "CREATE TEMP TABLE company_sheet_dispatch_status(source_id uuid,live_enabled boolean) ON COMMIT DROP",
                         "CREATE TEMP TABLE company_sheet_draft_rows(source_id uuid,source_row_number int,post_id uuid,fingerprint text,hold_reason text,subject text) ON COMMIT DROP",

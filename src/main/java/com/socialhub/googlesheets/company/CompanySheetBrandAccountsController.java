@@ -45,7 +45,7 @@ public class CompanySheetBrandAccountsController {
 
     private String brand(UUID workspace, UUID source) {
         var names = db.query("""
-                SELECT brand_name FROM company_sheet_sources WHERE id=? AND workspace_id=? AND target_platform='THREADS'
+                SELECT brand_name FROM company_sheet_sources WHERE id=? AND workspace_id=? AND archived_at IS NULL AND target_platform='THREADS'
                 """, (r, n) -> r.getString(1), source, workspace);
         if (names.size() != 1) throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy nguồn Threads");
         return names.getFirst();

@@ -111,7 +111,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                 dis.last_state,coalesce(dis.lease_until>now(),false),dis.next_due_at,dis.updated_at
             FROM company_sheet_sources s LEFT JOIN company_sheet_dispatch_status l ON l.source_id=s.id
             LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
-            WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?) ORDER BY s.priority,s.created_at,s.id
+            WHERE s.workspace_id=? AND s.archived_at IS NULL AND (CAST(? AS text) IS NULL OR s.brand_name=?) ORDER BY s.priority,s.created_at,s.id
             """,(rs,n)->{
                 var view=CompanySheetDispatchDisplay.resolve(rs.getString(5),rs.getObject(6,OffsetDateTime.class),
                     rs.getObject(7,OffsetDateTime.class),rs.getString(9),rs.getBoolean(10),
@@ -162,7 +162,7 @@ public class CompanySheetDispatchService implements DisposableBean {
                 SELECT 1 FROM company_sheet_sources s
                 LEFT JOIN company_sheet_dispatch_status l ON l.source_id=s.id
                 LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
-                WHERE s.workspace_id=? AND s.target_platform='THREADS'
+                WHERE s.workspace_id=? AND s.archived_at IS NULL AND s.target_platform='THREADS'
                   AND (s.desired_enabled OR coalesce(l.live_enabled,false)
                        OR (dis.lease_token IS NOT NULL AND dis.lease_until>now())
                        OR EXISTS(
@@ -192,15 +192,15 @@ public class CompanySheetDispatchService implements DisposableBean {
             if(enable && !guard.strictThreadsMapping(w)) {
                 Integer liveThreads=db.queryForObject("""
                     SELECT count(*)::int FROM company_sheet_sources s
-                    WHERE s.workspace_id=? AND s.target_platform='THREADS'
+                    WHERE s.workspace_id=? AND s.archived_at IS NULL AND s.target_platform='THREADS'
                       AND (s.desired_enabled OR CAST(? AS uuid) IS NULL OR s.id=?)
                       AND (CAST(? AS uuid) IS NULL OR EXISTS(
                            SELECT 1 FROM company_sheet_sources requested
-                           WHERE requested.workspace_id=s.workspace_id AND requested.id=? AND requested.target_platform='THREADS'))
+                           WHERE requested.workspace_id=s.workspace_id AND requested.id=? AND requested.archived_at IS NULL AND requested.target_platform='THREADS'))
                     """,Integer.class,w,source,source,source,source);
                 if(liveThreads!=null && liveThreads>1) throw CompanySheetDispatchGuard.conflict("ACCOUNT_MAPPING_REQUIRED_FOR_MULTI_BRAND");
             }
-            var ids=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=?"+(source==null?"":" AND id=?")+" ORDER BY id FOR UPDATE",
+            var ids=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND archived_at IS NULL"+(source==null?"":" AND id=?")+" ORDER BY id FOR UPDATE",
                 (rs,n)->rs.getObject(1,UUID.class),source==null?new Object[]{w}:new Object[]{w,source});
             if(ids.isEmpty()) throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy Sheet");
             for(UUID id:ids){

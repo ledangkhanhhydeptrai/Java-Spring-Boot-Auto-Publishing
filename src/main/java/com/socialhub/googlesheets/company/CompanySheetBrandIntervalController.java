@@ -26,14 +26,14 @@ public class CompanySheetBrandIntervalController {
     private static ApiException bad(String m){return new ApiException(HttpStatus.BAD_REQUEST,m);}
     private static ApiException conflict(String m){return new ApiException(HttpStatus.CONFLICT,m);}
     private String brand(UUID w,UUID id,boolean lock){
-        var names=db.query("SELECT brand_name FROM company_sheet_sources WHERE id=? AND workspace_id=? AND target_platform='THREADS'"
+        var names=db.query("SELECT brand_name FROM company_sheet_sources WHERE id=? AND workspace_id=? AND archived_at IS NULL AND target_platform='THREADS'"
             +(lock?" FOR UPDATE":""),(r,n)->r.getString(1),id,w);
         if(names.size()!=1)throw bad("Không tìm thấy nguồn Threads trong workspace");
         return names.getFirst();
     }
     private Current current(UUID w,String brand){
         int count=Objects.requireNonNull(db.queryForObject("""
-            SELECT count(*)::int FROM company_sheet_sources WHERE workspace_id=? AND brand_name=? AND target_platform='THREADS'
+            SELECT count(*)::int FROM company_sheet_sources WHERE workspace_id=? AND brand_name=? AND archived_at IS NULL AND target_platform='THREADS'
             """,Integer.class,w,brand));
         return db.query("""
             SELECT gap_minutes,updated_at FROM company_sheet_brand_intervals WHERE workspace_id=? AND brand_name=?
@@ -67,7 +67,7 @@ public class CompanySheetBrandIntervalController {
                     """,Boolean.class,w,name)))throw conflict("Brand đang đăng bài; chờ hoàn tất trước khi đổi khoảng nghỉ");
                 // Do not override sources explicitly using Sheet-provided times.
                 if(!request.reset() && Boolean.TRUE.equals(db.queryForObject("""
-                    SELECT EXISTS(SELECT 1 FROM company_sheet_sources s WHERE workspace_id=? AND brand_name=?
+                    SELECT EXISTS(SELECT 1 FROM company_sheet_sources s WHERE workspace_id=? AND brand_name=? AND archived_at IS NULL
                       AND target_platform='THREADS' AND coalesce(to_jsonb(s)->>'use_sheet_time','false')='true')
                     """,Boolean.class,w,name)))throw conflict("Brand có Sheet đang dùng lịch có sẵn");
                 if(request.reset()){

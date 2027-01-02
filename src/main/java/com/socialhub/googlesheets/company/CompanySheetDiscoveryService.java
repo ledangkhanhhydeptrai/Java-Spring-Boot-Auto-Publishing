@@ -76,7 +76,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
         UUID actor=access.userId();
         tx.executeWithoutResult(st->{
             access.admin(w);
-            var locked=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND id=? FOR UPDATE",
+            var locked=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND id=? AND archived_at IS NULL FOR UPDATE",
                     (rs,n)->rs.getObject(1,UUID.class),w,source);
             if(locked.size()!=1) throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy Sheet");
             if(enable) {
@@ -111,7 +111,7 @@ public class CompanySheetDiscoveryService implements DisposableBean {
             if(maintenance==null) throw new ApiException(HttpStatus.CONFLICT,"Backend đang bảo trì");
             tx.executeWithoutResult(st->{
                 access.admin(w);
-                var locked=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND id=? FOR UPDATE",
+                var locked=db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND id=? AND archived_at IS NULL FOR UPDATE",
                         (rs,n)->rs.getObject(1,UUID.class),w,source);
                 if(locked.size()!=1) throw new ApiException(HttpStatus.NOT_FOUND,"Không tìm thấy Sheet");
                 var registered=sources.get(w,source);

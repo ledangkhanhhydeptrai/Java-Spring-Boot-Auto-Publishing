@@ -177,7 +177,7 @@ public class CompanySheetProgressService {
                                 LEFT JOIN group_dispatch_inbox i ON i.task_id=t.id
                                 WHERE t.post_id=p.id
                             ) gt ON true
-                            WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?)
+                            WHERE s.workspace_id=? AND s.archived_at IS NULL AND (CAST(? AS text) IS NULL OR s.brand_name=?)
                         ), totals AS (
                             SELECT source_id,count(*) total,
                                 array_agg(source_row_number ORDER BY source_row_number) imported_row_numbers,
@@ -210,7 +210,7 @@ public class CompanySheetProgressService {
                         FROM company_sheet_sources s
                         LEFT JOIN totals t ON t.source_id=s.id
                         LEFT JOIN company_sheet_discovery dis ON dis.source_id=s.id
-                        WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?) ORDER BY s.priority,s.created_at,s.id
+                        WHERE s.workspace_id=? AND s.archived_at IS NULL AND (CAST(? AS text) IS NULL OR s.brand_name=?) ORDER BY s.priority,s.created_at,s.id
                         """, (rs, n) -> {
                     var observed = SheetCompletionView.summarize(workspace, rs.getObject(1, UUID.class), rs.getString(18));
                     var rowNumbers = rs.getArray(19);
@@ -244,7 +244,7 @@ public class CompanySheetProgressService {
                     JOIN posts p ON p.id=d.post_id AND p.workspace_id=s.workspace_id
                     JOIN publishing_jobs j ON j.post_id=p.id
                     JOIN social_accounts a ON a.id=j.social_account_id AND a.workspace_id=s.workspace_id AND a.platform=s.target_platform
-                    WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?)
+                    WHERE s.workspace_id=? AND s.archived_at IS NULL AND (CAST(? AS text) IS NULL OR s.brand_name=?)
                 )
                 SELECT a.id,a.display_name,a.status,count(j.social_account_id),
                      count(*) FILTER (WHERE j.state='PENDING'),count(*) FILTER (WHERE j.state='PROCESSING'),
@@ -268,7 +268,7 @@ public class CompanySheetProgressService {
                     JOIN company_sheet_draft_rows d ON d.source_id=s.id AND d.source_row_number=m.source_row_number
                     JOIN group_publishing_tasks t ON t.id=m.task_id AND t.post_id=d.post_id AND t.facebook_group_id=s.facebook_group_id
                     JOIN group_unipile_task_accounts b ON b.task_id=t.id AND b.workspace_id=s.workspace_id
-                    LEFT JOIN group_dispatch_inbox i ON i.task_id=t.id WHERE s.workspace_id=? AND (CAST(? AS text) IS NULL OR s.brand_name=?)
+                    LEFT JOIN group_dispatch_inbox i ON i.task_id=t.id WHERE s.workspace_id=? AND s.archived_at IS NULL AND (CAST(? AS text) IS NULL OR s.brand_name=?)
                 ) SELECT a.account_id,a.display_name,CASE WHEN a.paused THEN 'PAUSED' ELSE a.provider_status END,
                     count(j.account_id),count(*) FILTER(WHERE j.state='PENDING'),count(*) FILTER(WHERE j.state='PROCESSING'),
                     count(*) FILTER(WHERE j.state='PUBLISHED'),count(*) FILTER(WHERE j.state='FAILED'),count(*) FILTER(WHERE j.state='REVIEW')

@@ -307,9 +307,16 @@ public class CompanySheetDraftService {
                 FROM posts p LEFT JOIN post_media pm ON pm.post_id=p.id
                 LEFT JOIN company_sheet_draft_rows d ON d.post_id=p.id
                 LEFT JOIN company_sheet_sources s ON s.id=d.source_id AND s.workspace_id=p.workspace_id
-                WHERE p.workspace_id=? AND p.content=? AND p.id IS DISTINCT FROM CAST(? AS uuid) ORDER BY p.id,pm.display_order,pm.id
+                WHERE p.workspace_id=? AND p.content=? AND p.id IS DISTINCT FROM CAST(? AS uuid)
+                  AND NOT EXISTS (SELECT 1 FROM company_sheet_sources current_cycle
+                    WHERE current_cycle.id=? AND current_cycle.workspace_id=p.workspace_id
+                      AND current_cycle.archived_at IS NULL AND current_cycle.republish_cycle>1
+                      AND s.archived_at IS NOT NULL
+                      AND coalesce(s.republish_root_id,s.id)=coalesce(current_cycle.republish_root_id,current_cycle.id)
+                      AND s.republish_cycle<current_cycle.republish_cycle)
+                ORDER BY p.id,pm.display_order,pm.id
                 """, (rs, n) -> new ExistingMedia(rs.getObject(1, UUID.class), rs.getBoolean(2), rs.getBoolean(3), rs.getString(4),
-                rs.getObject(5, UUID.class), rs.getString(6), rs.getObject(7, Integer.class), rs.getString(8)), w, row.content(), excludedPost);
+                rs.getObject(5, UUID.class), rs.getString(6), rs.getObject(7, Integer.class), rs.getString(8)), w, row.content(), excludedPost, source);
         Map<UUID, List<ExistingMedia>> byPost = new LinkedHashMap<>();
         for (var media : existing) byPost.computeIfAbsent(media.post(), key -> new ArrayList<>()).add(media);
         DuplicateDetail exact = null;
@@ -447,7 +454,7 @@ public class CompanySheetDraftService {
                 if (!Boolean.TRUE.equals(db.queryForObject("SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))", Boolean.class, "sheet-draft:" + w)))
                     throw busy();
                 // Serialize against registry changes and ensure workspace ownership.
-                var locked = db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND id=? FOR UPDATE", (rs, n) -> rs.getObject(1, UUID.class), w, source);
+                var locked = db.query("SELECT id FROM company_sheet_sources WHERE workspace_id=? AND id=? AND archived_at IS NULL FOR UPDATE", (rs, n) -> rs.getObject(1, UUID.class), w, source);
                 if (locked.size() != 1) throw conflict("Nguồn Sheet không còn tồn tại");
                 if (claim != null) {
                     var authorized = db.query("""

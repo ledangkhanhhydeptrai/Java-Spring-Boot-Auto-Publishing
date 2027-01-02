@@ -94,7 +94,7 @@ public class CompanySheetCancelledRetryService {
                 db.execute("SET LOCAL lock_timeout = '5s'");
                 var paused=db.query("""
                     SELECT id FROM company_sheet_sources WHERE id=? AND workspace_id=?
-                      AND target_platform='THREADS' AND NOT desired_enabled FOR UPDATE
+                      AND archived_at IS NULL AND target_platform='THREADS' AND NOT desired_enabled FOR UPDATE
                     """,(rs,n)->rs.getObject(1,UUID.class),source,workspace);
                 if(paused.size()!=1) throw conflict("Tạm dừng đúng Sheet Threads trước khi retry.");
                 Candidate c=candidate(workspace,source,row);

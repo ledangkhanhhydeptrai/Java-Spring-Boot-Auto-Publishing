@@ -15,7 +15,7 @@ class CompanySheetBrandAccountsTest {
         try(var c=DriverManager.getConnection(url,System.getenv("TEST_DB_USERNAME"),System.getenv("TEST_DB_PASSWORD"))){
             c.setAutoCommit(false);
             try(var st=c.createStatement()){
-                st.execute("CREATE TEMP TABLE company_sheet_sources(id uuid,workspace_id uuid,brand_name text,target_platform text)");
+                st.execute("CREATE TEMP TABLE company_sheet_sources(id uuid,workspace_id uuid,brand_name text,target_platform text,archived_at timestamptz,republish_root_id uuid)");
                 st.execute("CREATE TEMP TABLE social_accounts(id uuid,workspace_id uuid,external_account_id text)");
                 st.execute("CREATE TEMP TABLE company_sheet_brand_accounts(workspace_id uuid,brand_name text,external_account_id text,PRIMARY KEY(workspace_id,external_account_id,brand_name))");
                 UUID w=UUID.randomUUID(), otherW=UUID.randomUUID(), a=UUID.randomUUID(), b=UUID.randomUUID(),

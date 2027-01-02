@@ -45,7 +45,7 @@ public class HistoryTimeController {
         // Compatible with both V84 and SheetClock. Never touch planned times.
         var tabs=db.query("""
             SELECT s.spreadsheet_id,s.tab_gid FROM company_sheet_sources s
-            WHERE s.id=? AND s.workspace_id=? AND s.target_platform='THREADS'
+            WHERE s.id=? AND s.workspace_id=? AND s.archived_at IS NULL AND s.target_platform='THREADS'
               AND coalesce(to_jsonb(s)->>'use_sheet_time','false')='false'
               AND NOT EXISTS(SELECT 1 FROM company_sheet_draft_rows d WHERE d.source_id=s.id AND d.source_row_number=?)
               AND NOT EXISTS(SELECT 1 FROM company_sheet_dispatch_jobs m WHERE m.source_id=s.id AND m.source_row_number=?)

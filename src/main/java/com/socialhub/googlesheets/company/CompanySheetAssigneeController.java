@@ -49,6 +49,7 @@ public class CompanySheetAssigneeController {
             FROM company_sheet_assignees p
             LEFT JOIN company_sheet_assignee_bindings b
               ON b.workspace_id=p.workspace_id AND b.assignee_id=p.id
+              AND EXISTS(SELECT 1 FROM company_sheet_sources s WHERE s.id=b.source_id AND s.archived_at IS NULL)
             WHERE p.workspace_id=?
             ORDER BY lower(p.display_name), p.id, b.source_id
             """, rs -> {
@@ -104,7 +105,7 @@ public class CompanySheetAssigneeController {
             throw bad("Chọn người phụ trách hoặc xác nhận bỏ phân công.");
         return mutate(workspace, () -> {
             if (!Boolean.TRUE.equals(db.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM company_sheet_sources WHERE workspace_id=? AND id=?)
+                SELECT EXISTS(SELECT 1 FROM company_sheet_sources WHERE workspace_id=? AND id=? AND archived_at IS NULL)
                 """, Boolean.class, workspace, source)))
                 throw new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy Sheet trong workspace.");
             var current = db.query("""

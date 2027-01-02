@@ -20,6 +20,7 @@ final class CompanySheetPublishCooldown {
             WITH anchor AS (
                 SELECT
                     s.id,
+                    coalesce(s.republish_root_id,s.id) AS root_id,
                     s.workspace_id,
                     s.brand_name,
                     i.gap_minutes,
@@ -85,7 +86,7 @@ final class CompanySheetPublishCooldown {
             receipts AS (
                 SELECT
                     j.id AS job_id,
-                    s.id AS source_id,
+                    coalesce(s.republish_root_id,s.id) AS root_id,
                     receipt.published_at,
                     receipt.main_post
                 FROM windows a
@@ -93,7 +94,7 @@ final class CompanySheetPublishCooldown {
                     ON s.workspace_id = a.workspace_id
                    AND s.target_platform = 'THREADS'
                    AND (
-                        s.id = a.id
+                        coalesce(s.republish_root_id,s.id) = a.root_id
                         OR (
                             a.gap_minutes IS NOT NULL
                             AND s.brand_name = a.brand_name
@@ -148,7 +149,7 @@ final class CompanySheetPublishCooldown {
                     (
                         SELECT count(DISTINCT r.job_id)
                         FROM receipts r
-                        WHERE r.source_id = a.id
+                        WHERE r.root_id = a.root_id
                           AND r.main_post = true
                           AND r.published_at >= a.day_start
                           AND r.published_at < a.day_end

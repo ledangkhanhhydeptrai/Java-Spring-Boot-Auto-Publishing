@@ -14,9 +14,9 @@ class CompanySheetBrandIntervalTest {
         try(var c=DriverManager.getConnection(url,System.getenv("TEST_DB_USERNAME"),System.getenv("TEST_DB_PASSWORD"))){
             c.setAutoCommit(false);
             try(var st=c.createStatement()){
-                st.execute("CREATE TEMP TABLE company_sheet_sources(id uuid,workspace_id uuid,brand_name text,target_platform text)");
+                st.execute("CREATE TEMP TABLE company_sheet_sources(id uuid,workspace_id uuid,brand_name text,target_platform text,archived_at timestamptz,republish_root_id uuid)");
                 st.execute("CREATE TEMP TABLE company_sheet_brand_intervals(workspace_id uuid,brand_name text,gap_minutes int)");
-                st.execute("CREATE TEMP TABLE company_sheet_brand_publish_goals(source_id uuid,gap_seconds int)");
+                st.execute("CREATE TEMP TABLE company_sheet_brand_publish_goals(source_id uuid,gap_seconds int,start_time time,end_time time,daily_limit int)");
                 st.execute("CREATE TEMP TABLE company_sheet_dispatch_jobs(source_id uuid,source_row_number int,job_id uuid)");
                 st.execute("CREATE TEMP TABLE company_sheet_draft_rows(source_id uuid,source_row_number int,post_id uuid)");
                 st.execute("CREATE TEMP TABLE publishing_jobs(id uuid,post_id uuid,status text,published_at timestamptz)");
@@ -32,6 +32,12 @@ class CompanySheetBrandIntervalTest {
                 try(var ps=c.prepareStatement(CompanySheetPublishCooldown.NEXT_DUE_SQL)){
                     ps.setObject(1,a);
                     try(var rs=ps.executeQuery()){assertTrue(rs.next());assertNull(rs.getObject(1));}
+                    // Same physical Sheet in a new cycle still honors an old successful part.
+                    st.execute("UPDATE company_sheet_sources SET archived_at=now() WHERE id='"+b+"'");
+                    st.execute("UPDATE company_sheet_sources SET republish_root_id='"+b+"' WHERE id='"+a+"'");
+                    try(var rs=ps.executeQuery()){assertTrue(rs.next());assertNotNull(rs.getObject(1));}
+                    st.execute("UPDATE company_sheet_sources SET republish_root_id=NULL WHERE id='"+a+"'");
+                    st.execute("UPDATE company_sheet_sources SET archived_at=NULL WHERE id='"+b+"'");
                     st.execute("INSERT INTO company_sheet_brand_intervals VALUES ('"+w+"','Brand',1)");
                     try(var rs=ps.executeQuery()){assertTrue(rs.next());assertNotNull(rs.getObject(1));}
                     st.execute("UPDATE company_sheet_threads_parts SET published_at=now()-interval '2 minutes'");

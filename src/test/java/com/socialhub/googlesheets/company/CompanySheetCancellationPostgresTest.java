@@ -26,7 +26,7 @@ class CompanySheetCancellationPostgresTest {
             try {
                 var db = new JdbcTemplate(new SingleConnectionDataSource(c, true));
                 execute(c,
-                    "CREATE TEMP TABLE company_sheet_sources(id uuid, workspace_id uuid, target_platform text, brand_name text, tab_gid int, priority int, desired_enabled boolean, created_at timestamptz, facebook_group_id uuid) ON COMMIT DROP",
+                    "CREATE TEMP TABLE company_sheet_sources(id uuid, workspace_id uuid, target_platform text, brand_name text, tab_gid int, priority int, desired_enabled boolean, created_at timestamptz, facebook_group_id uuid,archived_at timestamptz,republish_root_id uuid) ON COMMIT DROP",
                     "CREATE TEMP TABLE company_sheet_draft_rows(source_id uuid, source_row_number int, post_id uuid, fingerprint text, hold_reason text) ON COMMIT DROP",
                     "CREATE TEMP TABLE company_sheet_discovery(source_id uuid, auto_enabled boolean,last_state text,lease_until timestamptz,next_row int,last_scan_at timestamptz) ON COMMIT DROP",
                     "CREATE TEMP TABLE company_sheet_dispatch_jobs(job_id uuid, source_id uuid, source_row_number int) ON COMMIT DROP",
