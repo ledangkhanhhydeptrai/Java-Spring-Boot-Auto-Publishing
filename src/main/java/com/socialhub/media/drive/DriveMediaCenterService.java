@@ -847,6 +847,85 @@ public class DriveMediaCenterService {
                 && ("drive_v2_"+DriveMediaPlan.sha256(original+"|threads-cloud-opt-v2")).equals(oldKey);
     }
 
+    /** Exact direct-video candidate, never a changed folder membership or a different media type. */
+    static boolean directVideoRevisionCandidate(String source,String type,String oldKey,DriveMediaPlan.Plan plan) {
+        if (!"VIDEO".equals(type) || oldKey==null || !oldKey.matches("drive_v2_[a-f0-9]{64}")
+                || !plan.ignored().isEmpty() || plan.assets().size()!=1) return false;
+        var a=plan.assets().getFirst();
+        var src=DriveMediaPlan.parse(source);
+        return src.id()!=null && src.id().equals(a.driveId()) && source.equals(a.sourceUrl())
+                && "VIDEO".equals(a.type()) && a.publicUrl()==null;
+    }
+
+    /** Only our historical Drive video receipt namespaces; never retrieve the old CDN URL. */
+    static boolean legacyVideoReceipt(String oldKey,String oldUrl) {
+        if(oldKey==null || !oldKey.matches("drive_v2_[a-f0-9]{64}") || !DriveMediaPlan.videoUrl(oldUrl))return false;
+        var path=java.net.URI.create(oldUrl).getRawPath();
+        var m=java.util.regex.Pattern.compile("/[^/]+/video/upload/("
+                +java.util.regex.Pattern.quote(ThreadsVideoProfile.TRANSFORMATION)+"/)?v[0-9]+/socialhub/videos/(threads_local_)?(drive_v2_[a-f0-9]{64})[.](mp4|mov)").matcher(path);
+        if(!m.matches())return false;
+        String embedded=m.group(3);
+        if(m.group(2)!=null)return m.group(1)==null && "mp4".equals(m.group(4)) && oldKey.equals(embedded);
+        return m.group(1)==null?oldKey.equals(embedded):
+                "mp4".equals(m.group(4)) && (oldKey.equals(embedded)||oldKey.equals(ThreadsVideoProfile.variantKey(embedded)));
+    }
+
+    /** A distinct recovery signal only after the authorized current direct video was resolved. */
+    public static final class LegacyVideoRevisionMismatch extends ApiException {
+        public LegacyVideoRevisionMismatch(){super(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");}
+    }
+
+    @Value("${app.media.drive-center.company-approved-video-revision-recovery:true}")
+    private boolean approvedVideoRevisionRecovery=true;
+
+    /** Invoked only by the unclaimed Company Threads draft path after verifying the current
+     * approved row and existing binding. Never called for jobs, images, or arbitrary folders. */
+    public ManagedMediaReceipt prepareApprovedCurrentSelfHostedVideo(UUID workspace,String source,String oldKey,String oldUrl) {
+        authorize(workspace);
+        if(!approvedVideoRevisionRecovery || !selfHostedThreadsWritesEnabled() || !legacyVideoReceipt(oldKey,oldUrl)
+                || !Objects.equals(mappingStore().find(workspace,oldKey),oldUrl))
+            throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+        var slot=admit(workspace,true,companyShared(true));
+        try(slot;var lease=MaintenanceGate.tryEnter()){
+            if(lease==null)throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"WAIT_MEDIA");
+            var plan=scopedPlan(workspace,new Cells(source,null),companyLimits("THREADS"));
+            if(!directVideoRevisionCandidate(source,"VIDEO",oldKey,plan))
+                throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+            var asset=plan.assets().getFirst();
+            // Re-check the current revision even on a cached mapping; never force an overwrite.
+            String key=mediaKey(workspace,asset,true);
+            var item=toItem(workspace,asset,true,true);
+            verifyAssetGrant(workspace,asset);
+            client(workspace).verifyRevision(asset);
+            if(!validSelfHostedReceipt(workspace,key,"VIDEO",item.publicUrl()))
+                throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+            log.info("[DRIVE CENTER] Approved direct video current revision prepared provider=SELF_HOSTED reused={}",
+                    "REUSED_CACHE".equals(item.status()));
+            return new ManagedMediaReceipt(key,item.publicUrl());
+        }
+    }
+
+    /** Re-resolve the same authorized Drive file after slow preparation and before binding the draft. */
+    public void verifyApprovedCurrentSelfHostedVideo(UUID workspace,String source,String oldKey,String newKey,String url) {
+        authorize(workspace);
+        if(!approvedVideoRevisionRecovery || !selfHostedThreadsWritesEnabled())
+            throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+        var slot=admit(workspace,true,companyShared(true));
+        try(slot;var lease=MaintenanceGate.tryEnter()){
+            if(lease==null)throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"WAIT_MEDIA");
+            var plan=scopedPlan(workspace,new Cells(source,null),companyLimits("THREADS"));
+            if(!directVideoRevisionCandidate(source,"VIDEO",oldKey,plan))
+                throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+            var asset=plan.assets().getFirst();
+            verifyAssetGrant(workspace,asset);
+            client(workspace).verifyRevision(asset);
+            if(!Objects.equals(newKey,mediaKey(workspace,asset,true))
+                    || !Objects.equals(url,mappingStore().find(workspace,newKey))
+                    || !validSelfHostedReceipt(workspace,newKey,"VIDEO",url))
+                throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+        }
+    }
+
     /** Prepare one exact legacy asset, using the same admission, resource limits,
      * revision/grant checks and verified persistent mapping as new imports. */
     public ManagedMediaReceipt prepareExistingSelfHostedMedia(UUID workspace,String source,String oldKey,String type){
@@ -859,8 +938,11 @@ public class DriveMediaCenterService {
             if(lease==null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"WAIT_MEDIA");
             var plan=scopedPlan(workspace,new Cells(source,null),companyLimits("THREADS"));
             var choices=plan.assets().stream().filter(a->matchesLegacyMediaKey(workspace,a,normalized,oldKey)).toList();
-            if(!plan.ignored().isEmpty() || choices.size()!=1)
+            if(!plan.ignored().isEmpty() || choices.size()!=1) {
+                if(choices.isEmpty() && directVideoRevisionCandidate(source,type,oldKey,plan))
+                    throw new LegacyVideoRevisionMismatch();
                 throw new ApiException(HttpStatus.CONFLICT,"MEDIA_MAPPING_CHANGED");
+            }
             var asset=choices.getFirst();
             String key=mediaKey(workspace,asset,true);
             var item=toItem(workspace,asset,true,true);

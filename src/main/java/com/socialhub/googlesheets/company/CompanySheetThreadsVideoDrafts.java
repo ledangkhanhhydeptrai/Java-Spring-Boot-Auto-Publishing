@@ -26,8 +26,10 @@ final class CompanySheetThreadsVideoDrafts {
 
     record Media(UUID id, String type, String url, String source, UUID bindingWorkspace,
                  String bindingSource, String bindingType, String key, String mappedUrl) {}
-    record Change(Media old, String key, String url, boolean local, boolean managed) {}
-    record Plan(List<Media> before, List<Change> changes) {}
+    record Change(Media old, String key, String url, boolean local, boolean managed, boolean revisionRecovery) {}
+    record Plan(List<Media> before, List<Change> changes, boolean recoveryVerified) {
+        boolean revisionRecovery(){return changes.stream().anyMatch(Change::revisionRecovery);}
+    }
 
     private List<Media> media(UUID post, boolean lock) {
         return db.query("""
@@ -63,28 +65,44 @@ final class CompanySheetThreadsVideoDrafts {
                 throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
             if(migrate){
                 if(drive.validSelfHostedReceipt(draft.workspace(),m.key(),m.type(),m.url())) continue;
-                var prepared=drive.prepareExistingSelfHostedMedia(draft.workspace(),m.source(),m.key(),m.type());
-                changes.add(new Change(m,prepared.key(),prepared.url(),false,true));
+                try {
+                    var prepared=drive.prepareExistingSelfHostedMedia(draft.workspace(),m.source(),m.key(),m.type());
+                    changes.add(new Change(m,prepared.key(),prepared.url(),false,true,false));
+                } catch(com.socialhub.media.drive.DriveMediaCenterService.LegacyVideoRevisionMismatch mismatch) {
+                    if(!"VIDEO".equals(m.type()))throw mismatch;
+                    org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                            "Company Sheet approved video revision recovery source={} row={}",draft.source(),draft.number());
+                    var prepared=drive.prepareApprovedCurrentSelfHostedVideo(draft.workspace(),m.source(),m.key(),m.url());
+                    changes.add(new Change(m,prepared.key(),prepared.url(),false,true,true));
+                }
                 continue;
             }
             if(drive.localThreadsVideoEnabled()){
                 if(drive.validLocalVideoReceipt(draft.workspace(),m.key(),m.url())) continue;
                 var prepared=drive.prepareExistingLocalVideo(draft.workspace(),m.source(),m.key());
-                changes.add(new Change(m,prepared.key(),prepared.url(),true,false));
+                changes.add(new Change(m,prepared.key(),prepared.url(),true,false,false));
                 continue;
             }
             // Also validate a previously operator-normalized URL; no second transform/key is needed.
             String ready=normalizer.ready(m.key(),m.url());
             if (ready.equals(m.url())) continue;
             if (normalizer.normalized(m.key(),m.url())) throw CompanySheetDispatchGuard.conflict("VIDEO_MAPPING_INVALID");
-            changes.add(new Change(m,ThreadsVideoProfile.variantKey(m.key()),ready,false,false));
+            changes.add(new Change(m,ThreadsVideoProfile.variantKey(m.key()),ready,false,false,false));
         }
-        return new Plan(List.copyOf(before),List.copyOf(changes));
+        return new Plan(List.copyOf(before),List.copyOf(changes),false);
+    }
+
+    Plan verifyRecoveredRevisions(CompanySheetDispatchGuard.Row draft,Plan plan) {
+        for(var c:plan.changes())if(c.revisionRecovery())
+            drive.verifyApprovedCurrentSelfHostedVideo(draft.workspace(),c.old().source(),c.old().key(),c.key(),c.url());
+        return new Plan(plan.before(),plan.changes(),true);
     }
 
     /** Caller holds the existing authorized source + unclaimed DRAFT post locks and transaction.
      * Revalidate all media and exact old receipts before changing anything. */
     String apply(CompanySheetDispatchGuard.Row draft, Plan plan) {
+        if (plan.revisionRecovery() && !plan.recoveryVerified())
+            throw CompanySheetDispatchGuard.conflict("MEDIA_MAPPING_CHANGED");
         if (!"THREADS".equals(draft.platform()) || !media(draft.post(),true).equals(plan.before()))
             throw CompanySheetDispatchGuard.conflict("MEDIA_CHANGED");
         for (var c:plan.changes()) {

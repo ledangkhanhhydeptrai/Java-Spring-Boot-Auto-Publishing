@@ -509,7 +509,16 @@ public class CompanySheetDispatchService implements DisposableBean {
                     && !publisher.companyLongTextPermission(s.workspace(),a)){
                     state(s,"THREADS_REPLY_PERMISSION_REQUIRED",120);return;
                 }
-                var videoPlan=threads?videoDrafts.prepare(draft,media):null;
+                var preparedPlan=threads?videoDrafts.prepare(draft,media):null;
+                if(threads && preparedPlan.revisionRecovery()){
+                    // Current approval, fingerprint, content, target and media bindings must still
+                    // match the original verified draft; never create a job from a stale approval.
+                    if(!guard.draft(s.source(),work.row(),false).equals(draft)
+                            || !guard.verifyDraftSourceTarget(draft).equals(Optional.of(verified)))
+                        throw CompanySheetDispatchGuard.conflict("SOURCE_CHANGED_OR_INVALID");
+                }
+                var videoPlan=threads && preparedPlan.revisionRecovery()
+                        ?videoDrafts.verifyRecoveredRevisions(draft,preparedPlan):preparedPlan;
                 // Check the live upper rows after potentially slow media preparation,
                 // just before binding a new job. Exact source checks at claim remain.
                 if(threads && waitForEarlierApproval(s,work.row(),previouslyBound)) return;
@@ -545,7 +554,8 @@ public class CompanySheetDispatchService implements DisposableBean {
                 return;
             }
             String code=CompanySheetDiagnostics.dispatchFailure(e);
-            if ("CHECK_REQUIRED".equals(code) || "WAIT_MEDIA_BUSY".equals(code) || "CHECK_HTTP_429".equals(code))
+            if ("CHECK_REQUIRED".equals(code) || "WAIT_MEDIA_BUSY".equals(code) || "CHECK_HTTP_429".equals(code)
+                    || "MEDIA_MAPPING_CHANGED".equals(code))
                 LoggerFactory.getLogger(getClass()).warn("Company dispatch source {}: http={} type={} state={}",
                         s.source(),e.status.value(),e.getClass().getSimpleName(),code);
             if("WAIT_BRAND_COOLDOWN".equals(code) && waitForBrandCooldown(s)) return;

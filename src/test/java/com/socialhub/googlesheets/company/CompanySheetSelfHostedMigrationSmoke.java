@@ -24,8 +24,8 @@ public final class CompanySheetSelfHostedMigrationSmoke {
         return String.join("\n",rows.stream().map(m->m.id()+":"+m.type()+":"+m.url()).toList());
     }
     private static final class Drive extends DriveMediaCenterService {
-        boolean enabled=true,valid=true,fail=false;
-        int prepared,localChecks;
+        boolean enabled=true,valid=true,fail=false,stale=false,recheckFails=false;
+        int prepared,localChecks,recovered,rechecked;
         Drive(){super(null,null,null,null,null,null,null);}
         @Override public boolean selfHostedThreadsWritesEnabled(){return enabled;}
         @Override public boolean localThreadsVideoEnabled(){return true;}
@@ -34,7 +34,18 @@ public final class CompanySheetSelfHostedMigrationSmoke {
         @Override public ManagedMediaReceipt prepareExistingSelfHostedMedia(UUID w,String src,String k,String type){
             check(W.equals(w),"tenant");check(src.startsWith("https://drive.google.com/"),"no CDN fetch");
             if(fail)throw new MediaUploadPending();
+            if(stale)throw new LegacyVideoRevisionMismatch();
             prepared++;return new ManagedMediaReceipt(next(k),ref(next(k)));
+        }
+        @Override public ManagedMediaReceipt prepareApprovedCurrentSelfHostedVideo(UUID w,String src,String k,String oldUrl){
+            check(W.equals(w) && src.startsWith("https://drive.google.com/"),"recovery scope");
+            check(oldUrl.startsWith("https://res.cloudinary.com/"),"old receipt only");
+            recovered++;return new ManagedMediaReceipt(next(k),ref(next(k)));
+        }
+        @Override public void verifyApprovedCurrentSelfHostedVideo(UUID w,String src,String oldKey,String newKey,String url){
+            check(W.equals(w) && next(oldKey).equals(newKey) && ref(newKey).equals(url),"exact recovered receipt");
+            if(recheckFails)throw new LegacyVideoRevisionMismatch();
+            rechecked++;
         }
     }
     /** Fake DB boundary; mutation simulation only. Production transaction/lock is existing dispatcher. */
@@ -94,6 +105,25 @@ public final class CompanySheetSelfHostedMigrationSmoke {
         db.rows=new ArrayList<>(List.of(foreign));rejects(()->svc.prepare(D,snapshot(db.rows)));check(drive.prepared==2,"foreign binding rejected");
         db.rows=new ArrayList<>(List.of(image,video));drive.enabled=false;
         check(svc.prepare(D,snapshot(db.rows)).changes().isEmpty() && drive.localChecks==1,"disabled legacy behavior");
+        drive.enabled=true;drive.stale=true;db.rows=new ArrayList<>(List.of(video));
+        int beforeWrites=db.writes;
+        var recovered=svc.prepare(D,snapshot(db.rows));
+        check(recovered.revisionRecovery() && drive.recovered==1 && db.writes==beforeWrites,"recover only exact unclaimed video");
+        rejects(()->svc.apply(D,recovered));check(db.writes==beforeWrites,"no unverified recovery");
+        drive.recheckFails=true;rejects(()->svc.verifyRecoveredRevisions(D,recovered));
+        check(db.writes==beforeWrites,"revision changed again no writes");
+        drive.recheckFails=false;
+        var confirmed=svc.verifyRecoveredRevisions(D,recovered);
+        check(confirmed.recoveryVerified() && drive.rechecked==1,"revision revalidated");
+        svc.apply(D,confirmed);
+        check(db.rows.getFirst().id().equals(video.id()) && db.rows.getFirst().source().equals(video.source())
+                && db.writes==beforeWrites+3,"same media ID/link; exactly one receipt swap");
+        db.rows=new ArrayList<>(List.of(image));
+        rejects(()->svc.prepare(D,snapshot(db.rows)));
+        check(drive.recovered==1,"no image recovery");
+        drive.stale=false;drive.fail=true;db.rows=new ArrayList<>(List.of(video));
+        rejects(()->svc.prepare(D,snapshot(db.rows)));
+        check(drive.recovered==1,"no generic failure recovery");
         check(CompanySheetStateLabels.label("VIDEO_DURATION_EXCEEDED").contains("không tự cắt"),"explicit hold label");
         System.out.println("SELF-HOSTED DRAFT MIGRATION: "+checks+" checks PASS");
     }
