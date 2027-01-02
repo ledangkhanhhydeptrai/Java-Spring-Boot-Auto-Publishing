@@ -38,6 +38,8 @@ final class CompanySheetStateLabels {
             case "WORKER_DISABLED" -> "Bộ xử lý tự động chưa bật";
             case "THREADS_REPLY_PERMISSION_REQUIRED" -> "Bài dài cần quyền phản hồi Threads — chưa gửi bài chính";
             case "AUTH_REQUIRED" -> "Cần cấp quyền lại";
+            case "WAIT_MEDIA_BUSY" -> "Bộ xử lý media đang bận — tự thử lại";
+            case "CHECK_HTTP_429" -> "Yêu cầu bị giới hạn (HTTP 429) — chưa xác định dịch vụ";
             case "CHECK_REQUIRED" -> "Cần kiểm tra";
             case "REVIEW_DUPLICATE_CONTENT" -> "Nội dung trùng — cần đối soát";
             case "REVIEW_ACCOUNT_DELETED_PENDING" -> "Bài chưa đăng bị giữ — tài khoản đã xóa";

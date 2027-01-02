@@ -82,6 +82,7 @@ public final class CompanyThreadsLocalVideoBudgetSmoke {
             context.getEnvironment().getPropertySources().remove("systemEnvironment");
             context.getEnvironment().getPropertySources().remove("systemProperties");
             context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("video-budget-test",properties));
+            // V114.13+ requires this bean even when the provider is disabled.
             context.register(com.socialhub.media.selfhost.SelfHostedMedia.class);
             context.registerBean(DriveMediaCenterService.class,()->new DriveMediaCenterService(null,null,null,null,null,null,null));
             try{context.refresh();}
@@ -113,6 +114,12 @@ public final class CompanyThreadsLocalVideoBudgetSmoke {
         check(CompanyThreadsLocalVideo.encodeTimeout(360).equals(Duration.ofSeconds(360)),"unchanged max seconds");
         var service=new DriveMediaCenterService(null,null,null,null,null,null,null);
         service.localVideoEncodeTimeoutSeconds(120);
+        service.archivedVideoEncodeTimeoutSeconds(600);
+        service.archivedVideoEncodeTimeoutSeconds(360);
+        for(int invalid:new int[]{0,59,601,Integer.MAX_VALUE}){
+            try{service.archivedVideoEncodeTimeoutSeconds(invalid);throw new AssertionError("invalid archived budget accepted");}
+            catch(IllegalArgumentException ex){checks++;}
+        }
         for(int invalid:new int[]{-1,0,59,361,Integer.MAX_VALUE}){
             try{service.localVideoEncodeTimeoutSeconds(invalid);throw new AssertionError("invalid budget accepted");}
             catch(IllegalArgumentException ex){checks++;}

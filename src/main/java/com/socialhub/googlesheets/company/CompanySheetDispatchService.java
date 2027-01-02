@@ -538,9 +538,10 @@ public class CompanySheetDispatchService implements DisposableBean {
                 state(s,CompanySheetDiscoveryRules.ORDER_DURATION,CompanySheetDiscoveryRules.DURATION_RECHECK_SECONDS);
                 return;
             }
-            String message=e.getMessage();
-            String code=message!=null && message.matches("[A-Z_]{1,45}")?message:"CHECK_REQUIRED";
-            if(e.status==HttpStatus.FORBIDDEN||e.status==HttpStatus.UNAUTHORIZED)code="AUTH_REQUIRED";
+            String code=CompanySheetDiagnostics.dispatchFailure(e);
+            if ("CHECK_REQUIRED".equals(code) || "WAIT_MEDIA_BUSY".equals(code) || "CHECK_HTTP_429".equals(code))
+                LoggerFactory.getLogger(getClass()).warn("Company dispatch source {}: http={} type={} state={}",
+                        s.source(),e.status.value(),e.getClass().getSimpleName(),code);
             if("WAIT_BRAND_COOLDOWN".equals(code) && waitForBrandCooldown(s)) return;
             // Pre-claim guard failures do not consume a publishing attempt.
             // Defer the same source head; no skip or approval override.

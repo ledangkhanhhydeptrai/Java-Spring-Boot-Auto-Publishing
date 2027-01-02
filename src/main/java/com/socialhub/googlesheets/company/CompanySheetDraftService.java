@@ -549,11 +549,18 @@ public class CompanySheetDraftService {
     }
 
     CompanySheetMediaBatch prepareMediaBatch(UUID w, UUID source, UUID claim, List<CompanySheetRows.Row> rows, boolean incremental, String platform) {
-        return prepareMediaBatch(w,source,rows,incremental,platform,()->requireAutomaticClaim(w,source,claim));
+        return prepareMediaBatch(w,source,rows,incremental,platform,()->requireAutomaticClaim(w,source,claim),()->{
+            // The longer cached encode can take 10 minutes. Do not enter
+            // a video conversion late in a 20-minute automatic claim.
+            if(incremental && "THREADS".equals(platform) && !Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM company_sheet_discovery
+                    WHERE source_id=? AND lease_token=? AND lease_until>now()+interval '12 minutes')
+                    """,Boolean.class,source,claim))) throw new MediaPreparationPending();
+        });
     }
 
     private CompanySheetMediaBatch prepareMediaBatch(UUID w, UUID source, List<CompanySheetRows.Row> rows,
-                                                     boolean incremental, String platform, Runnable authorize) {
+                                                     boolean incremental, String platform, Runnable authorize, Runnable beforeVideoConversion) {
         int uploaded = 0;
         long started = System.nanoTime();
         Set<String> checked = new HashSet<>();
@@ -581,6 +588,7 @@ public class CompanySheetDraftService {
                             throw new MediaPreparationPending();
                         }
                         authorize.run();
+                        if ("VIDEO".equals(media.expectedType())) beforeVideoConversion.run();
                         stage = "CONVERT";
                         // Count attempts, not only successes, against the existing upload budget.
                         uploaded++;
@@ -715,7 +723,7 @@ public class CompanySheetDraftService {
             requireRefreshUnique(old,row);
             var before=refreshMediaSnapshot(old.post(),false);
             // Reuse the same verified, bounded preparation path as discovery.
-            var batch=prepareMediaBatch(old.workspace(),old.source(),List.of(row),true,"THREADS",authorize);
+            var batch=prepareMediaBatch(old.workspace(),old.source(),List.of(row),true,"THREADS",authorize,()->{});
             if (!batch.readyRows().contains(row.rowNumber())) return false;
             authorize.run();
             List<com.socialhub.media.drive.DriveThreadsImportRules.Asset> assets=List.of();

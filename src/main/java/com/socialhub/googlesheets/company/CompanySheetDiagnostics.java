@@ -4,6 +4,17 @@ package com.socialhub.googlesheets.company;
 final class CompanySheetDiagnostics {
     private CompanySheetDiagnostics() {}
 
+    static String dispatchFailure(com.socialhub.common.ApiException e) {
+        if(e.status==org.springframework.http.HttpStatus.FORBIDDEN || e.status==org.springframework.http.HttpStatus.UNAUTHORIZED)
+            return "AUTH_REQUIRED";
+        if(e instanceof com.socialhub.media.drive.DriveMediaCenterService.MediaAdmissionBusy)
+            return "WAIT_MEDIA_BUSY";
+        String message=e.getMessage();
+        if(message!=null && message.matches("[A-Z_]{1,45}")) return message;
+        // Unknown 429 is not proof of Sheets quota or local contention.
+        return e.status==org.springframework.http.HttpStatus.TOO_MANY_REQUESTS?"CHECK_HTTP_429":"CHECK_REQUIRED";
+    }
+
     static String headerCode(String message) {
         if (message == null) return null;
         // CompanySheetRows.validateHeader emits a fixed prefix and the expected header.
@@ -38,6 +49,7 @@ final class CompanySheetDiagnostics {
             if ("PREVIEW_BAD_REQUEST".equals(discoveryState)) return "WAIT_PREVIEW_BAD_REQUEST";
             return "WAIT_DISCOVERY_ERROR";
         }
+        if ("WAIT_MEDIA_BUSY".equals(discoveryState)) return discoveryState;
         if (scanLimit) return "WAIT_SCAN_LIMIT";
         return "WAIT_SCAN";
     }

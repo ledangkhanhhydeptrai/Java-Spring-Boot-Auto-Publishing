@@ -74,6 +74,10 @@ public class DriveMediaCenterService {
         }
         public Reason reason(){return reason;}
     }
+    /** Local contention only; never classify an upstream HTTP 429 as this. */
+    public static final class MediaAdmissionBusy extends ApiException {
+        public MediaAdmissionBusy(String message) { super(HttpStatus.TOO_MANY_REQUESTS,message); }
+    }
     private com.socialhub.media.selfhost.SelfHostedMedia selfHosted;
     @org.springframework.beans.factory.annotation.Autowired
     void selfHosted(com.socialhub.media.selfhost.SelfHostedMedia media){this.selfHosted=media;}
@@ -93,7 +97,7 @@ public class DriveMediaCenterService {
     private final DriveMediaAdmission admission=new DriveMediaAdmission(3,2);
     private DriveMediaAdmission.Lease admit(UUID workspace,boolean upload) {
         var slot=admission.tryEnter(workspace,upload);
-        if(slot==null) throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,"Drive media center busy; retry later");
+        if(slot==null) throw new MediaAdmissionBusy("Drive media center busy; retry later");
         return slot;
     }
     // Cache process-local only. Stable Cloudinary public_id + overwrite=false protects retries across restarts.
@@ -116,6 +120,13 @@ public class DriveMediaCenterService {
     void localVideoEncodeTimeoutSeconds(int seconds){
         CompanyThreadsLocalVideo.encodeTimeout(seconds); // reject invalid configuration at startup
         localVideoEncodeTimeoutSeconds=seconds;
+    }
+    private int archivedVideoEncodeTimeoutSeconds=CompanyThreadsLocalVideo.MAX_ARCHIVED_ENCODE_TIMEOUT_SECONDS;
+    @Value("${app.media.drive-center.threads-archived-video-encode-timeout-seconds:600}")
+    void archivedVideoEncodeTimeoutSeconds(int seconds){
+        if(seconds<60 || seconds>CompanyThreadsLocalVideo.MAX_ARCHIVED_ENCODE_TIMEOUT_SECONDS)
+            throw new IllegalArgumentException("Archived video encode timeout must be 60..600 seconds");
+        archivedVideoEncodeTimeoutSeconds=seconds;
     }
     @Value("${app.facebook.graph-version:v23.0}") private String facebookGraphVersion;
     private DriveMediaPlan.Limits companyLimits(String platform) {
@@ -602,7 +613,7 @@ public class DriveMediaCenterService {
     // additional JVM-wide slot to bound scratch disk, heap and bandwidth.
     private final java.util.concurrent.Semaphore largeVideoSlot=new java.util.concurrent.Semaphore(1);
     private String uploadLargeVideo(UUID workspace, DriveMediaPlan.Asset asset, String key) {
-        if(!largeVideoSlot.tryAcquire()) throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,"Large video transfer busy; retry later");
+        if(!largeVideoSlot.tryAcquire()) throw new MediaAdmissionBusy("Large video transfer busy; retry later");
         java.nio.file.Path temp=null;
         try {
             var root=java.nio.file.Path.of(System.getProperty("java.io.tmpdir"));
@@ -684,6 +695,8 @@ public class DriveMediaCenterService {
                 selfHosted.requireOriginalVideoSpace(root,input==null?asset.size():0,CompanyThreadsLocalVideo.MAX_OUTPUT);
             }else if(java.nio.file.Files.getFileStore(root).getUsableSpace()<asset.size()+CompanyThreadsLocalVideo.MAX_OUTPUT+2L*1024*1024*1024)
                 throw new ThreadsVideoNormalizer.Pending();
+            // Only a pre-existing verified original may use the extended encode budget.
+            boolean cachedOriginal=archive && input!=null;
             dir=java.nio.file.Files.createTempDirectory(root,"socialhub-local-video-");
             prepared=dir.resolve("prepared.mp4");
             if(input==null){
@@ -713,9 +726,15 @@ public class DriveMediaCenterService {
             }
             boolean copy;
             long prepareStarted=System.nanoTime();
-            try {copy=CompanyThreadsLocalVideo.prepare(input,prepared,localVideoEncodeTimeoutSeconds,failure->
+            try {
+                java.util.function.Consumer<CompanyThreadsLocalVideo.VerificationFailure> fallback=failure->
                     log.info("[DRIVE CENTER] Threads local video remux fallback reason={} metrics={} verification={}",
-                            failure.code,failure.metrics,failure.details));}
+                            failure.code,failure.metrics,failure.details);
+                copy=cachedOriginal?CompanyThreadsLocalVideo.prepareArchived(input,prepared,localVideoEncodeTimeoutSeconds,
+                        archivedVideoEncodeTimeoutSeconds,fallback,seconds->log.info(
+                                "[DRIVE CENTER] Threads archived video budget seconds={} inputBytes={}",seconds,asset.size()))
+                        :CompanyThreadsLocalVideo.prepare(input,prepared,localVideoEncodeTimeoutSeconds,fallback);
+            }
             catch(CompanyThreadsLocalVideo.Rejected ex){
                 synchronized(rejectedVideos){rejectedVideos.put(rejectionKey,new VideoInputRejection(ex.reason,ex.durationMs));}
                 if(ex.reason==CompanyThreadsLocalVideo.Reason.VIDEO_DURATION_EXCEEDED)

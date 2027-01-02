@@ -32,12 +32,16 @@ public final class CompanySheetLocalVideoDeferralSmoke {
         @Override public UUID userId(){return ACTOR;}
     }
     private static final class Db extends JdbcTemplate {
-        boolean allowed=true;
+        boolean allowed=true, enoughLease=true;
         String lastUpdate;
         @Override public <T> T queryForObject(String sql,Class<T> type,Object... args) {
             if(sql.contains("d.next_row<?")) {
                 check(Arrays.equals(args,new Object[]{SOURCE,WORKSPACE,ACTOR,4}),"wrong ordered scope");
                 return type.cast(false); // no durable exact-row target yet
+            }
+            if(sql.contains("interval '12 minutes'")){
+                check(Arrays.equals(args,new Object[]{SOURCE,CLAIM}),"remaining lease scope");
+                return type.cast(enoughLease);
             }
             check(sql.contains("d.lease_token=?") && sql.contains("d.lease_until>now()"),"claim guard missing");
             check(Arrays.equals(args,new Object[]{WORKSPACE,SOURCE,ACTOR,CLAIM}),"wrong claim");
@@ -166,6 +170,13 @@ public final class CompanySheetLocalVideoDeferralSmoke {
             throw new AssertionError("revoked lease accepted");}
         catch(ApiException expected){check(media.restore.isEmpty(),"provider touched after revoked claim");}
         db.allowed=true;
+        db.enoughLease=false;media.convert.clear();
+        try{drafts.prepareMediaBatch(WORKSPACE,SOURCE,CLAIM,List.of(row(34,video())),true);
+            throw new AssertionError("late video conversion allowed");}
+        catch(CompanySheetDraftService.MediaPreparationPending expected){
+            check(media.convert.isEmpty(),"no conversion when lease too short");
+        }
+        db.enoughLease=true;
 
         var builder=new CompanySheetMediaBatch.Builder(List.of(34,35,36));
         builder.deferLocalVideo(34);builder.ready(35);

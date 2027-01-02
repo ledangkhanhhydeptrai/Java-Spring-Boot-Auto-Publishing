@@ -19,6 +19,7 @@ final class CompanyThreadsLocalVideo {
     // Storage provider and byte budget are independent of this platform limit.
     static final int MAX_SECONDS = 300;
     static final int MAX_ENCODE_TIMEOUT_SECONDS = 360;
+    static final int MAX_ARCHIVED_ENCODE_TIMEOUT_SECONDS = 600;
     static final String ENCODE_PRESET = "veryfast";
     private static final String EXPECTED_PIXEL_FORMAT = "yuv420p";
     private static final long MAX_PIXELS = 9_000_000L;
@@ -221,6 +222,17 @@ final class CompanyThreadsLocalVideo {
         return Duration.ofSeconds(seconds);
     }
 
+    // Longer local retries are allowed only for an already verified private original.
+    // The configured ceiling is independent of duration and output byte limits.
+    static int archivedEncodeBudget(Info input, int normal, int ceiling) {
+        encodeTimeout(normal);
+        if (ceiling < 60 || ceiling > MAX_ARCHIVED_ENCODE_TIMEOUT_SECONDS)
+            throw new IllegalArgumentException("Archived video encode timeout must be 60..600 seconds");
+        double workload = input.duration() * Math.max(1.0, (double) input.width() * input.height() / 2_073_600)
+                * Math.max(1.0, input.fps() / 30.0);
+        return Math.max(normal, Math.min(ceiling, (int)Math.ceil(workload * 2.5)));
+    }
+
     static boolean prepare(Path input,Path output) throws IOException {
         return prepare(input,output,MAX_ENCODE_TIMEOUT_SECONDS);
     }
@@ -237,6 +249,18 @@ final class CompanyThreadsLocalVideo {
      */
     static boolean prepare(Path input,Path output,int timeoutSeconds,
                            Consumer<VerificationFailure> onFallback) throws IOException {
+        return prepareInternal(input,output,timeoutSeconds,timeoutSeconds,onFallback,seconds->{});
+    }
+
+    static boolean prepareArchived(Path input,Path output,int timeoutSeconds,int archivedCeiling,
+                                   Consumer<VerificationFailure> onFallback,Consumer<Integer> onBudget) throws IOException {
+        if(archivedCeiling<60 || archivedCeiling>MAX_ARCHIVED_ENCODE_TIMEOUT_SECONDS)
+            throw new IllegalArgumentException("Archived video encode timeout must be 60..600 seconds");
+        return prepareInternal(input,output,timeoutSeconds,archivedCeiling,onFallback,onBudget);
+    }
+
+    private static boolean prepareInternal(Path input,Path output,int timeoutSeconds,int archivedCeiling,
+                                           Consumer<VerificationFailure> onFallback,Consumer<Integer> onBudget) throws IOException {
         Duration timeout=encodeTimeout(timeoutSeconds);
         long start=System.nanoTime();
         Info original;
@@ -244,6 +268,10 @@ final class CompanyThreadsLocalVideo {
         try {
             original=inspect(input,requireRemaining(timeout,start));
             copy=canCopy(original,Files.size(input));
+            // Keep the normal remux deadline. No additional deadline after fallback.
+            if(!copy && archivedCeiling>timeoutSeconds)
+                timeout=Duration.ofSeconds(archivedEncodeBudget(original,timeoutSeconds,archivedCeiling));
+            onBudget.accept(Math.toIntExact(timeout.toSeconds()));
         } catch(Rejected ex) {
             throw ex;
         } catch(IOException ex) {

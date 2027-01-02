@@ -351,6 +351,13 @@ public class CompanySheetDiscoveryService implements DisposableBean {
                     """,delay,c.workspace(),c.source());
             });
             LoggerFactory.getLogger(getClass()).info("Company Sheet read deferred source={} row={} state={} retrySeconds={}",c.source(),c.row(),state,delay);
+        } catch(com.socialhub.media.drive.DriveMediaCenterService.MediaAdmissionBusy busy) {
+            db.update("""
+                    UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,
+                      next_due_at=now()+interval '60 seconds',last_state=?,updated_at=now()
+                    WHERE source_id=? AND lease_token=? AND auto_enabled=true
+                    """,ordered?CompanySheetDiscoveryRules.ORDER_HEAD:"WAIT_MEDIA_BUSY",c.source(),c.token());
+            LoggerFactory.getLogger(getClass()).info("Company Sheet local media admission deferred source={} row={} retrySeconds=60",c.source(),c.row());
         } catch(CompanySheetDraftService.MediaPreparationPending pending) {
             db.update("""
                     UPDATE company_sheet_discovery SET lease_token=NULL,lease_until=NULL,
