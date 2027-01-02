@@ -20,6 +20,16 @@ final class CompanyThreadsImageOptimizer {
     }
     private CompanyThreadsImageOptimizer() {}
     static boolean supports(String mime) { return "image/jpeg".equals(mime) || "image/png".equals(mime); }
+    /** Called only after DriveMediaPlan.validateBytes (including MD5, size and
+     * bounded decode for mismatch). This changes decoder input, NOT asset metadata. */
+    static String verifiedStillMime(byte[] bytes,String declared) throws IOException {
+        if(!supports(declared) || bytes.length>CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX)
+            throw new Rejected(Rejection.UNSUPPORTED_INPUT);
+        String actual=DriveMediaPlan.jpegOrPngSignature(bytes);
+        if(actual==null)throw new Rejected(Rejection.MIME_MISMATCH);
+        return actual;
+    }
+
     static byte[] optimize(byte[] bytes,String mime) throws IOException {
         if (!supports(mime) || bytes.length > CompanyMediaSizePolicy.THREADS_IMAGE_INPUT_MAX) throw new IOException("Unsupported optimization input");
         if (bytes.length <= CompanyMediaSizePolicy.THREADS_IMAGE_MAX) return bytes;

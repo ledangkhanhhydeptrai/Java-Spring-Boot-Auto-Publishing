@@ -211,10 +211,10 @@ public final class DriveMediaPlan {
     // Only reconcile JPEG/PNG within the same image upload route. Metadata remains
     // authoritative for revision, size policy and mapping keys; never rewrite it.
     private static boolean jpegOrPng(String declared, byte[] b) {
-        boolean jpeg=b.length>=3 && (b[0]&255)==255 && (b[1]&255)==216 && (b[2]&255)==255;
-        boolean png=b.length>=8 && Arrays.equals(Arrays.copyOf(b,8),new byte[]{(byte)137,80,78,71,13,10,26,10});
-        if ("image/jpeg".equals(declared) ? jpeg : png) return true;
-        if (!jpeg && !png) return false;
+        String actual=jpegOrPngSignature(b);
+        if(actual==null)return false;
+        if(actual.equals(declared))return true;
+        boolean jpeg="image/jpeg".equals(actual);
         // For a mismatched declaration require a bounded successful decode.
         try (var input=new javax.imageio.stream.MemoryCacheImageInputStream(new java.io.ByteArrayInputStream(b))) {
             var readers=javax.imageio.ImageIO.getImageReaders(input);
@@ -232,6 +232,16 @@ public final class DriveMediaPlan {
                 return true;
             } finally { reader.dispose(); }
         } catch (java.io.IOException | RuntimeException ex) { return false; }
+    }
+
+    /** Signature only, never sufficient proof for upload. Existing validation
+     * separately checks checksum, size and bounded decode for declaration mismatch. */
+    static String jpegOrPngSignature(byte[] b) {
+        if(b.length>=3 && (b[0]&255)==255 && (b[1]&255)==216 && (b[2]&255)==255)
+            return "image/jpeg";
+        if(b.length>=8 && Arrays.equals(Arrays.copyOf(b,8),new byte[]{(byte)137,80,78,71,13,10,26,10}))
+            return "image/png";
+        return null;
     }
 
     private static boolean ascii(byte[] bytes,int offset,String s) {

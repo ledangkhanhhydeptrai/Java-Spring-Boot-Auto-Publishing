@@ -955,7 +955,14 @@ public class DriveMediaCenterService {
                 verifyAssetGrant(workspace,asset);
                 client(workspace).verifyRevision(asset,true);
                 stage=ImagePreparationDeferred.Stage.NORMALIZE;
-                byte[] prepared=CompanyThreadsImageOptimizer.prepareLarge(original,asset.mime(),1440,selfHosted.imageCap());
+                // The verified original may be JPEG declared PNG (or the reverse).
+                // Preserve declared MIME in the source revision and all storage/mapping keys.
+                // Strict preparation must use actual format to preserve EXIF/APNG checks.
+                String actualMime=CompanyThreadsImageOptimizer.verifiedStillMime(original,asset.mime());
+                if(!actualMime.equals(asset.mime()))
+                    log.info("[DRIVE CENTER] Threads image MIME reconciled declared={} actual={} inputBytes={}",
+                            asset.mime(),actualMime,asset.size());
+                byte[] prepared=CompanyThreadsImageOptimizer.prepareLarge(original,actualMime,1440,selfHosted.imageCap());
                 stage=ImagePreparationDeferred.Stage.DELIVERY_STORE;
                 return selfHosted.putImage(workspace,key,prepared);
             }catch(java.io.IOException ex){
