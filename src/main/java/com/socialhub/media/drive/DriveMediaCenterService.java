@@ -1008,9 +1008,10 @@ public class DriveMediaCenterService {
             if(!imageOptimizationSlot.tryAcquire())throw new ImagePreparationDeferred(ImagePreparationDeferred.Stage.ADMISSION,ImagePreparationDeferred.Reason.IMAGE_SLOT_BUSY);
             var stage=ImagePreparationDeferred.Stage.ORIGINAL_LOOKUP;
             try {
-                // Existing bounded Drive download + checksum/revision checks. JPEG/PNG only;
-                // unsupported still-image formats fail closed, no implicit Cloudinary fallback.
-                if(!CompanyThreadsImageOptimizer.supports(asset.mime())) throw new UnsupportedMediaMime();
+                // Existing bounded Drive download + checksum/revision checks. HEIF is
+                // converted locally only; no implicit Cloudinary fallback.
+                boolean heif=CompanyThreadsHeifDecoder.supports(asset.mime());
+                if(!heif && !CompanyThreadsImageOptimizer.supports(asset.mime())) throw new UnsupportedMediaMime();
                 String originalKey=DriveMediaPlan.assetKey(workspace,asset);
                 verifyAssetGrant(workspace,asset);
                 client(workspace).verifyRevision(asset,true);
@@ -1040,11 +1041,17 @@ public class DriveMediaCenterService {
                 // The verified original may be JPEG declared PNG (or the reverse).
                 // Preserve declared MIME in the source revision and all storage/mapping keys.
                 // Strict preparation must use actual format to preserve EXIF/APNG checks.
-                String actualMime=CompanyThreadsImageOptimizer.verifiedStillMime(original,asset.mime());
-                if(!actualMime.equals(asset.mime()))
-                    log.info("[DRIVE CENTER] Threads image MIME reconciled declared={} actual={} inputBytes={}",
-                            asset.mime(),actualMime,asset.size());
-                byte[] prepared=CompanyThreadsImageOptimizer.prepareLarge(original,actualMime,1440,selfHosted.imageCap());
+                byte[] prepared;
+                if(heif){
+                    prepared=CompanyThreadsHeifDecoder.prepare(original,asset.mime(),1440,selfHosted.imageCap());
+                    log.info("[DRIVE CENTER] Threads HEIF image prepared inputBytes={} outputBytes={}",asset.size(),prepared.length);
+                }else{
+                    String actualMime=CompanyThreadsImageOptimizer.verifiedStillMime(original,asset.mime());
+                    if(!actualMime.equals(asset.mime()))
+                        log.info("[DRIVE CENTER] Threads image MIME reconciled declared={} actual={} inputBytes={}",
+                                asset.mime(),actualMime,asset.size());
+                    prepared=CompanyThreadsImageOptimizer.prepareLarge(original,actualMime,1440,selfHosted.imageCap());
+                }
                 stage=ImagePreparationDeferred.Stage.DELIVERY_STORE;
                 return selfHosted.putImage(workspace,key,prepared);
             }catch(java.io.IOException ex){
